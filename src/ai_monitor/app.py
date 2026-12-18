@@ -26,10 +26,10 @@ from .theme import (
 )
 from .tracker import LifecycleTracker
 from .widgets import (
-    ALIGN_LEFT, ALIGN_RIGHT, DOT_COLOR_ROLE, BrandMark, DotDelegate,
-    EmptyOverlay, LegendChip, MetricCard, PillDelegate, StyledComboBox,
-    ToggleSwitch, format_idle_duration, make_item, process_status_text,
-    search_icon,
+    ALIGN_LEFT, ALIGN_RIGHT, DOT_COLOR_ROLE, SORT_ROLE, BrandMark, DotDelegate,
+    EmptyOverlay, LegendChip, MetricCard, PillDelegate, SortableTreeWidgetItem,
+    StyledComboBox, ToggleSwitch, format_idle_duration, make_item,
+    process_status_text, search_icon,
 )
 
 
@@ -307,14 +307,17 @@ class MainWindow(QMainWindow):
         self.overview_table.setHorizontalHeaderLabels(["工具", "状态", "进程数", "CPU %", "内存 MB", "主进程 PID"])
         self._configure_table(self.overview_table, row_height=40)
         header = self.overview_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((1, 140), (2, 110), (3, 120), (4, 140), (5, 190)):
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        for col, width in ((0, 240), (1, 140), (2, 110), (3, 120), (4, 140)):
             self.overview_table.setColumnWidth(col, width)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         for col, align in ((0, ALIGN_LEFT), (1, ALIGN_LEFT), (2, ALIGN_RIGHT), (3, ALIGN_RIGHT), (4, ALIGN_RIGHT), (5, ALIGN_RIGHT)):
             self.overview_table.horizontalHeaderItem(col).setTextAlignment(align)
         self.overview_table.setItemDelegateForColumn(0, DotDelegate(self.overview_table))
         self.overview_table.setItemDelegateForColumn(1, PillDelegate(self.overview_table))
+        self.overview_table.setSortingEnabled(True)
+        header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         self.overview_table.cellDoubleClicked.connect(self.open_tool_in_process_tab)
         tp_layout.addWidget(self.overview_table)
         self.overview_empty = EmptyOverlay(self.overview_table.viewport(), "当前没有检测到 AI 相关进程")
@@ -375,6 +378,7 @@ class MainWindow(QMainWindow):
         table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         header = table.horizontalHeader()
         header.setHighlightSections(False)
+        header.setSectionsClickable(True)
         header.setMinimumSectionSize(56)
 
     def _build_process_tab(self):
@@ -402,12 +406,13 @@ class MainWindow(QMainWindow):
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tree.setAlternatingRowColors(True)
         self.tree.setUniformRowHeights(True)
-        self.tree.setSortingEnabled(False)
+        self.tree.setSortingEnabled(True)
         self.tree.setMouseTracking(True)
         self.tree.setIndentation(18)
         header = self.tree.header()
         header.setObjectName("processTreeHeader")
         header.setHighlightSections(False)
+        header.setSectionsClickable(True)
         header.setStretchLastSection(True)
         header.setMinimumSectionSize(44)
         widths = {
@@ -418,6 +423,7 @@ class MainWindow(QMainWindow):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.tree.setColumnWidth(col, width)
         header.setSectionResizeMode(12, QHeaderView.ResizeMode.Stretch)
+        header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         aligns = {
             0: ALIGN_LEFT, 1: ALIGN_RIGHT, 2: ALIGN_LEFT, 3: ALIGN_RIGHT,
             4: ALIGN_RIGHT, 5: ALIGN_RIGHT, 6: ALIGN_RIGHT, 7: ALIGN_RIGHT,
@@ -485,13 +491,17 @@ class MainWindow(QMainWindow):
             "运行时长", "峰值 CPU %", "峰值内存 MB", "峰值进程数",
         ])
         self._configure_table(self.session_table, row_height=40)
-        self.session_table.setSortingEnabled(True)
         header = self.session_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.session_table.setColumnWidth(0, 136)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setMinimumSectionSize(64)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        for col, width in (
+            (0, 120), (1, 200), (2, 96), (3, 100), (4, 176),
+            (5, 196), (6, 110), (7, 112), (8, 120),
+        ):
+            self.session_table.setColumnWidth(col, width)
+        header.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
+        header.setMinimumSectionSize(56)
+        self.session_table.setSortingEnabled(True)
         header.setSortIndicator(4, Qt.SortOrder.DescendingOrder)
         aligns = {
             0: ALIGN_LEFT, 1: ALIGN_LEFT, 2: ALIGN_RIGHT, 3: ALIGN_LEFT,
@@ -804,21 +814,26 @@ class MainWindow(QMainWindow):
         current_row = table.currentRow()
         if current_row >= 0 and table.item(current_row, 0) is not None:
             selected_tool = table.item(current_row, 0).data(Qt.ItemDataRole.UserRole)
+        header = table.horizontalHeader()
+        sort_section = header.sortIndicatorSection() if header.isSortIndicatorShown() else -1
+        sort_order = header.sortIndicatorOrder()
 
         table.blockSignals(True)
+        table.setSortingEnabled(False)
         table.setRowCount(0)
         table.setRowCount(len(names))
         for row_idx, name in enumerate(names):
             data = grouped[name]
             status = "运行中" if data["running"] else "休眠/后台"
             pids = ", ".join(data["pids"])
+            pid_key = min((int(pid) for pid in data["pids"]), default=0)
             values = [
-                (name, name),
+                (name, name.lower()),
                 (status, 1 if data["running"] else 0),
                 (str(data["count"]), int(data["count"])),
                 (f"{data['cpu']:.1f}", float(data["cpu"])),
                 (f"{data['memory']:,.1f}", float(data["memory"])),
-                (pids, pids),
+                (pids, pid_key),
             ]
             for col, (text, sort_key) in enumerate(values):
                 align = ALIGN_LEFT if col < 2 else ALIGN_RIGHT
@@ -828,8 +843,15 @@ class MainWindow(QMainWindow):
                 if col == 0:
                     item.setData(DOT_COLOR_ROLE, category_color(name))
                 table.setItem(row_idx, col, item)
-            if selected_tool == name:
-                table.selectRow(row_idx)
+        table.setSortingEnabled(True)
+        if sort_section >= 0:
+            table.sortItems(sort_section, sort_order)
+        if selected_tool is not None:
+            for row_idx in range(table.rowCount()):
+                item = table.item(row_idx, 0)
+                if item is not None and item.data(Qt.ItemDataRole.UserRole) == selected_tool:
+                    table.selectRow(row_idx)
+                    break
         table.blockSignals(False)
         header_height = table.horizontalHeader().sizeHint().height()
         table.setFixedHeight(header_height + max(1, len(names)) * 40 + 6)
@@ -1029,10 +1051,14 @@ class MainWindow(QMainWindow):
         selected_pid = current.data(0, Qt.ItemDataRole.UserRole) if current is not None else None
         vscroll = tree.verticalScrollBar().value()
         hscroll = tree.horizontalScrollBar().value()
+        header = tree.header()
+        sort_section = header.sortIndicatorSection() if header.isSortIndicatorShown() else -1
+        sort_order = header.sortIndicatorOrder()
 
         command_font = mono_font(12)
         tree.blockSignals(True)
         tree.setUpdatesEnabled(False)
+        tree.setSortingEnabled(False)
         tree.clear()
         visited: set[int] = set()
         selected_item: QTreeWidgetItem | None = None
@@ -1044,24 +1070,30 @@ class MainWindow(QMainWindow):
             visited.add(row.pid)
             is_root = row.pid == row.root_pid and row.ai_related
             is_group_root = row.pid == row.root_pid
+            idle_seconds = getattr(row, "idle_seconds", None)
+            try:
+                port_key = int(row.ports.split(",")[0].strip()) if row.ports else -1
+            except ValueError:
+                port_key = -1
             cells = [
-                (f"{row.name}  [{row.pid}]", ALIGN_LEFT),
-                (str(row.ppid), ALIGN_RIGHT),
-                (row.category or "—", ALIGN_LEFT),
-                (f"{row.cpu:.1f}", ALIGN_RIGHT),
-                (f"{row.memory_mb:,.1f}", ALIGN_RIGHT),
-                (f"{getattr(row, 'vsz_mb', 0.0):,.1f}", ALIGN_RIGHT),
-                (format_idle_duration(getattr(row, "idle_seconds", None)), ALIGN_RIGHT),
-                (f"{row.total_cpu:.1f}" if is_group_root else "—", ALIGN_RIGHT),
-                (f"{row.total_memory_mb:,.1f}" if is_group_root else "—", ALIGN_RIGHT),
-                (row.started, ALIGN_LEFT),
-                (process_status_text(row.status), ALIGN_LEFT),
-                (row.ports or "—", ALIGN_RIGHT),
-                (row.command or "—", ALIGN_LEFT),
+                (f"{row.name}  [{row.pid}]", ALIGN_LEFT, (row.name.lower(), int(row.pid))),
+                (str(row.ppid), ALIGN_RIGHT, int(row.ppid)),
+                (row.category or "—", ALIGN_LEFT, (row.category or "").lower()),
+                (f"{row.cpu:.1f}", ALIGN_RIGHT, float(row.cpu)),
+                (f"{row.memory_mb:,.1f}", ALIGN_RIGHT, float(row.memory_mb)),
+                (f"{getattr(row, 'vsz_mb', 0.0):,.1f}", ALIGN_RIGHT, float(getattr(row, "vsz_mb", 0.0))),
+                (format_idle_duration(idle_seconds), ALIGN_RIGHT, float(idle_seconds) if idle_seconds is not None else -1.0),
+                (f"{row.total_cpu:.1f}" if is_group_root else "—", ALIGN_RIGHT, float(row.total_cpu) if is_group_root else -1.0),
+                (f"{row.total_memory_mb:,.1f}" if is_group_root else "—", ALIGN_RIGHT, float(row.total_memory_mb) if is_group_root else -1.0),
+                (row.started, ALIGN_LEFT, str(row.started)),
+                (process_status_text(row.status), ALIGN_LEFT, str(row.status or "").lower()),
+                (row.ports or "—", ALIGN_RIGHT, port_key),
+                (row.command or "—", ALIGN_LEFT, (row.command or "").lower()),
             ]
-            item = QTreeWidgetItem([text for text, _ in cells])
-            for col, (_, align) in enumerate(cells):
+            item = SortableTreeWidgetItem([text for text, _, _ in cells])
+            for col, (_, align, sort_key) in enumerate(cells):
                 item.setTextAlignment(col, align)
+                item.setData(col, SORT_ROLE, sort_key)
             item.setData(0, Qt.ItemDataRole.UserRole, row.pid)
             item.setData(2, DOT_COLOR_ROLE, category_color(row.category))
             item.setToolTip(0, row.command or row.name)
@@ -1094,6 +1126,9 @@ class MainWindow(QMainWindow):
             if row.pid not in visited and (not query or row.pid in matched):
                 add_node(row)
 
+        tree.setSortingEnabled(True)
+        if sort_section >= 0:
+            tree.sortItems(sort_section, sort_order)
         tree.setUpdatesEnabled(True)
         tree.blockSignals(False)
         if selected_item is not None:

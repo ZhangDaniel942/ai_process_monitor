@@ -11,7 +11,8 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QComboBox, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionComboBox,
-    QStyleOptionViewItem, QStylePainter, QTableWidgetItem, QVBoxLayout, QWidget,
+    QStyleOptionViewItem, QStylePainter, QTableWidgetItem, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 from .theme import (
@@ -379,17 +380,41 @@ class EmptyOverlay(QLabel):
             self.hide()
 
 
+def _sort_lt(mine, theirs, mine_text: str, theirs_text: str) -> bool:
+    """Compare two optional sort keys, falling back to display text."""
+    if isinstance(mine, (int, float)) and isinstance(theirs, (int, float)):
+        return mine < theirs
+    if isinstance(mine, str) and isinstance(theirs, str):
+        return mine < theirs
+    if isinstance(mine, (tuple, list)) and isinstance(theirs, (tuple, list)):
+        return tuple(mine) < tuple(theirs)
+    return mine_text < theirs_text
+
+
 class SortableTableItem(QTableWidgetItem):
     """Table item that sorts by SORT_ROLE (numeric or text) when present."""
 
     def __lt__(self, other) -> bool:
-        mine = self.data(SORT_ROLE)
         theirs = other.data(SORT_ROLE) if isinstance(other, QTableWidgetItem) else None
-        if isinstance(mine, (int, float)) and isinstance(theirs, (int, float)):
-            return mine < theirs
-        if isinstance(mine, str) and isinstance(theirs, str):
-            return mine < theirs
-        return super().__lt__(other)
+        theirs_text = other.text() if isinstance(other, QTableWidgetItem) else ""
+        return _sort_lt(self.data(SORT_ROLE), theirs, self.text(), theirs_text)
+
+
+class SortableTreeWidgetItem(QTreeWidgetItem):
+    """Tree item that sorts each column by SORT_ROLE when present."""
+
+    def __lt__(self, other) -> bool:
+        tree = self.treeWidget()
+        column = tree.sortColumn() if tree is not None else 0
+        if isinstance(other, QTreeWidgetItem):
+            theirs = other.data(column, SORT_ROLE)
+            theirs_text = other.text(column)
+        else:
+            theirs = None
+            theirs_text = ""
+        return _sort_lt(
+            self.data(column, SORT_ROLE), theirs, self.text(column), theirs_text
+        )
 
 
 class PillDelegate(QStyledItemDelegate):

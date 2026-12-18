@@ -169,9 +169,8 @@ QTreeWidget::item {{ border: none; border-bottom: 1px solid #F1F5F9; padding: 6p
 QTableWidget::item:hover, QTreeWidget::item:hover {{ background: #F8FAFC; }}
 QTableWidget::item:selected, QTreeWidget::item:selected {{ background: {ACCENT_SOFT}; color: {ACCENT_HOVER}; }}
 QHeaderView {{ background: transparent; }}
-QHeaderView::section {{ background: transparent; color: {TEXT_SECONDARY}; border: none; border-bottom: 1px solid #E2E8F0; padding: 8px 12px; font-size: 12px; font-weight: 600; }}
-QHeaderView#processTreeHeader::section {{ border-right: 1px solid #DCE3EC; padding-right: 10px; }}
-QHeaderView#processTreeHeader::section:hover {{ background: #F1F5F9; }}
+QHeaderView::section {{ background: transparent; color: {TEXT_SECONDARY}; border: none; border-bottom: 1px solid #E2E8F0; border-right: 1px solid #DCE3EC; padding: 8px 12px; font-size: 12px; font-weight: 600; }}
+QHeaderView::section:hover {{ background: #F1F5F9; }}
 QTableCornerButton::section {{ background: transparent; border: none; }}
 
 /* Combo boxes (arrow is painted by StyledComboBox) */
