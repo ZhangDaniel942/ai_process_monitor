@@ -20,6 +20,7 @@ from .collector import (
     load_system_launch_services, load_system_launch_services_native,
     terminate_process,
 )
+from .config_center_ui import ConfigCenterWidget
 from .dialogs import (
     KillBatchConfirmDialog, KillConfirmDialog, PasswordDialog,
     ProcessDetailDialog,
@@ -175,6 +176,7 @@ class MainWindow(QMainWindow):
         self._build_process_tab()
         self._build_session_tab()
         self._build_launch_tab()
+        self._build_config_tab()
         self._build_about_tab()
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
@@ -678,6 +680,10 @@ class MainWindow(QMainWindow):
         self.launch_empty = EmptyOverlay(self.launch_table.viewport(), "没有符合条件的后台服务")
         self.tabs.addTab(tab, "后台服务")
 
+    def _build_config_tab(self):
+        self.config_center = ConfigCenterWidget()
+        self.tabs.addTab(self.config_center, "配置中心")
+
     def _build_about_tab(self):
         tab = QWidget()
         outer = QVBoxLayout(tab)
@@ -718,6 +724,7 @@ class MainWindow(QMainWindow):
             ("进程树", "按 PID / PPID 展示父子关系，显示 CPU、RSS/VSZ、空闲时长与进程组资源汇总，并标注系统 / 用户进程；勾选复选框或 Shift/Cmd 多选后，可一键批量结束所选进程；右键菜单可结束单个进程或整个进程树。"),
             ("Agent 会话", "按主进程 PID + 启动时间识别会话并持久化保存，记录时长、峰值 CPU、峰值内存与峰值进程数。"),
             ("结束进程", "支持对多个勾选进程批量结束（一次确认）；支持发送 SIGTERM 或 SIGKILL 结束进程，操作前会再次确认，系统进程会额外警示；受 macOS 权限限制，部分系统进程无法结束。"),
+            ("配置中心", "自动发现并监控用户目录下的重要配置文件，支持查看、语法高亮、内置编辑、修改前自动备份、历史版本恢复、敏感信息脱敏、配置关联与异常 / 失效 / 重复配置分析。"),
         ]
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -894,6 +901,8 @@ class MainWindow(QMainWindow):
             self.render_processes()
         elif index == 2:
             self.refresh_sessions()
+        elif index == 4 and hasattr(self, "config_center"):
+            self.config_center.refresh_scan(manual=False)
 
     # ----------------------------------------------------------------- overview
     def update_overview(self):

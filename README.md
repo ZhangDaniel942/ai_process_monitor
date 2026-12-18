@@ -35,6 +35,7 @@ macOS desktop monitor for AI-related processes, process trees, resource usage, l
 - Session records include start/end observation time, elapsed duration, peak CPU, peak memory, last observed CPU/memory, and peak child-process count.
 - Sessions persist across app restarts. If the Agent is still running when the monitor restarts, the existing session continues instead of being duplicated.
 - Existing process START/STOP events and resource history database are retained.
+- **Configuration Center (macOS):** discovers important user configs (AI tools, shell, dev environment, Python, proxy and app configs) and monitors additions / modifications / deletions; supports syntax-highlighted viewing, sensitive-file redaction, in-app editing with automatic pre-save backup, version history with Diff and restore (including deleted files), backup pruning, syntax/health checks, sensitive secret detection, config relation analysis, and duplicate-config detection. Backups are stored under `~/Library/Application Support/AIProcessMonitor/config_center`.
 - launchd user/system service listing in a structured table: each service shows **user/system level**, **已注册 / 运行中 / 已退出** state, **所属程序** (program name inferred from the service label, e.g. Typora or opencode), service name, PID, and **退出状态** (last exit status). System-level services are read with a password prompt (or the native macOS admin prompt) when needed.
 
 ### Metric reference
@@ -161,6 +162,7 @@ macOS 桌面端 AI 相关进程、进程树、资源占用、launchd 后台服�
 - 会话记录包含开始/结束观察时间、运行时长、峰值 CPU、峰值内存、最后观察到的 CPU/内存以及峰值子进程数。
 - 会话在重启监控程序后保持持久化；如果重启时 Agent 仍在运行，已有会话会继续而不是重复创建。
 - 保留已有的进程 START/STOP 事件和资源历史数据库。
+- **配置中心（macOS Configuration Center）：** 自动发现用户目录下重要配置（AI 工具、Shell、开发环境、Python、代理与应用程序配置），自动监控新增 / 修改 / 删除；支持语法高亮查看、脱敏敏感文件、内置编辑并保存前自动备份、历史版本 Diff 与单文件 / 已删除文件恢复、备份清理、配置语法与健康检查、敏感信息识别、配置关联关系与重复配置识别。备份默认存放在 `~/Library/Application Support/AIProcessMonitor/config_center`。
 - 以结构化表格列出 macOS 用户级与系统级 launchd 后台服务：每项服务显示 **用户级 / 系统级**、**已注册 / 运行中 / 已退出** 状态、**所属程序**（从服务名推断，例如 Typora、opencode）、服务名、PID 与 **退出状态**（上次退出码）。系统级服务在需要时通过密码弹窗（或 macOS 原生管理员提示）读取。
 
 ### 指标说明
