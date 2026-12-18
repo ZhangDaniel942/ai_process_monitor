@@ -162,7 +162,7 @@ macOS 桌面端 AI 相关进程、进程树、资源占用、launchd 后台服�
 - 会话记录包含开始/结束观察时间、运行时长、峰值 CPU、峰值内存、最后观察到的 CPU/内存以及峰值子进程数。
 - 会话在重启监控程序后保持持久化；如果重启时 Agent 仍在运行，已有会话会继续而不是重复创建。
 - 保留已有的进程 START/STOP 事件和资源历史数据库。
-- **配置中心（macOS Configuration Center）：** 自动发现用户目录下重要配置（AI 工具、Shell、开发环境、Python、代理、应用程序配置）及常用系统配置（如 `/etc/hosts`、`/etc/paths`、`/etc/shells`、`/etc/ssh/ssh_config`、`/etc/zshrc`、`/etc/pf.conf`、`/etc/resolv.conf` 等），自动监控新增 / 修改 / 删除；列表按目录层级折叠展示，显示配置名称、所属工具 Logo、所属工具、类型、目录、状态、问题数、备份与最近修改，支持搜索、统一风格的下拉筛选（分类 / 工具 / 类型 / 状态）、多选与复选框批量备份、文件夹级全选、打开所在文件夹；支持语法高亮查看、脱敏敏感文件、内置编辑并保存前自动备份、历史版本 Diff 与单文件 / 已删除文件恢复、备份清理、配置语法与健康检查、敏感信息识别、配置关联关系与重复配置识别。备份默认存放在 `~/Library/Application Support/AIProcessMonitor/config_center`。
+- **配置中心（macOS Configuration Center）：** 自动发现用户目录下重要配置（AI 工具、Shell、开发环境、Python、代理、应用程序配置）及常用系统配置（如 `/etc/hosts`、`/etc/paths`、`/etc/shells`、`/etc/ssh/ssh_config`、`/etc/zshrc`、`/etc/pf.conf`、`/etc/resolv.conf` 等），自动监控新增 / 修改 / 删除；列表按目录层级折叠展示，显示配置名称、所属工具 Logo、所属工具、类型、目录、状态、问题数、备份与最近修改，支持搜索、统一风格的下拉筛选（分类 / 工具 / 类型 / 状态）、多选与复选框批量备份、文件夹级全选、打开所在文件夹；支持语法高亮查看、脱敏敏感文件、内置编辑并保存前自动备份、系统配置文件（`/etc` 等）输入管理员密码后写入与恢复（支持直接密码框或 macOS 系统密码提示）、历史版本 Diff 与单文件 / 已删除文件恢复、备份清理、配置语法与健康检查、敏感信息识别、配置关联关系与重复配置识别。备份默认存放在 `~/Library/Application Support/AIProcessMonitor/config_center`。
 - 以结构化表格列出 macOS 用户级与系统级 launchd 后台服务：每项服务显示 **用户级 / 系统级**、**已注册 / 运行中 / 已退出** 状态、**所属程序**（从服务名推断，例如 Typora、opencode）、服务名、PID 与 **退出状态**（上次退出码）。系统级服务在需要时通过密码弹窗（或 macOS 原生管理员提示）读取。
 
 ### 指标说明

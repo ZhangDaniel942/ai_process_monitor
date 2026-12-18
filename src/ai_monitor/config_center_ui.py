@@ -27,8 +27,9 @@ from .config_center import (
     analyze_entry, analyze_workspace, default_store_dir, detect_format,
     display_content, discover_configs, format_mode, format_size, format_time,
     infer_change_source, make_diff, read_bytes_limited, redact_text,
-    restore_version, should_mask_path, write_file_atomic,
+    restore_version, should_mask_path, write_file_admin, write_file_atomic,
 )
+from .dialogs import PasswordDialog
 from .theme import (
     ACCENT, ACCENT_SOFT, AMBER, BLUE, GREEN, RED, SLATE, TEXT,
     TEXT_MUTED, TEXT_SECONDARY, VIOLET, category_color, mono_font,
@@ -445,7 +446,9 @@ class ConfigCenterWidget(QWidget):
         self.format_filter.setToolTip("按配置格式筛选")
         self.format_filter.currentIndexChanged.connect(self._rebuild_table)
         self.status_filter = StyledComboBox()
-        self.status_filter.addItems(["全部状态", "可编辑", "只读 / 敏感", "有风险", "未备份", "已删除"])
+        self.status_filter.addItems([
+            "全部状态", "可编辑", "需管理员", "只读 / 敏感", "有风险", "未备份", "已删除",
+        ])
         self.status_filter.setToolTip("按状态 / 风险筛选")
         self.status_filter.currentIndexChanged.connect(self._rebuild_table)
         for combo in (self.category_filter, self.tool_filter,
@@ -738,7 +741,8 @@ class ConfigCenterWidget(QWidget):
                         path=old_entry.path, name=old_entry.name,
                         category=old_entry.category, fmt=old_entry.fmt,
                         exists=False, deleted=True, editable=False,
-                        read_only=True, generated=old_entry.generated,
+                        read_only=True, requires_admin=old_entry.requires_admin,
+                        generated=old_entry.generated,
                         sensitive=old_entry.sensitive, size=old_entry.size,
                         ctime=old_entry.ctime, mtime=old_entry.mtime,
                         mode=old_entry.mode, sha256=old_entry.sha256,
@@ -878,6 +882,8 @@ class ConfigCenterWidget(QWidget):
             an = entry.analysis
             if status == "可编辑" and (not entry.editable or entry.deleted):
                 continue
+            if status == "需管理员" and not entry.requires_admin:
+                continue
             if status == "只读 / 敏感" and not (entry.read_only or entry.sensitive):
                 continue
             if status == "有风险" and not (an and an.risk):
@@ -897,6 +903,8 @@ class ConfigCenterWidget(QWidget):
             tags.append("只读")
         elif entry.editable:
             tags.append("可编辑")
+        if entry.requires_admin:
+            tags.append("需管理员")
         if entry.sensitive:
             tags.append("敏感")
         if entry.analysis and entry.analysis.risk:
@@ -919,7 +927,7 @@ class ConfigCenterWidget(QWidget):
         for e in self._all_display_entries():
             risk = bool(e.analysis and e.analysis.risk)
             items.append((e.path, e.exists, e.deleted, e.editable, e.read_only,
-                          e.sensitive, e.has_backup, risk, int(e.mtime or 0),
+                          e.requires_admin, e.sensitive, e.has_backup, risk, int(e.mtime or 0),
                           e.size, e.mode, len(e.analysis.issues) if e.analysis else 0))
         return tuple(sorted(items))
 
@@ -1524,6 +1532,8 @@ class ConfigCenterWidget(QWidget):
             badges.append("只读")
         elif entry.editable:
             badges.append("可编辑")
+        if entry.requires_admin:
+            badges.append("需管理员")
         if entry.sensitive:
             badges.append("敏感")
         if entry.analysis and entry.analysis.risk:
@@ -1534,6 +1544,7 @@ class ConfigCenterWidget(QWidget):
             badges.append("未备份")
         colors = {
             "可编辑": ("#047857", "#ECFDF5", "#A7F3D0"),
+            "需管理员": ("#1D4ED8", "#EFF6FF", "#BFDBFE"),
             "只读": ("#475569", "#F1F5F9", "#E2E8F0"),
             "敏感": ("#B45309", "#FFFBEB", "#FDE68A"),
             "有风险": ("#B91C1C", "#FEF2F2", "#FECACA"),
@@ -1602,11 +1613,14 @@ class ConfigCenterWidget(QWidget):
                 btn.setEnabled(False)
             self.edit_btn.setToolTip("")
             return
-        writable = (not entry.deleted) and os.access(entry.path, os.W_OK)
+        writable = ((not entry.deleted)
+                    and (os.access(entry.path, os.W_OK) or entry.requires_admin))
         can_edit = (writable and not entry.binary and entry.content is not None)
         self.edit_btn.setEnabled(can_edit and not self._editing)
-        if not writable:
-            self.edit_btn.setToolTip("该文件当前用户没有写权限（系统文件通常需要管理员权限）")
+        if entry.requires_admin:
+            self.edit_btn.setToolTip("系统配置文件：可在软件内编辑，保存时需要输入管理员密码")
+        elif not writable:
+            self.edit_btn.setToolTip("该文件当前用户没有写权限")
         elif entry.read_only or entry.sensitive:
             self.edit_btn.setToolTip("该文件为只读/敏感配置，编辑前需要额外确认")
         else:
@@ -1806,7 +1820,14 @@ class ConfigCenterWidget(QWidget):
         self.editor.moveCursor(QTextCursor.MoveOperation.Start)
         self._set_action_state(entry)
         self.reveal_btn.setText("隐藏敏感")
-        self._show_notice("正在编辑。保存时会自动创建修改前备份；权限与语法会在保存前检查。", warn=False)
+        if entry.requires_admin:
+            self._show_notice(
+                "正在编辑系统配置文件。保存时会弹出管理员密码输入框，"
+                "并在修改前自动创建备份。",
+                warn=False,
+            )
+        else:
+            self._show_notice("正在编辑。保存时会自动创建修改前备份；权限与语法会在保存前检查。", warn=False)
         self.detail_tabs.setCurrentIndex(0)
 
     def _cancel_edit(self, notify: bool = True) -> None:
@@ -1833,7 +1854,8 @@ class ConfigCenterWidget(QWidget):
         if not path.exists():
             QMessageBox.warning(self, "保存失败", "文件已不存在，无法保存。请从历史版本恢复。")
             return
-        if not os.access(path, os.W_OK):
+        needs_admin = bool(entry.requires_admin)
+        if not needs_admin and not os.access(path, os.W_OK):
             QMessageBox.warning(
                 self, "权限不足",
                 f"当前用户对该文件没有写权限（{format_mode(stat.S_IMODE(path.stat().st_mode))}）。\n"
@@ -1877,18 +1899,50 @@ class ConfigCenterWidget(QWidget):
             if ret != QMessageBox.StandardButton.Yes:
                 return
 
+        admin_native = False
+        admin_password: str | None = None
+        if needs_admin:
+            dialog = PasswordDialog(
+                self,
+                heading="修改系统配置文件需要管理员密码",
+                subtitle=(
+                    f"即将写入系统配置文件：\n{entry.path}\n\n"
+                    "请输入管理员密码，或使用 macOS 自带的系统密码提示。"
+                    "保存前会自动创建修改前备份；密码不会经过本应用保存或记录。"
+                ),
+            )
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                self._show_notice("已取消保存，未写入任何修改。", warn=False)
+                return
+            mode, secret = dialog.result()
+            admin_native = mode == "native"
+            admin_password = secret if mode == "password" else None
+
         # automatic backup before write
         self.store.backup(
             entry.path, disk_bytes, reason="应用内编辑前自动备份",
             source="配置中心", mode=entry.mode,
         )
-        try:
-            write_file_atomic(path, new_bytes, mode=entry.mode or None)
-        except OSError as exc:
-            QMessageBox.critical(self, "保存失败", f"写入配置文件失败：{exc}")
-            return
+        if needs_admin:
+            ok, message = write_file_admin(
+                path, new_bytes, password=admin_password,
+                native=admin_native, mode=entry.mode or None,
+            )
+            if not ok:
+                if message == "已取消密码输入":
+                    self._show_notice("已取消系统授权，未写入任何修改。", warn=False)
+                else:
+                    QMessageBox.warning(self, "保存失败", message)
+                return
+        else:
+            try:
+                write_file_atomic(path, new_bytes, mode=entry.mode or None)
+            except OSError as exc:
+                QMessageBox.critical(self, "保存失败", f"写入配置文件失败：{exc}")
+                return
         self.store.add_event(entry.path, "保存配置", "配置中心编辑",
-                             f"已保存（{format_size(len(new_bytes))}）")
+                             f"已保存（{format_size(len(new_bytes))}）"
+                             + (" · 管理员写入" if needs_admin else ""))
         self._editing = False
         self._reveal_sensitive = False
         # Update caches so the watcher does not report this as an external change
@@ -1999,6 +2053,8 @@ class ConfigCenterWidget(QWidget):
         )
         if entry.sensitive or entry.read_only:
             msg += "\n\n注意：该配置为敏感 / 只读配置，请再次确认。"
+        if entry.requires_admin:
+            msg += "\n\n注意：这是系统配置文件，恢复时需要输入管理员密码。"
         ret = QMessageBox.question(
             self, "恢复历史版本", msg,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -2006,8 +2062,30 @@ class ConfigCenterWidget(QWidget):
         )
         if ret != QMessageBox.StandardButton.Yes:
             return
+        admin_native = False
+        admin_password: str | None = None
+        if entry.requires_admin:
+            dialog = PasswordDialog(
+                self,
+                heading="恢复系统配置文件需要管理员密码",
+                subtitle=(
+                    f"即将把以下系统配置文件恢复到历史版本：\n{entry.path}\n\n"
+                    "请输入管理员密码，或使用 macOS 自带的系统密码提示。"
+                    "恢复前会自动备份当前内容；密码不会经过本应用保存或记录。"
+                ),
+            )
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                self._show_notice("已取消恢复，未写入任何修改。", warn=False)
+                return
+            mode, secret = dialog.result()
+            admin_native = mode == "native"
+            admin_password = secret if mode == "password" else None
         restored = self.store.read_version(version_id)
-        ok, message = restore_version(self.store, entry.path, version_id)
+        ok, message = restore_version(
+            self.store, entry.path, version_id,
+            password=admin_password, native=admin_native,
+            require_admin=bool(entry.requires_admin),
+        )
         if not ok:
             QMessageBox.warning(self, "恢复失败", message)
             return

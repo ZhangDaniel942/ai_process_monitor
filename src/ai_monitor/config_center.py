@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -284,6 +285,7 @@ class ConfigEntry:
     deleted: bool = False
     editable: bool = True
     read_only: bool = False
+    requires_admin: bool = False
     generated: bool = False
     sensitive: bool = False
     size: int = 0
@@ -484,8 +486,6 @@ def is_sensitive_path(path: Path) -> bool:
 def is_readonly_path(path: Path) -> bool:
     low = str(path).lower()
     name = path.name.lower()
-    if str(path).startswith("/etc/"):
-        return True
     if ".ssh" in low and name != "config":
         return True
     if ".aws" in low:
@@ -538,11 +538,13 @@ def read_bytes_limited(path: Path, limit: int = MAX_CONFIG_BYTES) -> tuple[bytes
 
 def _entry_from_path(path: Path, category: str, *,
                      editable: bool = True, read_only: bool = False,
+                     requires_admin: bool = False,
                      generated: bool = False, sensitive: bool = False,
                      exists: bool = True) -> ConfigEntry:
     sensitive = sensitive or is_sensitive_path(path)
     read_only = read_only or is_readonly_path(path)
-    if exists and not os.access(path, os.W_OK):
+    requires_admin = requires_admin or str(path).startswith("/etc/")
+    if exists and not os.access(path, os.W_OK) and not requires_admin:
         read_only = True
     entry = ConfigEntry(
         path=str(path),
@@ -553,6 +555,7 @@ def _entry_from_path(path: Path, category: str, *,
         deleted=not exists,
         editable=editable and not read_only,
         read_only=read_only or not editable,
+        requires_admin=requires_admin and editable and not read_only,
         generated=generated,
         sensitive=sensitive,
     )
@@ -716,7 +719,7 @@ def discover_configs(home: Path | None = None) -> list[ConfigEntry]:
         p = Path(abs_path)
         if not p.exists() or not p.is_file():
             continue
-        entry = _entry_from_path(p, category, editable=True)
+        entry = _entry_from_path(p, category, editable=True, requires_admin=True)
         if entry.path not in seen:
             seen.add(entry.path)
             entries.append(entry)
@@ -1438,7 +1441,99 @@ def write_file_atomic(path: Path, content: bytes, mode: int | None = None) -> No
                 pass
 
 
-def restore_version(store: ConfigHistoryStore, path: str, version_id: str) -> tuple[bool, str]:
+def write_file_admin(
+    path: Path,
+    content: bytes,
+    *,
+    password: str | None = None,
+    native: bool = False,
+    mode: int | None = None,
+) -> tuple[bool, str]:
+    """Write a privileged file via ``sudo -S`` or the native macOS prompt.
+
+    ``password`` is passed to sudo on stdin and is never placed in argv.
+    Content is staged in a private temporary file, then copied into place
+    with administrator privileges so ownership and permissions are preserved.
+    """
+    target = Path(path)
+    if not native and password is None:
+        return False, "缺少管理员密码"
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except OSError:
+            mode = 0o644
+    fd, tmp = tempfile.mkstemp(prefix="ai-monitor-config-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+        os.chmod(tmp, 0o600)
+        mode_text = f"{mode & 0o7777:o}"
+        if native:
+            shell_cmd = (
+                f"/bin/cat {shlex.quote(tmp)} > {shlex.quote(str(target))} && "
+                f"/bin/chmod {mode_text} {shlex.quote(str(target))}"
+            )
+            escaped = shell_cmd.replace("\\", "\\\\").replace('"', '\\"')
+            script = f'do shell script "{escaped}" with administrator privileges'
+            try:
+                completed = subprocess.run(
+                    ["osascript", "-e", script], capture_output=True, text=True, timeout=60
+                )
+            except subprocess.TimeoutExpired:
+                return False, "系统密码提示超时"
+            except OSError as exc:
+                return False, f"无法调用系统密码提示：{exc}"
+            if completed.returncode != 0:
+                err = (completed.stderr or "").strip()
+                low = err.lower()
+                if "canceled" in low or "-128" in err:
+                    return False, "已取消密码输入"
+                return False, f"管理员授权失败：{err or f'退出码 {completed.returncode}'}"
+            return True, ""
+        try:
+            completed = subprocess.run(
+                [
+                    "sudo", "-S", "-p", "", "/bin/sh", "-c",
+                    'cat "$1" > "$2" && chmod "$3" "$2"', "sh",
+                    tmp, str(target), mode_text,
+                ],
+                input=password + "\n",
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "管理员验证超时"
+        except OSError as exc:
+            return False, f"无法调用 sudo：{exc}"
+        if completed.returncode != 0:
+            err = (completed.stderr or "").strip()
+            low = err.lower()
+            if ("incorrect password" in low or "sorry" in low
+                    or "try again" in low or "password" in low
+                    or "密码" in err):
+                return False, "管理员密码错误或验证失败"
+            return False, f"写入系统配置文件失败：{err or f'退出码 {completed.returncode}'}"
+        return True, ""
+    except OSError as exc:
+        return False, f"写入系统配置文件失败：{exc}"
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def restore_version(
+    store: ConfigHistoryStore,
+    path: str,
+    version_id: str,
+    *,
+    password: str | None = None,
+    native: bool = False,
+    require_admin: bool = False,
+) -> tuple[bool, str]:
     content = store.read_version(version_id)
     if content is None:
         return False, "备份文件不存在或已损坏"
@@ -1453,10 +1548,18 @@ def restore_version(store: ConfigHistoryStore, path: str, version_id: str) -> tu
             )
         except OSError:
             pass
-    try:
-        write_file_atomic(target, content, mode=(version.mode if version and version.mode else None))
-    except OSError as exc:
-        return False, f"恢复失败：{exc}"
+    version_mode = version.mode if version and version.mode else None
+    if require_admin:
+        ok, message = write_file_admin(
+            target, content, password=password, native=native, mode=version_mode
+        )
+        if not ok:
+            return False, f"恢复失败：{message}"
+    else:
+        try:
+            write_file_atomic(target, content, mode=version_mode)
+        except OSError as exc:
+            return False, f"恢复失败：{exc}"
     store.add_event(path, "恢复版本", "配置中心", f"恢复自 {version.time_text() if version else version_id}")
     return True, "已恢复历史版本"
 

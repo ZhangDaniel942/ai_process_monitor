@@ -452,13 +452,22 @@ def _system_warning_box() -> QFrame:
 
 
 class PasswordDialog(QDialog):
-    """Ask for an admin password to read system-level launchd services.
+    """Ask for an admin password for privileged operations.
 
     Offers two ways to authenticate: enter the password directly (returned to
     the caller for ``sudo -S``) or delegate to the native macOS admin prompt.
     """
 
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        heading: str = "读取系统级服务需要管理员密码",
+        subtitle: str = (
+            "系统级 LaunchDaemons 列表需要管理员权限。你可以直接输入密码，"
+            "或使用 macOS 自带的系统密码提示（密码不会经过本应用保存或记录）。"
+        ),
+    ):
         super().__init__(parent)
         self.setModal(True)
         self.setWindowTitle("需要管理员权限")
@@ -474,18 +483,15 @@ class PasswordDialog(QDialog):
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(12)
 
-        title = QLabel("读取系统级服务需要管理员密码")
+        title = QLabel(heading)
         title.setObjectName("dialogTitle")
         title.setWordWrap(True)
         layout.addWidget(title)
 
-        subtitle = QLabel(
-            "系统级 LaunchDaemons 列表需要管理员权限。你可以直接输入密码，"
-            "或使用 macOS 自带的系统密码提示（密码不会经过本应用保存或记录）。"
-        )
-        subtitle.setObjectName("dialogSubtitle")
-        subtitle.setWordWrap(True)
-        layout.addWidget(subtitle)
+        subtitle_label = QLabel(subtitle)
+        subtitle_label.setObjectName("dialogSubtitle")
+        subtitle_label.setWordWrap(True)
+        layout.addWidget(subtitle_label)
 
         field = QLineEdit()
         field.setEchoMode(QLineEdit.EchoMode.Password)
