@@ -189,24 +189,29 @@ QTableWidget::item {{ border: none; border-bottom: 1px solid #F1F5F9; padding: 0
 QTreeWidget::item {{ border: none; border-bottom: 1px solid #F1F5F9; padding: 0px 12px; }}
 QTableWidget::item:hover, QTreeWidget::item:hover {{ background: #F8FAFC; }}
 QTableWidget::item:selected, QTreeWidget::item:selected {{ background: {ACCENT_SOFT}; color: {ACCENT_HOVER}; }}
-QTreeWidget::indicator {{ width: 16px; height: 16px; margin-right: 4px; }}
-QTreeWidget::indicator:unchecked {{ background: #FFFFFF; border: 1.5px solid #B6C2D2; border-radius: 4px; }}
-QTreeWidget::indicator:unchecked:hover {{ border-color: {ACCENT}; }}
-QTreeWidget::indicator:checked {{ background: {ACCENT}; border: 1.5px solid {ACCENT}; border-radius: 4px; image: url("__CHECK_ICON__"); }}
-QTreeWidget::indicator:checked:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
+QTreeWidget::indicator, QTableWidget::indicator {{ width: 16px; height: 16px; margin-right: 4px; }}
+QTreeWidget::indicator:unchecked, QTableWidget::indicator:unchecked {{ background: #FFFFFF; border: 1.5px solid #B6C2D2; border-radius: 4px; }}
+QTreeWidget::indicator:unchecked:hover, QTableWidget::indicator:unchecked:hover {{ border-color: {ACCENT}; }}
+QTreeWidget::indicator:checked, QTableWidget::indicator:checked {{ background: {ACCENT}; border: 1.5px solid {ACCENT}; border-radius: 4px; image: url("__CHECK_ICON__"); }}
+QTreeWidget::indicator:checked:hover, QTableWidget::indicator:checked:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
+QTreeWidget::indicator:indeterminate, QTableWidget::indicator:indeterminate {{ background: {ACCENT_SOFT}; border: 1.5px solid {ACCENT}; border-radius: 4px; }}
 QHeaderView {{ background: transparent; }}
 QHeaderView::section {{ background: transparent; color: {TEXT_SECONDARY}; border: none; border-bottom: 1px solid #E2E8F0; border-right: 1px solid #DCE3EC; padding: 8px 12px; font-size: 12px; font-weight: 600; }}
 QHeaderView::section:hover {{ background: #F1F5F9; }}
 QTableCornerButton::section {{ background: transparent; border: none; }}
 
 /* Combo boxes (arrow is painted by StyledComboBox) */
-QComboBox {{ background: {SURFACE}; border: 1px solid #DCE3EC; border-radius: 9px; padding: 6px 30px 6px 12px; min-height: 20px; color: #334155; font-size: 12px; font-weight: 600; }}
-QComboBox:hover {{ border-color: #C3CEDD; }}
-QComboBox:focus {{ border-color: {ACCENT}; }}
-QComboBox::drop-down {{ border: none; width: 28px; }}
+QComboBox {{ background: {SURFACE}; border: 1px solid #D8E0EB; border-radius: 10px; padding: 7px 30px 7px 12px; min-height: 20px; color: #334155; font-size: 12px; font-weight: 600; }}
+QComboBox:hover {{ background: {SURFACE_ALT}; border-color: #B9C6D8; color: {TEXT}; }}
+QComboBox:focus {{ background: {SURFACE}; border: 1px solid {ACCENT}; }}
+QComboBox:on {{ background: {SURFACE}; border: 1px solid {ACCENT}; }}
+QComboBox:disabled {{ color: {TEXT_MUTED}; background: {SURFACE_ALT}; border-color: {BORDER}; }}
+QComboBox::drop-down {{ border: none; width: 30px; }}
 QComboBox::down-arrow {{ image: none; width: 0px; height: 0px; }}
-QComboBox QAbstractItemView {{ background: {SURFACE}; border: 1px solid #DCE3EC; padding: 4px; outline: 0; color: #334155; font-size: 12px; selection-background-color: {ACCENT_SOFT}; selection-color: {ACCENT_HOVER}; }}
-QComboBox QAbstractItemView::item {{ min-height: 26px; padding: 2px 8px; border-radius: 6px; }}
+QComboBox QAbstractItemView {{ background: {SURFACE}; border: 1px solid #DCE3EC; border-radius: 10px; padding: 5px; outline: 0; color: #334155; font-size: 12px; selection-background-color: {ACCENT_SOFT}; selection-color: {ACCENT_HOVER}; }}
+QComboBox QAbstractItemView::item {{ min-height: 28px; padding: 4px 10px; border-radius: 6px; }}
+QComboBox QAbstractItemView::item:selected {{ background: {ACCENT_SOFT}; color: {ACCENT_HOVER}; }}
+QComboBox QAbstractItemView::item:hover {{ background: #F1F5F9; }}
 
 /* Text areas */
 QPlainTextEdit {{ background: #FBFCFE; border: 1px solid {BORDER}; border-radius: 10px; padding: 10px 12px; color: #1E293B; font-size: 12px; selection-background-color: #DBEAFE; selection-color: {ACCENT_HOVER}; }}

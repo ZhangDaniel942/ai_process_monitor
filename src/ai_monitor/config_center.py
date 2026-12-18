@@ -97,6 +97,22 @@ ROOT_FILES: tuple[RootFileSpec, ...] = (
                  sensitive=True),
 )
 
+# Important system-level configs (monitored read-only; saving needs OS permissions).
+SYSTEM_FILE_SPECS: tuple[tuple[str, str], ...] = (
+    ("/etc/hosts", "系统配置文件"),
+    ("/etc/paths", "系统配置文件"),
+    ("/etc/shells", "系统配置文件"),
+    ("/etc/zshrc", "系统配置文件"),
+    ("/etc/zshenv", "系统配置文件"),
+    ("/etc/zprofile", "系统配置文件"),
+    ("/etc/profile", "系统配置文件"),
+    ("/etc/ssh/ssh_config", "系统配置文件"),
+    ("/etc/ssh/sshd_config", "系统配置文件"),
+    ("/etc/pf.conf", "系统配置文件"),
+    ("/etc/resolv.conf", "系统配置文件"),
+    ("/etc/gitconfig", "系统配置文件"),
+)
+
 DIR_SPECS: tuple[DirSpec, ...] = (
     # AI tool configs (recursive discovery of real config files)
     DirSpec(".claude", "AI 工具配置", max_depth=4,
@@ -369,6 +385,16 @@ def format_mode(mode: int) -> str:
 
 def detect_format(path: Path) -> str:
     name = path.name.lower()
+    if str(path).startswith("/etc/"):
+        if name == "hosts":
+            return "hosts"
+        if name == "ssh_config":
+            return "ssh"
+        if name in {"zshrc", "zshenv", "zprofile", "profile", "bashrc", "bash_profile"}:
+            return "shell"
+        if name == "gitconfig":
+            return "gitconfig"
+        return "text"
     if name in {".zshrc", ".zprofile", ".zshenv", ".zlogin", ".profile",
                 ".bashrc", ".bash_profile"}:
         return "shell"
@@ -458,6 +484,8 @@ def is_sensitive_path(path: Path) -> bool:
 def is_readonly_path(path: Path) -> bool:
     low = str(path).lower()
     name = path.name.lower()
+    if str(path).startswith("/etc/"):
+        return True
     if ".ssh" in low and name != "config":
         return True
     if ".aws" in low:
@@ -514,6 +542,8 @@ def _entry_from_path(path: Path, category: str, *,
                      exists: bool = True) -> ConfigEntry:
     sensitive = sensitive or is_sensitive_path(path)
     read_only = read_only or is_readonly_path(path)
+    if exists and not os.access(path, os.W_OK):
+        read_only = True
     entry = ConfigEntry(
         path=str(path),
         name=_display_name(path),
@@ -681,6 +711,15 @@ def discover_configs(home: Path | None = None) -> list[ConfigEntry]:
             if entry.path not in seen:
                 seen.add(entry.path)
                 entries.append(entry)
+
+    for abs_path, category in SYSTEM_FILE_SPECS:
+        p = Path(abs_path)
+        if not p.exists() or not p.is_file():
+            continue
+        entry = _entry_from_path(p, category, editable=True)
+        if entry.path not in seen:
+            seen.add(entry.path)
+            entries.append(entry)
 
     # Explicitly ignore virtualenv / cache roots even if a broad spec matched.
     blocked = ("/.cache/", "/.venv-mlx/", "/.venv-vllm-metal/", "/.ollama/",
