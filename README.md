@@ -36,6 +36,7 @@ macOS desktop monitor for AI-related processes, process trees, resource usage, l
 - Sessions persist across app restarts. If the Agent is still running when the monitor restarts, the existing session continues instead of being duplicated.
 - Existing process START/STOP events and resource history database are retained.
 - **Configuration Center (macOS):** discovers important user configs (AI tools, shell, dev environment, Python, proxy and app configs) and monitors additions / modifications / deletions; supports syntax-highlighted viewing, sensitive-file redaction, in-app editing with automatic pre-save backup, version history with Diff and restore (including deleted files), backup pruning, syntax/health checks, sensitive secret detection, config relation analysis, and duplicate-config detection. Backups are stored under `~/Library/Application Support/AIProcessMonitor/config_center`.
+- **Environment Configuration Center:** reads the current Monitor process environment and scans common user-level sources (`~/.zshenv`, `~/.zprofile`, `~/.zshrc`, pip, uv, npm, Git, Conda, Docker) plus explicitly selected project `.env` files. It groups proxies, package mirrors and developer settings, shows the effective value, source and file path, and flags duplicates / conflicts. All values are masked by default when they contain API keys, tokens, passwords or URL credentials; the scan never uses sudo, reads SSH private keys, scans the whole disk, or modifies files.
 - launchd user/system service listing in a structured table: each service shows **user/system level**, **已注册 / 运行中 / 已退出** state, **所属程序** (program name inferred from the service label, e.g. Typora or opencode), service name, PID, and **退出状态** (last exit status). System-level services are read with a password prompt (or the native macOS admin prompt) when needed.
 
 ### Metric reference
@@ -133,6 +134,8 @@ The app also lives in the macOS menu bar as a template status icon that adapts t
 ```bash
 uv sync
 uv run python -m ai_monitor.app
+# backend + offscreen UI tests
+QT_QPA_PLATFORM=offscreen uv run python -m unittest discover -s tests -v
 ```
 
 ---
@@ -163,6 +166,7 @@ macOS 桌面端 AI 相关进程、进程树、资源占用、launchd 后台服�
 - 会话在重启监控程序后保持持久化；如果重启时 Agent 仍在运行，已有会话会继续而不是重复创建。
 - 保留已有的进程 START/STOP 事件和资源历史数据库。
 - **配置中心（macOS Configuration Center）：** 自动发现用户目录下重要配置（AI 工具、Shell、开发环境、Python、代理、应用程序配置）及常用系统配置（如 `/etc/hosts`、`/etc/paths`、`/etc/shells`、`/etc/ssh/ssh_config`、`/etc/zshrc`、`/etc/pf.conf`、`/etc/resolv.conf` 等），自动监控新增 / 修改 / 删除；列表按目录层级折叠展示，显示配置名称、所属工具 Logo、所属工具、类型、目录、状态、问题数、备份与最近修改，支持搜索、统一风格的下拉筛选（分类 / 工具 / 类型 / 状态）、多选与复选框批量备份、文件夹级全选、打开所在文件夹；支持语法高亮查看、脱敏敏感文件、内置编辑并保存前自动备份、系统配置文件（`/etc` 等）输入管理员密码后写入与恢复（支持直接密码框或 macOS 系统密码提示）、历史版本 Diff 与单文件 / 已删除文件恢复、备份清理、配置语法与健康检查、敏感信息识别、配置关联关系与重复配置识别。备份默认存放在 `~/Library/Application Support/AIProcessMonitor/config_center`。
+- **环境配置中心（Environment Configuration Center）：** 读取当前 Monitor 进程的环境变量，并扫描 `~/.zshenv`、`~/.zprofile`、`~/.zshrc`、pip、uv、npm、Git、Conda、Docker 等常见用户级配置，以及你明确添加的项目 `.env` / `.env.local`。按代理、镜像源、开发工具、其他分类展示配置项，给出当前生效值、来源、配置文件路径、用途以及重复 / 冲突提示；支持单独筛选、搜索，点击查看来源明细，并可直接打开配置文件或所在目录。API Key、Token、密码及含凭据的地址默认脱敏，可在详情中确认后临时显示。全程只读：不使用 sudo、不读取 SSH 私钥、不扫描整个磁盘、不修改任何文件。
 - 以结构化表格列出 macOS 用户级与系统级 launchd 后台服务：每项服务显示 **用户级 / 系统级**、**已注册 / 运行中 / 已退出** 状态、**所属程序**（从服务名推断，例如 Typora、opencode）、服务名、PID 与 **退出状态**（上次退出码）。系统级服务在需要时通过密码弹窗（或 macOS 原生管理员提示）读取。
 
 ### 指标说明
@@ -260,4 +264,6 @@ cp -R "dist/AI Process Monitor.app" /Applications/
 ```bash
 uv sync
 uv run python -m ai_monitor.app
+# 后端与离屏 UI 测试
+QT_QPA_PLATFORM=offscreen uv run python -m unittest discover -s tests -v
 ```

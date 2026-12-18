@@ -59,6 +59,11 @@ PILL_STYLES = {
     "调试暂停": ("#6D28D9", "#F5F3FF", "#DDD6FE"),
     # launchd service states
     "已注册": ("#0369A1", "#F0F9FF", "#BAE6FD"),
+    # Environment Center source states
+    "生效中": ("#047857", "#ECFDF5", "#A7F3D0"),
+    "配置生效": ("#1D4ED8", "#EFF6FF", "#BFDBFE"),
+    "Shell 配置": ("#0369A1", "#F0F9FF", "#BAE6FD"),
+    "仅声明": ("#B45309", "#FFFBEB", "#FDE68A"),
     # process ownership markers
     "系统": ("#B45309", "#FFFBEB", "#FDE68A"),
     "用户": ("#475569", "#F1F5F9", "#E2E8F0"),

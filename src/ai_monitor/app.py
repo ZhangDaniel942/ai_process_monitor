@@ -22,6 +22,7 @@ from .collector import (
     terminate_process,
 )
 from .config_center_ui import ConfigCenterWidget
+from .environment_center_ui import EnvironmentCenterWidget
 from .dialogs import (
     KillBatchConfirmDialog, KillConfirmDialog, PasswordDialog,
     ProcessDetailDialog,
@@ -178,6 +179,7 @@ class MainWindow(QMainWindow):
         self._build_session_tab()
         self._build_launch_tab()
         self._build_config_tab()
+        self._build_environment_tab()
         self._build_about_tab()
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
@@ -685,6 +687,10 @@ class MainWindow(QMainWindow):
         self.config_center = ConfigCenterWidget()
         self.tabs.addTab(self.config_center, "配置中心")
 
+    def _build_environment_tab(self):
+        self.environment_center = EnvironmentCenterWidget()
+        self.tabs.addTab(self.environment_center, "环境配置")
+
     def _build_about_tab(self):
         tab = QWidget()
         outer = QVBoxLayout(tab)
@@ -705,7 +711,7 @@ class MainWindow(QMainWindow):
         title_row.setSpacing(10)
         title = QLabel("AI Process Monitor")
         title.setStyleSheet("font-size: 22px; font-weight: 700; color: #0F172A;")
-        version = QLabel("v0.4.0")
+        version = QLabel("v0.5.0")
         version.setObjectName("versionChip")
         title_row.addWidget(title)
         title_row.addWidget(version, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -726,6 +732,7 @@ class MainWindow(QMainWindow):
             ("Agent 会话", "按主进程 PID + 启动时间识别会话并持久化保存，记录时长、峰值 CPU、峰值内存与峰值进程数。"),
             ("结束进程", "支持对多个勾选进程批量结束（一次确认）；支持发送 SIGTERM 或 SIGKILL 结束进程，操作前会再次确认，系统进程会额外警示；受 macOS 权限限制，部分系统进程无法结束。"),
             ("配置中心", "自动发现并监控用户目录下的重要配置文件，支持查看、语法高亮、内置编辑、修改前自动备份、历史版本恢复、敏感信息脱敏、配置关联与异常 / 失效 / 重复配置分析。"),
+            ("环境配置中心", "集中查看当前进程环境变量、代理、包镜像源与开发工具配置；扫描 Shell、pip、uv、npm、Git、Conda、Docker 等常见配置文件，标注生效状态、来源、重复与冲突，敏感信息默认脱敏，并支持打开配置文件 / 所在目录。"),
         ]
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -904,6 +911,8 @@ class MainWindow(QMainWindow):
             self.refresh_sessions()
         elif index == 4 and hasattr(self, "config_center"):
             self.config_center.refresh_scan(manual=False)
+        elif index == 5 and hasattr(self, "environment_center"):
+            self.environment_center.refresh_scan(manual=False)
 
     # ----------------------------------------------------------------- overview
     def update_overview(self):

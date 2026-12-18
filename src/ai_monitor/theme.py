@@ -141,6 +141,7 @@ QLineEdit:hover {{ border-color: #C3CEDD; }}
 QLineEdit:focus {{ border: 1px solid {ACCENT}; }}
 QLineEdit#searchBox {{ padding-left: 4px; min-height: 22px; }}
 QLineEdit#filterBox {{ padding: 7px 10px; min-height: 18px; font-size: 12px; }}
+QLineEdit#valueBox {{ background: transparent; border: none; padding: 2px 0; color: {TEXT}; selection-background-color: #DBEAFE; selection-color: {ACCENT_HOVER}; }}
 
 /* Buttons */
 QPushButton {{ background: {SURFACE}; color: #334155; border: 1px solid #D8E0EB; border-radius: 10px; padding: 8px 16px; font-size: 13px; font-weight: 600; }}
