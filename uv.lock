@@ -1,0 +1,136 @@
+version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[[package]]
+name = "daniel-ai-process-monitor"
+version = "0.4.0"
+source = { editable = "." }
+dependencies = [
+    { name = "psutil" },
+    { name = "pyside6" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "psutil", specifier = ">=6.0.0" },
+    { name = "pyside6", specifier = ">=6.7.0" },
+]
+
+[[package]]
+name = "psutil"
+version = "7.2.2"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/aa/c6/d1ddf4abb55e93cebc4f2ed8b5d6dbad109ecb8d63748dd2b20ab5e57ebe/psutil-7.2.2.tar.gz", hash = "sha256:0746f5f8d406af344fd547f1c8daa5f5c33dbc293bb8d6a16d80b4bb88f59372", size = 493740, upload-time = "2026-01-28T18:14:54.428Z" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/51/08/510cbdb69c25a96f4ae523f733cdc963ae654904e8db864c07585ef99875/psutil-7.2.2-cp313-cp313t-macosx_10_13_x86_64.whl", hash = "sha256:2edccc433cbfa046b980b0df0171cd25bcaeb3a68fe9022db0979e7aa74a826b", size = 130595, upload-time = "2026-01-28T18:14:57.293Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/d6/f5/97baea3fe7a5a9af7436301f85490905379b1c6f2dd51fe3ecf24b4c5fbf/psutil-7.2.2-cp313-cp313t-macosx_11_0_arm64.whl", hash = "sha256:e78c8603dcd9a04c7364f1a3e670cea95d51ee865e4efb3556a3a63adef958ea", size = 131082, upload-time = "2026-01-28T18:14:59.732Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/37/d6/246513fbf9fa174af531f28412297dd05241d97a75911ac8febefa1a53c6/psutil-7.2.2-cp313-cp313t-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1a571f2330c966c62aeda00dd24620425d4b0cc86881c89861fbc04549e5dc63", size = 181476, upload-time = "2026-01-28T18:15:01.884Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/b8/b5/9182c9af3836cca61696dabe4fd1304e17bc56cb62f17439e1154f225dd3/psutil-7.2.2-cp313-cp313t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:917e891983ca3c1887b4ef36447b1e0873e70c933afc831c6b6da078ba474312", size = 184062, upload-time = "2026-01-28T18:15:04.436Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/16/ba/0756dca669f5a9300d0cbcbfae9a4c30e446dfc7440ffe43ded5724bfd93/psutil-7.2.2-cp313-cp313t-win_amd64.whl", hash = "sha256:ab486563df44c17f5173621c7b198955bd6b613fb87c71c161f827d3fb149a9b", size = 139893, upload-time = "2026-01-28T18:15:06.378Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/1c/61/8fa0e26f33623b49949346de05ec1ddaad02ed8ba64af45f40a147dbfa97/psutil-7.2.2-cp313-cp313t-win_arm64.whl", hash = "sha256:ae0aefdd8796a7737eccea863f80f81e468a1e4cf14d926bd9b6f5f2d5f90ca9", size = 135589, upload-time = "2026-01-28T18:15:08.03Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/81/69/ef179ab5ca24f32acc1dac0c247fd6a13b501fd5534dbae0e05a1c48b66d/psutil-7.2.2-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:eed63d3b4d62449571547b60578c5b2c4bcccc5387148db46e0c2313dad0ee00", size = 130664, upload-time = "2026-01-28T18:15:09.469Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/7b/64/665248b557a236d3fa9efc378d60d95ef56dd0a490c2cd37dafc7660d4a9/psutil-7.2.2-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:7b6d09433a10592ce39b13d7be5a54fbac1d1228ed29abc880fb23df7cb694c9", size = 131087, upload-time = "2026-01-28T18:15:11.724Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/d5/2e/e6782744700d6759ebce3043dcfa661fb61e2fb752b91cdeae9af12c2178/psutil-7.2.2-cp314-cp314t-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1fa4ecf83bcdf6e6c8f4449aff98eefb5d0604bf88cb883d7da3d8d2d909546a", size = 182383, upload-time = "2026-01-28T18:15:13.445Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/57/49/0a41cefd10cb7505cdc04dab3eacf24c0c2cb158a998b8c7b1d27ee2c1f5/psutil-7.2.2-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:e452c464a02e7dc7822a05d25db4cde564444a67e58539a00f929c51eddda0cf", size = 185210, upload-time = "2026-01-28T18:15:16.002Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/dd/2c/ff9bfb544f283ba5f83ba725a3c5fec6d6b10b8f27ac1dc641c473dc390d/psutil-7.2.2-cp314-cp314t-win_amd64.whl", hash = "sha256:c7663d4e37f13e884d13994247449e9f8f574bc4655d509c3b95e9ec9e2b9dc1", size = 141228, upload-time = "2026-01-28T18:15:18.385Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/f2/fc/f8d9c31db14fcec13748d373e668bc3bed94d9077dbc17fb0eebc073233c/psutil-7.2.2-cp314-cp314t-win_arm64.whl", hash = "sha256:11fe5a4f613759764e79c65cf11ebdf26e33d6dd34336f8a337aa2996d71c841", size = 136284, upload-time = "2026-01-28T18:15:19.912Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/e7/36/5ee6e05c9bd427237b11b3937ad82bb8ad2752d72c6969314590dd0c2f6e/psutil-7.2.2-cp36-abi3-macosx_10_9_x86_64.whl", hash = "sha256:ed0cace939114f62738d808fdcecd4c869222507e266e574799e9c0faa17d486", size = 129090, upload-time = "2026-01-28T18:15:22.168Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/80/c4/f5af4c1ca8c1eeb2e92ccca14ce8effdeec651d5ab6053c589b074eda6e1/psutil-7.2.2-cp36-abi3-macosx_11_0_arm64.whl", hash = "sha256:1a7b04c10f32cc88ab39cbf606e117fd74721c831c98a27dc04578deb0c16979", size = 129859, upload-time = "2026-01-28T18:15:23.795Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/b5/70/5d8df3b09e25bce090399cf48e452d25c935ab72dad19406c77f4e828045/psutil-7.2.2-cp36-abi3-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:076a2d2f923fd4821644f5ba89f059523da90dc9014e85f8e45a5774ca5bc6f9", size = 155560, upload-time = "2026-01-28T18:15:25.976Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/63/65/37648c0c158dc222aba51c089eb3bdfa238e621674dc42d48706e639204f/psutil-7.2.2-cp36-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b0726cecd84f9474419d67252add4ac0cd9811b04d61123054b9fb6f57df6e9e", size = 156997, upload-time = "2026-01-28T18:15:27.794Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/8e/13/125093eadae863ce03c6ffdbae9929430d116a246ef69866dad94da3bfbc/psutil-7.2.2-cp36-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:fd04ef36b4a6d599bbdb225dd1d3f51e00105f6d48a28f006da7f9822f2606d8", size = 148972, upload-time = "2026-01-28T18:15:29.342Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/04/78/0acd37ca84ce3ddffaa92ef0f571e073faa6d8ff1f0559ab1272188ea2be/psutil-7.2.2-cp36-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:b58fabe35e80b264a4e3bb23e6b96f9e45a3df7fb7eed419ac0e5947c61e47cc", size = 148266, upload-time = "2026-01-28T18:15:31.597Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/b4/90/e2159492b5426be0c1fef7acba807a03511f97c5f86b3caeda6ad92351a7/psutil-7.2.2-cp37-abi3-win_amd64.whl", hash = "sha256:eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988", size = 137737, upload-time = "2026-01-28T18:15:33.849Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/8c/c7/7bb2e321574b10df20cbde462a94e2b71d05f9bbda251ef27d104668306a/psutil-7.2.2-cp37-abi3-win_arm64.whl", hash = "sha256:8c233660f575a5a89e6d4cb65d9f938126312bca76d8fe087b947b3a1aaac9ee", size = 134617, upload-time = "2026-01-28T18:15:36.514Z" },
+]
+
+[[package]]
+name = "pyside6"
+version = "6.12.1"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "pyside6-addons" },
+    { name = "pyside6-essentials" },
+    { name = "pyside6-pdf" },
+    { name = "pyside6-webengine" },
+]
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/d0/41/2b11d793a9047e193f7bab061af0c59227930a104486243115b0523e396f/pyside6-6.12.1-cp310-abi3-macosx_14_0_universal2.whl", hash = "sha256:19ece99d33e4094434288013abaaa6ddd64ee1ad26eea30b5ee095e86086228c", size = 3064, upload-time = "2026-12-01T07:47:27.644Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/e8/1e/a4b27457219f540bf251de2ff51d5e13b613d0a66b278172700f60045101/pyside6-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:f118b4e8867da9213c8a802e32db86ffd4a282059d853f04729c43c78620add9", size = 3066, upload-time = "2026-12-01T07:47:28.736Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/bd/6f/a01e4ffb460fd9e2255b755612ceed80b3f8eae2a6cc5fe6019fa73238de/pyside6-6.12.1-cp310-abi3-manylinux_2_39_aarch64.whl", hash = "sha256:104cc9277345d1006763d4402b689864c7713083ab1832e6a2073d86f676a252", size = 3065, upload-time = "2026-12-01T07:47:29.606Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/82/1f/fba083bb3863b45492da1a639313bf2c50136fab08e7cfdc9597fa48fc3d/pyside6-6.12.1-cp310-abi3-win_amd64.whl", hash = "sha256:16e83d63c1d859e028c0073459119afeed041fd37d6d3bd04915460e1bdfedc6", size = 3641, upload-time = "2026-12-01T07:47:30.487Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/42/fd/129468d3388ed0a56161cfecbb9ce1de887bde09bdab0dd5b2809ddb33ab/pyside6-6.12.1-cp310-abi3-win_arm64.whl", hash = "sha256:33a31cc9c329853bc9321426c2f35b9b659e53449368a9ffef6b6025414696e8", size = 3641, upload-time = "2026-12-01T07:47:31.354Z" },
+]
+
+[[package]]
+name = "pyside6-addons"
+version = "6.12.1"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "pyside6-essentials" },
+]
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/e5/15/63e78771d28f34a36652be0289a4969dd2f9172d51fe46e3527242393e62/pyside6_addons-6.12.1-cp310-abi3-macosx_14_0_universal2.whl", hash = "sha256:347dced5ab927f49c2411570d05e96beb0b6f1a8877dc0e2e1f304169a70ef75", size = 90738389, upload-time = "2026-12-01T07:43:19.322Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/dc/de/e479c2f6debdb365029c5e7270636732900d12fcecbe0d6ffb9b1cb0e511/pyside6_addons-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:c6a0f5f9a0b20ee3e90f0213ad91502d42d7537e462aa4f60b5ea4cd0c71acd3", size = 59355089, upload-time = "2026-12-01T07:43:29.748Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/19/fc/17d4c2c1e839ba4178ff2dcf110c6347a97d9467caaba1691109f2ffce70/pyside6_addons-6.12.1-cp310-abi3-manylinux_2_39_aarch64.whl", hash = "sha256:ef4a007254f95fb880a08f68cfe954a9aeb189e0c3483f0f5f0cd6fbea509369", size = 63854034, upload-time = "2026-12-01T07:43:37.065Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/0a/26/fcf4afdbba5c9594b3dab24891363561ef1aafbcbd966914ab834923315e/pyside6_addons-6.12.1-cp310-abi3-win_amd64.whl", hash = "sha256:14c5264550e47d0a0647cee989bb1568021c37c8cec976c39a492a14e9ca2bb7", size = 40544147, upload-time = "2026-12-01T07:43:43.13Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/00/e8/70cb2826b0dbf920c0e2a30b8b972356e36fd99026f6ee38572f262a190e/pyside6_addons-6.12.1-cp310-abi3-win_arm64.whl", hash = "sha256:dc18518ab46ee42508df1e4ac708897c7e4e72f7408d5bca0d4328826f980963", size = 36026978, upload-time = "2026-12-01T07:43:49.014Z" },
+]
+
+[[package]]
+name = "pyside6-essentials"
+version = "6.12.1"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "shiboken6" },
+]
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/5b/3e/1ed44e5d0a6eb2b075b18cd66095f735989310d4c566909c3a5f8b5a2f82/pyside6_essentials-6.12.1-cp310-abi3-macosx_14_0_universal2.whl", hash = "sha256:57145211a3d42fef0e03053e2e95558e9f46e719a7144533b04d50820666c66c", size = 116204328, upload-time = "2026-12-01T07:44:13.292Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/84/58/7ecca315073e1ef37bacc1d5afcf005cb91a9ca1c98224d17cfd7bb252f4/pyside6_essentials-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:a00502f8690532b30eb5a40fc2b9268cb43448c668030812f29b542c09f5cec2", size = 84588205, upload-time = "2026-12-01T07:44:21.52Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/39/0d/1c7559f3bd46a3b2edbf721e55a0bf573a0b6d2e1a111ff6f82594f8ac31/pyside6_essentials-6.12.1-cp310-abi3-manylinux_2_39_aarch64.whl", hash = "sha256:4974e608791e40f5280a5f6f001151705be0a3f5624c789b953a54ca56939b55", size = 83999011, upload-time = "2026-12-01T07:44:30.036Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/6f/f0/8db372b4730d9a847edd7c1007f23a468e5ee529a322a2e7d26fc788186f/pyside6_essentials-6.12.1-cp310-abi3-win_amd64.whl", hash = "sha256:b5b31abbf2d5c64e8b756d81b198744ef62b0a3c47f0e33ca87523fdd369a9ea", size = 81906382, upload-time = "2026-12-01T07:44:40.414Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/fd/e8/6c62f41a10d826ee23f54200359f1388d4eb5f09f035427a71a5345a075a/pyside6_essentials-6.12.1-cp310-abi3-win_arm64.whl", hash = "sha256:5a7896a4778b44305181a25770edd324d6177ca89a984ec8d2327285b8e2cbcd", size = 61959001, upload-time = "2026-12-01T07:44:49.465Z" },
+]
+
+[[package]]
+name = "pyside6-pdf"
+version = "6.12.1.140"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "pyside6-essentials" },
+]
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/8d/89/8dc10d8887a1bd8af03f48349c7622fe8363ede5d822049723bb84fda7aa/pyside6_pdf-6.12.1.140-cp310-abi3-macosx_14_0_universal2.whl", hash = "sha256:14f3b9a39dcc99a46915eb49d145d134b056700031604c52af67e1a0f0a7ff37", size = 8655916, upload-time = "2026-12-01T07:41:47.019Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/89/a7/2336ce055db186452223548fbaa9a4f753bef36fb65fba8abbe102775f80/pyside6_pdf-6.12.1.140-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:e20fb5f050e7e9d18cbbf5bbd067d18d161085f84866d9103b911e08ca45296d", size = 2852138, upload-time = "2026-12-01T07:41:49.781Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/7c/3f/78710f943e2f42bb64b265b62b44f19c045df630a1765d9ca14e36bab24f/pyside6_pdf-6.12.1.140-cp310-abi3-manylinux_2_39_aarch64.whl", hash = "sha256:5a209b55a32887f79d32b1144554f1331df9cf7edc3fe969da47ccaf253e2278", size = 2846953, upload-time = "2026-12-01T07:41:51.434Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/b3/f1/51187623a8d9d226e720f44577cca2319a02dbee69677275c863185b7dde/pyside6_pdf-6.12.1.140-cp310-abi3-win_amd64.whl", hash = "sha256:e52e2bdac52639e09ad5067ef7b1e91f3a1dc992107658e1f500ff2b35bd4f75", size = 2988697, upload-time = "2026-12-01T07:41:53.096Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/3a/36/73de471f5a1f50b80661735260a078b523f73ff7cb26ba9a9b3eb2034930/pyside6_pdf-6.12.1.140-cp310-abi3-win_arm64.whl", hash = "sha256:b0950f50c5a92d58e101f48cdd2bc88de067e943e3c9a4104c9f185571432884", size = 2764514, upload-time = "2026-12-01T07:41:54.782Z" },
+]
+
+[[package]]
+name = "pyside6-webengine"
+version = "6.12.1.140"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "pyside6-addons" },
+]
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/92/38/e04012bbbca28bf3ca133557f6ad73bb60cef0341ee6a5abb845e8fe165b/pyside6_webengine-6.12.1.140-cp310-abi3-macosx_14_0_universal2.whl", hash = "sha256:6489c00197a56cac45544c4cb42c0ccc6acf5b9fc3aa10522b37e4d78c0635ca", size = 250540740, upload-time = "2026-12-01T07:39:16.764Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/e0/7b/73f8ff53d41a89348ab63a83699662bda365810c3fe975f8169e4a255cfb/pyside6_webengine-6.12.1.140-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:f45705ea632c2d54fab512cb158b98e33a6fa7c682c31b5680191c3d67507572", size = 117038031, upload-time = "2026-12-01T07:39:53.951Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/e7/64/a9b3a597f5b608699ca33a9248b6cc4732ba87a332b7f9fd1da99881185c/pyside6_webengine-6.12.1.140-cp310-abi3-manylinux_2_39_aarch64.whl", hash = "sha256:f6e6b33617dfb28612bba2a24c78c5126748599dbdfd385b2fe8efa9d2bfc733", size = 114342851, upload-time = "2026-12-01T07:40:40.332Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/ee/09/342258fc4f1aa13ac3e7052a83d5ad92fdc2bbbceca6a7f47963efee08f8/pyside6_webengine-6.12.1.140-cp310-abi3-win_amd64.whl", hash = "sha256:53e48784eb270d75e2f6551bcb7285a9774f2a645c75d9be1f001d45caea65b6", size = 131976157, upload-time = "2026-12-01T07:41:24.912Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/cf/09/1a11464cfc62fb89109e9fc8ddc8d85255d198b234af6bf7b17449045a9a/pyside6_webengine-6.12.1.140-cp310-abi3-win_arm64.whl", hash = "sha256:2c8d369b7cbb5e8edca61d68460746e5496cf07ff874b3c54f9abc5f6f08aacd", size = 72929, upload-time = "2026-12-01T07:41:28.18Z" },
+]
+
+[[package]]
+name = "shiboken6"
+version = "6.12.1"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/d2/b6/f9ae48ca4831a5c22527453da80348537ef86b418dd6febac4e29d0a317d/shiboken6-6.12.1-cp310-abi3-macosx_14_0_universal2.whl", hash = "sha256:65674daaf4722d392c7d01859bf26a38e878a7a7d9d49ae2a8eba49ff70df084", size = 498476, upload-time = "2026-12-01T07:45:07.508Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/09/5d/9312919bf4b9697d55eab81345e7e549e0d45f0414452ef7624782f5721e/shiboken6-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:d03e14ac31e1c14929ac3962120000165a14d87ffef518c6b06457786c1b6f03", size = 296599, upload-time = "2026-12-01T07:45:09.341Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/bf/0f/bc297bc07a0bd424ea5e098c348536b8c9b40dba7afc3edca3780840894a/shiboken6-6.12.1-cp310-abi3-manylinux_2_39_aarch64.whl", hash = "sha256:dfaa78c84515c0ca6c960092e0482e92792073020afaa986e6ac5d4e35fb4cab", size = 293860, upload-time = "2026-12-01T07:45:11.027Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/d7/6e/afda9ab9c5a148af65ac154815b1a857407e35c3b9a629bf08bceb308ff2/shiboken6-6.12.1-cp310-abi3-win_amd64.whl", hash = "sha256:2f1946526681a6b18c5cb9bc3dd40c30d1eb1e074d5ae092ab05ecdd9b50b8ff", size = 1284082, upload-time = "2026-12-01T07:45:13.553Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/38/a2/99252fc9148b24e223a6ae62ed7ff0f08a89d92e96ffec43635c47d87775/shiboken6-6.12.1-cp310-abi3-win_arm64.whl", hash = "sha256:91d3cc78364fb9c0c493d1d1bf5ea7815d74ddeac7241f714538006c9ff911d0", size = 1857319, upload-time = "2026-12-01T07:45:16.232Z" },
+]
