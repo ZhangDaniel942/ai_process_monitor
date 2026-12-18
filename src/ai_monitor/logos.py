@@ -68,6 +68,7 @@ def logo_key_for_category(category: str) -> str | None:
         "CodeBuddy CLI": "codebuddy",
         "ZCode": "zcode",
         "Qoder CLI": "qoder",
+        "Qoder": "qoder",
         "Ollama": "ollama",
         "Local LLM": "ollama",
     }

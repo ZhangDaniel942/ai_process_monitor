@@ -18,7 +18,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
-    QPushButton, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem,
+    QPushButton, QSizePolicy, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem,
     QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -33,9 +33,10 @@ from .theme import (
     ACCENT, ACCENT_SOFT, AMBER, BLUE, GREEN, RED, SLATE, TEXT,
     TEXT_MUTED, TEXT_SECONDARY, VIOLET, category_color, mono_font,
 )
+from .logos import logo_key_for_category
 from .widgets import (
-    ALIGN_LEFT, ALIGN_RIGHT, SORT_ROLE, EmptyOverlay, SortableTreeWidgetItem,
-    StyledComboBox,
+    ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, LOGO_KEY_ROLE, SORT_ROLE,
+    EmptyOverlay, LogoDelegate, SortableTreeWidgetItem, StyledComboBox,
 )
 
 FOLDER_ROLE = int(Qt.ItemDataRole.UserRole) + 20
@@ -404,6 +405,10 @@ class ConfigCenterWidget(QWidget):
         header.addSpacing(2)
         header.addWidget(hint)
         header.addStretch(1)
+        self.expand_all_btn = QPushButton("折叠全部")
+        self.expand_all_btn.setToolTip("折叠或展开所有目录节点")
+        self.expand_all_btn.clicked.connect(self._toggle_expand_all)
+        header.addWidget(self.expand_all_btn)
         self.reset_filter_btn = QPushButton("重置筛选")
         self.reset_filter_btn.setToolTip("清空搜索与所有筛选条件")
         self.reset_filter_btn.clicked.connect(self._reset_filters)
@@ -421,9 +426,8 @@ class ConfigCenterWidget(QWidget):
         self.search.textChanged.connect(self._rebuild_table)
         left_layout.addWidget(self.search)
 
-        filter_grid = QGridLayout()
-        filter_grid.setHorizontalSpacing(8)
-        filter_grid.setVerticalSpacing(6)
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
         self.category_filter = StyledComboBox()
         self.category_filter.addItem("全部分类")
         for cat in CATEGORY_ORDER:
@@ -444,13 +448,11 @@ class ConfigCenterWidget(QWidget):
         self.status_filter.addItems(["全部状态", "可编辑", "只读 / 敏感", "有风险", "未备份", "已删除"])
         self.status_filter.setToolTip("按状态 / 风险筛选")
         self.status_filter.currentIndexChanged.connect(self._rebuild_table)
-        filter_grid.addWidget(self.category_filter, 0, 0)
-        filter_grid.addWidget(self.tool_filter, 0, 1)
-        filter_grid.addWidget(self.format_filter, 1, 0)
-        filter_grid.addWidget(self.status_filter, 1, 1)
-        filter_grid.setColumnStretch(0, 1)
-        filter_grid.setColumnStretch(1, 1)
-        left_layout.addLayout(filter_grid)
+        for combo in (self.category_filter, self.tool_filter,
+                      self.format_filter, self.status_filter):
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            filter_row.addWidget(combo, 1)
+        left_layout.addLayout(filter_row)
 
         batch_row = QHBoxLayout()
         batch_row.setSpacing(6)
@@ -476,9 +478,10 @@ class ConfigCenterWidget(QWidget):
         left_layout.addLayout(batch_row)
 
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(9)
+        self.tree.setColumnCount(10)
         self.tree.setHeaderLabels([
-            "配置", "所属工具", "类型", "目录", "状态", "问题", "备份", "大小", "最近修改",
+            "配置", "Logo", "所属工具", "类型", "目录", "状态",
+            "问题", "备份", "大小", "最近修改",
         ])
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setAlternatingRowColors(True)
@@ -489,25 +492,29 @@ class ConfigCenterWidget(QWidget):
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_table_context_menu)
         self.tree.itemChanged.connect(self._on_tree_item_changed)
+        self.tree.itemExpanded.connect(self._on_tree_expansion_changed)
+        self.tree.itemCollapsed.connect(self._on_tree_expansion_changed)
         header_view = self.tree.header()
         header_view.setHighlightSections(False)
         header_view.setSectionsClickable(True)
         header_view.setStretchLastSection(True)
         header_view.setMinimumSectionSize(48)
-        widths = {0: 230, 1: 112, 2: 80, 3: 160, 4: 170, 5: 56, 6: 78, 7: 78}
+        widths = {0: 230, 1: 54, 2: 112, 3: 80, 4: 160, 5: 170,
+                  6: 56, 7: 78, 8: 78}
         for col, width in widths.items():
             header_view.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.tree.setColumnWidth(col, width)
-        header_view.setSortIndicator(8, Qt.SortOrder.DescendingOrder)
+        header_view.setSortIndicator(9, Qt.SortOrder.DescendingOrder)
         aligns = {
-            0: ALIGN_LEFT, 1: ALIGN_LEFT, 2: ALIGN_LEFT, 3: ALIGN_LEFT,
-            4: ALIGN_LEFT, 5: ALIGN_RIGHT, 6: ALIGN_LEFT, 7: ALIGN_RIGHT,
-            8: ALIGN_LEFT,
+            0: ALIGN_LEFT, 1: ALIGN_CENTER, 2: ALIGN_LEFT, 3: ALIGN_LEFT,
+            4: ALIGN_LEFT, 5: ALIGN_LEFT, 6: ALIGN_RIGHT, 7: ALIGN_LEFT,
+            8: ALIGN_RIGHT, 9: ALIGN_LEFT,
         }
         for col, align in aligns.items():
             item = self.tree.headerItem()
             if item is not None:
                 item.setTextAlignment(col, align)
+        self.tree.setItemDelegateForColumn(1, LogoDelegate(self.tree))
         self.tree.itemSelectionChanged.connect(self._on_selection_changed)
         left_layout.addWidget(self.tree, 1)
         self.table_empty = EmptyOverlay(self.tree.viewport(), "没有匹配的配置文件")
@@ -924,6 +931,43 @@ class ConfigCenterWidget(QWidget):
         for i in range(self.tree.topLevelItemCount()):
             yield from walk(self.tree.topLevelItem(i))
 
+    @staticmethod
+    def _item_ancestors_expanded(item: QTreeWidgetItem) -> bool:
+        parent = item.parent()
+        while parent is not None:
+            if not parent.isExpanded():
+                return False
+            parent = parent.parent()
+        return True
+
+    def _folder_items_with_children(self) -> list[QTreeWidgetItem]:
+        return [
+            it for it in self._iter_tree_items()
+            if it.data(0, FOLDER_ROLE) is not None and it.childCount() > 0
+        ]
+
+    def _update_expand_button(self) -> None:
+        folders = self._folder_items_with_children()
+        has_expanded = any(it.isExpanded() for it in folders)
+        self.expand_all_btn.setText("折叠全部" if has_expanded else "展开全部")
+        self.expand_all_btn.setToolTip(
+            "折叠所有目录节点" if has_expanded else "展开所有目录节点"
+        )
+
+    def _on_tree_expansion_changed(self, *_args) -> None:
+        self._update_expand_button()
+
+    def _toggle_expand_all(self) -> None:
+        folders = self._folder_items_with_children()
+        if not folders:
+            return
+        expand = not any(it.isExpanded() for it in folders)
+        self.tree.setUpdatesEnabled(False)
+        for it in folders:
+            it.setExpanded(expand)
+        self.tree.setUpdatesEnabled(True)
+        self._update_expand_button()
+
     def _file_items_under(self, item) -> list[QTreeWidgetItem]:
         result: list[QTreeWidgetItem] = []
         def walk(it):
@@ -995,7 +1039,7 @@ class ConfigCenterWidget(QWidget):
         entries = self._filtered_entries()
         tree = self.tree
         header = tree.header()
-        sort_section = header.sortIndicatorSection() if header.isSortIndicatorShown() else 8
+        sort_section = header.sortIndicatorSection() if header.isSortIndicatorShown() else 9
         sort_order = header.sortIndicatorOrder()
 
         collapsed_folders: set[str] = set()
@@ -1016,29 +1060,30 @@ class ConfigCenterWidget(QWidget):
                 item = folder_items.get(folder_path)
                 if item is None:
                     item = SortableTreeWidgetItem([
-                        label, "", "", folder_path if not folder_path.startswith(str(Path.home())) else
+                        label, "", "", "", folder_path if not folder_path.startswith(str(Path.home())) else
                         folder_path.replace(str(Path.home()), "~", 1),
                         "", "", "", "", "",
                     ])
-                    for col in range(9):
-                        item.setTextAlignment(col, ALIGN_LEFT if col not in (5, 7) else ALIGN_RIGHT)
+                    for col in range(10):
+                        item.setTextAlignment(col, ALIGN_LEFT if col not in (6, 8) else ALIGN_RIGHT)
                     item.setSizeHint(0, QSize(0, 40))
                     item.setData(0, FOLDER_ROLE, folder_path)
                     item.setData(0, SORT_ROLE, (1, label.lower()))
-                    item.setData(1, SORT_ROLE, 0)
-                    item.setData(2, SORT_ROLE, "")
-                    item.setData(3, SORT_ROLE, label.lower())
-                    for col in (4, 5, 6, 7, 8):
+                    item.setData(1, SORT_ROLE, "")
+                    item.setData(2, SORT_ROLE, 0)
+                    item.setData(3, SORT_ROLE, "")
+                    item.setData(4, SORT_ROLE, label.lower())
+                    for col in (5, 6, 7, 8, 9):
                         item.setData(col, SORT_ROLE, "")
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                     font = item.font(0)
                     font.setBold(True)
                     item.setFont(0, font)
                     item.setForeground(0, QColor(TEXT_SECONDARY))
-                    item.setForeground(1, QColor(TEXT_MUTED))
-                    item.setForeground(3, QColor(TEXT_MUTED))
+                    item.setForeground(2, QColor(TEXT_MUTED))
+                    item.setForeground(4, QColor(TEXT_MUTED))
                     item.setToolTip(0, folder_path)
-                    item.setToolTip(3, folder_path)
+                    item.setToolTip(4, folder_path)
                     if parent_item is None:
                         tree.addTopLevelItem(item)
                     else:
@@ -1059,6 +1104,7 @@ class ConfigCenterWidget(QWidget):
             cells = [
                 (file_label, (Path(entry.path).name or "").lower(), ALIGN_LEFT,
                  entry.path + ("\n已删除，可从历史版本恢复" if entry.deleted else "")),
+                (tool_name, tool_name.lower(), ALIGN_CENTER, f"所属工具标识：{tool_name}"),
                 (tool_name, tool_name.lower(), ALIGN_LEFT, f"所属工具：{tool_name}"),
                 (fmt_label, fmt_label, ALIGN_LEFT, f"格式：{entry.fmt}"),
                 (directory, directory.lower(), ALIGN_LEFT, str(Path(entry.path).parent)),
@@ -1077,6 +1123,7 @@ class ConfigCenterWidget(QWidget):
                 item.setData(col, SORT_ROLE, sort_value)
                 item.setToolTip(col, tip)
             item.setData(0, Qt.ItemDataRole.UserRole, entry.path)
+            item.setData(1, LOGO_KEY_ROLE, logo_key_for_category(tool_name) or "")
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(
                 0,
@@ -1086,17 +1133,17 @@ class ConfigCenterWidget(QWidget):
             if entry.deleted:
                 item.setForeground(0, QColor(TEXT_MUTED))
             if entry.analysis and entry.analysis.risk:
-                item.setForeground(4, QColor(RED))
-            elif entry.sensitive or entry.read_only:
-                item.setForeground(4, QColor(AMBER))
-            elif entry.editable:
-                item.setForeground(4, QColor(GREEN))
-            if issue_count:
                 item.setForeground(5, QColor(RED))
+            elif entry.sensitive or entry.read_only:
+                item.setForeground(5, QColor(AMBER))
+            elif entry.editable:
+                item.setForeground(5, QColor(GREEN))
+            if issue_count:
+                item.setForeground(6, QColor(RED))
             if not entry.has_backup and not entry.deleted:
-                item.setForeground(6, QColor(AMBER))
+                item.setForeground(7, QColor(AMBER))
             elif entry.has_backup:
-                item.setForeground(6, QColor("#0369A1"))
+                item.setForeground(7, QColor("#0369A1"))
             if folder_item is None:
                 tree.addTopLevelItem(item)
             else:
@@ -1112,8 +1159,8 @@ class ConfigCenterWidget(QWidget):
                 t, c = finalize_folder(item.child(i))
                 total += t
                 checked += c
-            item.setText(1, f"{total} 项")
-            item.setData(1, SORT_ROLE, total)
+            item.setText(2, f"{total} 项")
+            item.setData(2, SORT_ROLE, total)
             state = (Qt.CheckState.Checked if total and checked == total else
                      Qt.CheckState.Unchecked if checked == 0 else
                      Qt.CheckState.PartiallyChecked)
@@ -1132,6 +1179,7 @@ class ConfigCenterWidget(QWidget):
                     set_folder_expansion(item.child(i))
         for i in range(tree.topLevelItemCount()):
             set_folder_expansion(tree.topLevelItem(i))
+        self._update_expand_button()
 
         tree.setSortingEnabled(True)
         if sort_section >= 0:
@@ -1151,25 +1199,27 @@ class ConfigCenterWidget(QWidget):
                 self._selected_path = None
                 self._clear_detail()
             else:
-                parent = selected_item.parent()
-                while parent is not None:
-                    parent.setExpanded(True)
-                    parent = parent.parent()
                 tree.setCurrentItem(selected_item)
                 selected_item.setSelected(True)
-                tree.scrollToItem(selected_item)
+                if self._item_ancestors_expanded(selected_item):
+                    tree.scrollToItem(selected_item)
         elif selected is None and preserve_selection and entries:
             first_file = next((item for item in self._iter_tree_items()
                                if item.data(0, FOLDER_ROLE) is None
                                and item.data(0, Qt.ItemDataRole.UserRole)), None)
             if first_file is not None:
-                parent = first_file.parent()
-                while parent is not None:
-                    parent.setExpanded(True)
-                    parent = parent.parent()
                 tree.setCurrentItem(first_file)
                 first_file.setSelected(True)
-                tree.scrollToItem(first_file)
+                if self._item_ancestors_expanded(first_file):
+                    tree.scrollToItem(first_file)
+        if collapsed_folders:
+            tree.blockSignals(True)
+            for folder_path in collapsed_folders:
+                folder_item = folder_items.get(folder_path)
+                if folder_item is not None and folder_item.childCount():
+                    folder_item.setExpanded(False)
+            tree.blockSignals(False)
+            self._update_expand_button()
         self._update_batch_buttons()
 
     def _on_tree_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
