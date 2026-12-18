@@ -17,12 +17,13 @@ from PySide6.QtWidgets import (
 from .accessibility import install_safe_item_view_accessibility
 from .chart import HistoryChart
 from .collector import (
-    collect_launch_services, collect_processes, enrich_ports,
+    collect_launch_services, collect_process_row, collect_processes, enrich_ports,
     load_system_launch_services, load_system_launch_services_native,
     terminate_process,
 )
 from .config_center_ui import ConfigCenterWidget
 from .environment_center_ui import EnvironmentCenterWidget
+from .port_monitor_ui import PortMonitorWidget
 from .dialogs import (
     KillBatchConfirmDialog, KillConfirmDialog, PasswordDialog,
     ProcessDetailDialog,
@@ -176,6 +177,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.tabs, 1)
         self._build_overview_tab()
         self._build_process_tab()
+        self._build_port_tab()
         self._build_session_tab()
         self._build_launch_tab()
         self._build_config_tab()
@@ -538,6 +540,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(panel, 1)
         self.tabs.addTab(tab, "进程监控")
 
+    def _build_port_tab(self):
+        self.port_monitor = PortMonitorWidget()
+        self.port_monitor.processDetailRequested.connect(self._show_process_by_pid)
+        self.port_monitor.locateProcessRequested.connect(self._locate_process_by_pid)
+        self.tabs.addTab(self.port_monitor, "端口监控")
+
     def _build_session_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -711,7 +719,7 @@ class MainWindow(QMainWindow):
         title_row.setSpacing(10)
         title = QLabel("AI Process Monitor")
         title.setStyleSheet("font-size: 22px; font-weight: 700; color: #0F172A;")
-        version = QLabel("v0.5.0")
+        version = QLabel("v0.6.0")
         version.setObjectName("versionChip")
         title_row.addWidget(title)
         title_row.addWidget(version, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -729,6 +737,7 @@ class MainWindow(QMainWindow):
             ("资源历史趋势", "每 15 秒记录一次各 AI 工具组的 CPU 与内存，保留最近 7 天；图表中两项指标各自独立缩放以展示趋势。"),
             ("进程详情", "双击进程可查看完整命令行、可执行文件、工作目录、用户、监听端口、RSS/VSZ 与空闲时长，并可直接结束该进程。"),
             ("进程树", "按 PID / PPID 展示父子关系，显示 CPU、RSS/VSZ、空闲时长与进程组资源汇总，并标注系统 / 用户进程；勾选复选框或 Shift/Cmd 多选后，可一键批量结束所选进程；右键菜单可结束单个进程或整个进程树。"),
+            ("端口监控", "读取当前用户可见的 TCP LISTEN 与 UDP 本地端口，展示端口号、协议、监听地址、进程名、PID、完整路径和启动时间；支持端口 / 进程搜索、TCP / UDP 筛选、自动刷新、端口反向查询，并可直接打开进程详情或跳转到进程监控。"),
             ("Agent 会话", "按主进程 PID + 启动时间识别会话并持久化保存，记录时长、峰值 CPU、峰值内存与峰值进程数。"),
             ("结束进程", "支持对多个勾选进程批量结束（一次确认）；支持发送 SIGTERM 或 SIGKILL 结束进程，操作前会再次确认，系统进程会额外警示；受 macOS 权限限制，部分系统进程无法结束。"),
             ("配置中心", "自动发现并监控用户目录下的重要配置文件，支持查看、语法高亮、内置编辑、修改前自动备份、历史版本恢复、敏感信息脱敏、配置关联与异常 / 失效 / 重复配置分析。"),
@@ -907,11 +916,13 @@ class MainWindow(QMainWindow):
             self.refresh_history_chart()
         elif index == 1:
             self.render_processes()
-        elif index == 2:
+        elif index == 2 and hasattr(self, "port_monitor"):
+            self.port_monitor.refresh_ports(manual=False)
+        elif index == 3:
             self.refresh_sessions()
-        elif index == 4 and hasattr(self, "config_center"):
+        elif index == 5 and hasattr(self, "config_center"):
             self.config_center.refresh_scan(manual=False)
-        elif index == 5 and hasattr(self, "environment_center"):
+        elif index == 6 and hasattr(self, "environment_center"):
             self.environment_center.refresh_scan(manual=False)
 
     # ----------------------------------------------------------------- overview
@@ -1523,6 +1534,41 @@ class MainWindow(QMainWindow):
         row = next((r for r in self.last_rows if r.pid == pid), None)
         if row:
             self._show_process_detail(row)
+
+    def _show_process_by_pid(self, pid: int) -> None:
+        """Open process details from the Port Monitor tab."""
+        row = next((r for r in self.all_rows if r.pid == pid), None)
+        if row is None:
+            row = next((r for r in self.last_rows if r.pid == pid), None)
+        if row is None:
+            row = collect_process_row(pid)
+        if row is None:
+            QMessageBox.information(
+                self, "无法查看进程",
+                f"无法读取 PID {pid} 的进程信息。\n"
+                "进程可能已退出，或当前权限不足。",
+            )
+            return
+        labels: list[str] = []
+        for entry in getattr(self.port_monitor, "_entries", []):
+            if entry.pid != pid:
+                continue
+            label = f"{entry.port}/{entry.protocol}"
+            if label not in labels:
+                labels.append(label)
+        if labels:
+            row.ports = ", ".join(labels)
+        self._show_process_detail(row)
+
+    def _locate_process_by_pid(self, pid: int) -> None:
+        """Jump from Port Monitor to the matching row in the process tab."""
+        # Ports are opened by all kinds of processes, not only AI tools, so
+        # make sure the process tab is showing the full process list.
+        if self.ai_only.isChecked():
+            self.ai_only.setChecked(False)
+        self.search.setText(str(pid))
+        self.tabs.setCurrentIndex(1)
+        self.refresh()
 
     def open_tool_in_process_tab(self, row, column):
         name_item = self.overview_table.item(row, 0)

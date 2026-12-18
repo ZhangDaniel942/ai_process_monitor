@@ -64,6 +64,9 @@ PILL_STYLES = {
     "配置生效": ("#1D4ED8", "#EFF6FF", "#BFDBFE"),
     "Shell 配置": ("#0369A1", "#F0F9FF", "#BAE6FD"),
     "仅声明": ("#B45309", "#FFFBEB", "#FDE68A"),
+    # Port Monitor protocols
+    "TCP": ("#1D4ED8", "#EFF6FF", "#BFDBFE"),
+    "UDP": ("#6D28D9", "#F5F3FF", "#DDD6FE"),
     # process ownership markers
     "系统": ("#B45309", "#FFFBEB", "#FDE68A"),
     "用户": ("#475569", "#F1F5F9", "#E2E8F0"),
@@ -209,6 +212,17 @@ class ToggleSwitch(QAbstractButton):
         self._anim.setStartValue(self._offset)
         self._anim.setEndValue(target)
         self._anim.start()
+
+    def set_checked_silently(self, checked: bool) -> None:
+        """Set state without emitting ``toggled`` (used while loading prefs)."""
+        self.blockSignals(True)
+        try:
+            self.setChecked(checked)
+        finally:
+            self.blockSignals(False)
+        self._anim.stop()
+        self._offset = 1.0 if checked else 0.0
+        self.update()
 
     def focusInEvent(self, event) -> None:
         self._focus_visible = event.reason() == Qt.FocusReason.TabFocusReason

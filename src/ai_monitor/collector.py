@@ -307,10 +307,24 @@ def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
 
 
 def collect_listening_ports() -> dict[int, list[str]]:
+    """Map PID -> TCP listening ports.
+
+    ``lsof`` is preferred because macOS restricts psutil's global socket
+    listing to the current user, but lsof can still map the sockets macOS
+    exposes.  The psutil path remains as a fallback and for non-macOS hosts.
+    """
+    try:
+        from .port_monitor import tcp_ports_by_pid
+        from_lsof = tcp_ports_by_pid()
+    except Exception:
+        from_lsof = {}
+    if from_lsof:
+        return from_lsof
+
     result: dict[int, list[str]] = {}
     try:
         connections = psutil.net_connections(kind="tcp")
-    except (psutil.AccessDenied, OSError):
+    except (psutil.AccessDenied, psutil.Error, OSError):
         return result
     for conn in connections:
         if conn.status != psutil.CONN_LISTEN or not conn.pid or not conn.laddr:
@@ -320,6 +334,96 @@ def collect_listening_ports() -> dict[int, list[str]]:
         except (AttributeError, TypeError):
             continue
     return {pid: sorted(set(ports), key=lambda x: int(x)) for pid, ports in result.items()}
+
+
+def collect_process_row(pid: int) -> ProcessRow | None:
+    """Build one :class:`ProcessRow` for a PID without scanning every process.
+
+    Used when the port monitor opens a process that is not present in the most
+    recent process-tab snapshot.  Permission failures return ``None`` rather
+    than raising.
+    """
+    try:
+        proc = psutil.Process(pid)
+        name = proc.name() or "—"
+        try:
+            cmdline = proc.cmdline()
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            cmdline = []
+        command = " ".join(str(part) for part in cmdline)
+        try:
+            created = proc.create_time()
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            created = 0.0
+        try:
+            mem = proc.memory_info()
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            mem = None
+        try:
+            cpu = float(proc.cpu_percent(interval=None))
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            cpu = 0.0
+        try:
+            parent = proc.parent()
+            parent_name = parent.name() if parent else ""
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            parent_name = ""
+        try:
+            status = str(proc.status())
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            status = "—"
+        try:
+            exe = proc.exe() or ""
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            exe = ""
+        try:
+            cwd = proc.cwd() or ""
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            cwd = ""
+        try:
+            username = proc.username() or ""
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            username = ""
+        try:
+            ppid = int(proc.ppid())
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            ppid = 0
+
+        rss_mb = (mem.rss / (1024 * 1024)) if mem else 0.0
+        vsz_mb = (mem.vms / (1024 * 1024)) if mem else 0.0
+        started = (
+            datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S")
+            if created else "—"
+        )
+        category = _classify(name, command)
+        ports = collect_listening_ports().get(pid, [])
+        return ProcessRow(
+            pid=pid,
+            ppid=ppid,
+            name=name,
+            command=command,
+            cpu=cpu,
+            memory_mb=rss_mb,
+            started=started,
+            status=status,
+            ai_related=category is not None,
+            parent_name=parent_name,
+            ports=", ".join(ports),
+            category=category or "",
+            root_pid=pid,
+            is_root=True,
+            total_cpu=cpu,
+            total_memory_mb=rss_mb,
+            exe=exe,
+            cwd=cwd,
+            username=username,
+            create_time=float(created or 0.0),
+            vsz_mb=vsz_mb,
+            is_system=_is_system_process(username, exe),
+        )
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess,
+            OSError, ValueError):
+        return None
 
 
 _SERVICE_NOISE_TOKENS = frozenset({
