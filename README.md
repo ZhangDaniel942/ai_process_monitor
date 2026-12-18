@@ -16,6 +16,18 @@ macOS desktop monitor for AI-related processes, process trees, resource usage, l
 - Existing process START/STOP events and resource history database are retained.
 - launchd user/system service listing.
 
+## Menu bar (macOS)
+
+The app also lives in the macOS menu bar as a template status icon that adapts to light and dark menu bars. The tray menu is modeled after [cc-switch](https://github.com/farion1231/cc-switch):
+
+- Live status and summary lines (AI processes, tool groups, total memory, total CPU).
+- **打开主界面** / **立即刷新**.
+- **AI 工具** submenu: one entry per running AI tool with process count, CPU, memory, and state; clicking an entry opens the process tree filtered to that tool.
+- **暂停自动刷新**: stops/resumes the 2.5-second timer while manual refresh still works.
+- **轻量模式（仅菜单栏运行）**: hides the main window and the Dock icon while monitoring keeps running in the background; choose **打开主界面** or any tool entry to restore the window and Dock icon.
+- **关闭窗口时驻留菜单栏** (default on, persisted): closing the main window (red button or `⌘W`) keeps the app running in the menu bar instead of quitting. Turn it off if closing the window should quit the app. **退出** in the menu bar menu always quits.
+- A **隐藏到菜单栏** button in the toolbar hides the window to the menu bar directly.
+
 ## Agent session semantics
 
 - A session begins at the AI root process's OS start time when first observed.

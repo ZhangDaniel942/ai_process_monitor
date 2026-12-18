@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from .chart import HistoryChart
 from .collector import collect_launch_agents, collect_processes, enrich_ports
 from .dialogs import ProcessDetailDialog
+from .menubar import MenuBarController
 from .theme import (
     ACCENT_HOVER, AMBER, BLUE, CPU_COLOR, GREEN, MEMORY_COLOR, SLATE, VIOLET,
     apply_theme, category_color, mono_font,
@@ -84,6 +85,11 @@ class MainWindow(QMainWindow):
         self._launch_request_id = 0
         self._launch_tasks: dict[int, LaunchTask] = {}
         self._launch_full_text = ""
+        self._force_quit = False
+        self._paused = False
+        self._last_updated_at = "--:--:--"
+        self._last_error: str | None = None
+        self._cleaned_up = False
 
         central = QWidget()
         central.setObjectName("centralRoot")
@@ -104,12 +110,18 @@ class MainWindow(QMainWindow):
         self._build_about_tab()
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
+        # macOS menu bar (status item), modeled after cc-switch's tray.
+        self.menubar = MenuBarController(self)
+        self.hide_btn.setVisible(self.menubar.is_tray_available())
+
         # Keyboard shortcuts
         for sequence in ("Meta+R", "Ctrl+R", "F5"):
             shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.activated.connect(self.refresh)
         find_shortcut = QShortcut(QKeySequence("Meta+F"), self)
         find_shortcut.activated.connect(self._focus_search)
+        close_shortcut = QShortcut(QKeySequence("Meta+W"), self)
+        close_shortcut.activated.connect(self.close)
 
         # Background process collection thread
         self._scan_thread = QThread(self)
@@ -119,6 +131,10 @@ class MainWindow(QMainWindow):
         self._scan_worker.finished.connect(self._on_scan_finished)
         self._scan_worker.failed.connect(self._on_scan_failed)
         self._scan_thread.start()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._cleanup)
 
         self.tabs.setFocus()
         self.timer = QTimer(self)
@@ -177,6 +193,12 @@ class MainWindow(QMainWindow):
         self.ai_only.toggled.connect(self._on_ai_only_toggled)
         bar.addWidget(self.ai_only)
         bar.addStretch(1)
+
+        self.hide_btn = QPushButton("隐藏到菜单栏")
+        self.hide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide_btn.setToolTip("隐藏主窗口并驻留菜单栏，监控继续在后台运行（⌘W）")
+        self.hide_btn.clicked.connect(self._hide_to_menubar)
+        bar.addWidget(self.hide_btn)
 
         self.refresh_btn = QPushButton("立即刷新")
         self.refresh_btn.setObjectName("primaryButton")
@@ -576,7 +598,7 @@ class MainWindow(QMainWindow):
             self.tracker.sample_resources(self.all_rows)
             checked = self.ai_only.isChecked()
             self.last_rows = [r for r in self.all_rows if r.ai_related] if checked else list(self.all_rows)
-            self._update_summary_and_status()
+            self._update_summary_and_status(stamp=True)
             self._refresh_visible()
         except Exception as exc:
             self._show_status_error(f"刷新失败：{type(exc).__name__}: {exc}")
@@ -593,24 +615,39 @@ class MainWindow(QMainWindow):
             self.refresh()
 
     def _show_status_error(self, message: str) -> None:
+        self._last_error = message
         self.status_dot.setStyleSheet("background: #DC2626; border-radius: 4px;")
         self.status_label.setText(message)
         self.status_label.setToolTip(message)
+        menubar = getattr(self, "menubar", None)
+        if menubar is not None:
+            menubar.update_status()
 
-    def _update_summary_and_status(self) -> None:
+    def _update_summary_and_status(self, *, stamp: bool = False) -> None:
         ai_rows = [r for r in self.all_rows if r.ai_related]
         roots = [r for r in ai_rows if r.pid == r.root_pid]
         groups = {(r.category or r.name) for r in roots}
         total_mem = sum(r.memory_mb for r in ai_rows)
         shown = len(self.last_rows)
+        refresh_note = "已暂停自动刷新" if self._paused else "自动刷新 2.5 秒"
         self.summary.setText(
             f"当前显示 {shown} 个进程   ·   AI 工具组 {len(groups)} 个   ·   "
-            f"可见进程内存合计 {total_mem:,.0f} MB   ·   自动刷新 2.5 秒   ·   双击进程查看详情"
+            f"可见进程内存合计 {total_mem:,.0f} MB   ·   {refresh_note}   ·   双击进程查看详情"
         )
-        now = datetime.now().strftime("%H:%M:%S")
-        self.status_dot.setStyleSheet("background: #10B981; border-radius: 4px;")
-        self.status_label.setText(f"实时监控中 · 最后刷新 {now} · {shown} 个进程")
+        if stamp:
+            self._last_updated_at = datetime.now().strftime("%H:%M:%S")
+            self._last_error = None
+        last_updated = self._last_updated_at
+        if self._paused:
+            self.status_dot.setStyleSheet("background: #F59E0B; border-radius: 4px;")
+            self.status_label.setText(f"自动刷新已暂停 · 最后刷新 {last_updated} · {shown} 个进程")
+        else:
+            self.status_dot.setStyleSheet("background: #10B981; border-radius: 4px;")
+            self.status_label.setText(f"实时监控中 · 最后刷新 {last_updated} · {shown} 个进程")
         self.status_label.setToolTip("")
+        menubar = getattr(self, "menubar", None)
+        if menubar is not None:
+            menubar.update_status()
 
     def _on_ai_only_toggled(self, checked: bool) -> None:
         if not self.all_rows:
@@ -1032,25 +1069,88 @@ class MainWindow(QMainWindow):
                 filtered.append(line)
         self.launch_text.setPlainText("\n".join(filtered))
 
-    def closeEvent(self, event):
+    # ------------------------------------------------------------ window / tray
+    def _hide_to_menubar(self) -> None:
+        menubar = getattr(self, "menubar", None)
+        if menubar is not None and menubar.is_tray_available():
+            menubar.minimize_to_menubar()
+
+    def show_window(self, tab_index: int | None = None, search: str | None = None) -> None:
+        """Show/restore the main window (called from the menu bar)."""
+        if tab_index is not None and 0 <= tab_index < self.tabs.count():
+            self.tabs.setCurrentIndex(tab_index)
+        if search is not None:
+            self.search.setText(search)
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def set_auto_refresh(self, enabled: bool) -> None:
+        self._paused = not enabled
+        if not self._closing:
+            if enabled:
+                if not self.timer.isActive():
+                    self.timer.start(2500)
+            else:
+                self.timer.stop()
+        self._update_summary_and_status()
+
+    def quit_app(self) -> None:
+        """Really quit the app (menu bar "退出" / Cmd+Q)."""
+        self._force_quit = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def _cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
         self._closing = True
-        self.timer.stop()
-        if self._scan_thread.isRunning():
-            self._scan_thread.quit()
-            if not self._scan_thread.wait(4000):
-                self._scan_thread.requestInterruption()
-                self._scan_thread.quit()
-                self._scan_thread.wait(1000)
+        if hasattr(self, "timer"):
+            self.timer.stop()
+        menubar = getattr(self, "menubar", None)
+        if menubar is not None:
+            menubar.hide()
+        thread = getattr(self, "_scan_thread", None)
+        if thread is not None and thread.isRunning():
+            thread.quit()
+            if not thread.wait(4000):
+                thread.requestInterruption()
+                thread.quit()
+                thread.wait(1000)
         try:
             self.tracker.close()
         except Exception:
             pass
+
+    def closeEvent(self, event):
+        menubar = getattr(self, "menubar", None)
+        if (
+            not self._force_quit
+            and menubar is not None
+            and menubar.is_tray_available()
+            and menubar.stay_on_close
+        ):
+            # Close button / Cmd+W: stay alive in the menu bar like cc-switch.
+            event.ignore()
+            menubar.minimize_to_menubar()
+            return
+        self._cleanup()
         event.accept()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
 
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Daniel AI Process Monitor")
+    app.setQuitOnLastWindowClosed(False)
     apply_theme(app)
     window = MainWindow()
     window.show()
