@@ -54,6 +54,13 @@ PILL_STYLES = {
     "僵尸": ("#B91C1C", "#FEF2F2", "#FECACA"),
     "已退出": ("#B91C1C", "#FEF2F2", "#FECACA"),
     "调试暂停": ("#6D28D9", "#F5F3FF", "#DDD6FE"),
+    # launchd service states
+    "已注册": ("#0369A1", "#F0F9FF", "#BAE6FD"),
+    # process ownership markers
+    "系统": ("#B45309", "#FFFBEB", "#FDE68A"),
+    "用户": ("#475569", "#F1F5F9", "#E2E8F0"),
+    "用户级": ("#475569", "#F1F5F9", "#E2E8F0"),
+    "系统级": ("#B45309", "#FFFBEB", "#FDE68A"),
 }
 
 

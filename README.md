@@ -24,7 +24,8 @@ macOS desktop monitor for AI-related processes, process trees, resource usage, l
 - **Process metrics:** CPU usage, RSS (resident physical memory), VSZ (virtual memory size), process state, idle duration, start time, listening ports, and full command line.
 - **Idle duration:** continuous time during which a process has used less than 0.5% CPU. It is tracked per PID + process start time and persisted in SQLite, so it survives app restarts. Use it together with CPU/RSS to decide whether an AI process is safe to terminate.
 - **Process detail:** double-click a process to inspect executable path, working directory, user, ports, RSS, VSZ, idle duration, and full command line; processes can also be terminated from this dialog.
-- **Kill processes:** select a process and click **结束选中进程** (or press Delete), right-click it, or use the button inside the process detail dialog. You can send SIGTERM, force-kill with SIGKILL, or terminate the selected process together with its child process tree.
+- **Kill processes:** tick the checkbox next to any process (or Shift/Cmd-click to multi-select) and click **结束勾选进程** (or press Delete) to terminate them together in one confirmation; right-click a process, or use the button inside the process detail dialog, for more options. You can send SIGTERM, force-kill with SIGKILL, or terminate a process together with its child process tree.
+- Every process is marked as a **system** or **user** process (system = owned by root or a reserved `_` account), so you know before killing; system processes also trigger an extra warning.
 - Every termination asks for confirmation and refuses PID 1, the monitor itself, and reused PIDs. Permission errors from processes owned by other users are reported without changing anything else.
 - **Configurable refresh interval:** choose 1, 2.5 (default), 5, 10, 30, or 60 seconds from the **刷新间隔** selector in the toolbar. The setting takes effect immediately, persists across restarts, and remains in effect across menu-bar pause/resume.
 - SQLite resource history sampled every 15 seconds; keeps the most recent 7 days.
@@ -33,7 +34,7 @@ macOS desktop monitor for AI-related processes, process trees, resource usage, l
 - Session records include start/end observation time, elapsed duration, peak CPU, peak memory, last observed CPU/memory, and peak child-process count.
 - Sessions persist across app restarts. If the Agent is still running when the monitor restarts, the existing session continues instead of being duplicated.
 - Existing process START/STOP events and resource history database are retained.
-- launchd user/system service listing.
+- launchd user/system service listing in a structured table: each service shows **user/system level**, **已注册 / 运行中 / 已退出** state, **所属程序** (program name inferred from the service label, e.g. Typora or opencode), service name, PID, and **退出状态** (last exit status). System-level services are read with a password prompt (or the native macOS admin prompt) when needed.
 
 ### Metric reference
 
@@ -148,7 +149,8 @@ macOS 桌面端 AI 相关进程、进程树、资源占用、launchd 后台服�
 - **进程指标：** CPU 使用率、RSS（实际驻留物理内存）、VSZ（虚拟内存大小）、进程状态、空闲时长、启动时间、监听端口和完整命令行。
 - **空闲时长：** 进程连续使用 CPU 低于 0.5% 的时长，按 PID + 进程启动时间识别并持久化到 SQLite，重启监控程序后仍可保留，方便结合 CPU / RSS 判断是否可以结束进程。
 - **进程详情：** 双击进程可查看可执行文件、工作目录、用户、监听端口、RSS、VSZ、空闲时长和完整命令行，也可在详情对话框中直接结束进程。
-- **结束进程：** 在「进程监控」中选中进程后点击 **结束选中进程**（或按 Delete），也可以右键进程或使用进程详情对话框中的按钮。支持发送 SIGTERM、使用 SIGKILL 强制结束，或连同整个子进程树一起结束。
+- **结束进程：** 在「进程监控」中勾选进程前的复选框（或 Shift/Cmd 点击多选），点击 **结束勾选进程**（或按 Delete）会作为一组、一次确认后批量结束；也可以右键单个进程或使用进程详情对话框中的按钮。支持发送 SIGTERM、使用 SIGKILL 强制结束，或连同整个子进程树一起结束。
+- 每个进程都会标注为 **系统 / 用户** 进程（系统进程 = 由 root 或保留的 `_` 账户运行），结束前可据此判断；结束系统进程时还会额外弹出警告。
 - 每次结束操作都会二次确认；始终拒绝结束 PID 1、监控程序自身以及已被复用的 PID。遇到其他用户进程的权限错误时会如实提示，不会改动其他进程。
 - **可配置刷新间隔：** 工具栏的 **刷新间隔** 下拉框支持 1、2.5（默认）、5、10、30、60 秒。修改后立即生效并自动保存，重启后保持；在菜单栏暂停后再恢复也会沿用已设置的间隔。
 - SQLite 资源历史每 15 秒采样一次，保留最近 7 天。
@@ -157,7 +159,7 @@ macOS 桌面端 AI 相关进程、进程树、资源占用、launchd 后台服�
 - 会话记录包含开始/结束观察时间、运行时长、峰值 CPU、峰值内存、最后观察到的 CPU/内存以及峰值子进程数。
 - 会话在重启监控程序后保持持久化；如果重启时 Agent 仍在运行，已有会话会继续而不是重复创建。
 - 保留已有的进程 START/STOP 事件和资源历史数据库。
-- 列出 macOS 用户级与系统级 launchd 后台服务。
+- 以结构化表格列出 macOS 用户级与系统级 launchd 后台服务：每项服务显示 **用户级 / 系统级**、**已注册 / 运行中 / 已退出** 状态、**所属程序**（从服务名推断，例如 Typora、opencode）、服务名、PID 与 **退出状态**（上次退出码）。系统级服务在需要时通过密码弹窗（或 macOS 原生管理员提示）读取。
 
 ### 指标说明
 

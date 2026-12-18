@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QPalette
+import os
+import tempfile
+
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import (
+    QColor, QFont, QFontDatabase, QFontInfo, QPainter, QPalette, QPen, QPixmap,
+)
 from PySide6.QtWidgets import QApplication
 
 # Core palette
@@ -165,9 +171,14 @@ QTabBar::tab:focus {{ border-color: #B9C6D8; }}
 /* Tables and trees */
 QTableWidget, QTreeWidget {{ background: transparent; border: none; outline: 0; alternate-background-color: #FAFBFD; color: #1E293B; font-size: 13px; selection-background-color: {ACCENT_SOFT}; selection-color: {ACCENT_HOVER}; }}
 QTableWidget::item {{ border: none; border-bottom: 1px solid #F1F5F9; padding: 0px 12px; }}
-QTreeWidget::item {{ border: none; border-bottom: 1px solid #F1F5F9; padding: 6px 8px; }}
+QTreeWidget::item {{ border: none; border-bottom: 1px solid #F1F5F9; padding: 0px 12px; }}
 QTableWidget::item:hover, QTreeWidget::item:hover {{ background: #F8FAFC; }}
 QTableWidget::item:selected, QTreeWidget::item:selected {{ background: {ACCENT_SOFT}; color: {ACCENT_HOVER}; }}
+QTreeWidget::indicator {{ width: 16px; height: 16px; margin-right: 4px; }}
+QTreeWidget::indicator:unchecked {{ background: #FFFFFF; border: 1.5px solid #B6C2D2; border-radius: 4px; }}
+QTreeWidget::indicator:unchecked:hover {{ border-color: {ACCENT}; }}
+QTreeWidget::indicator:checked {{ background: {ACCENT}; border: 1.5px solid {ACCENT}; border-radius: 4px; image: url("__CHECK_ICON__"); }}
+QTreeWidget::indicator:checked:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
 QHeaderView {{ background: transparent; }}
 QHeaderView::section {{ background: transparent; color: {TEXT_SECONDARY}; border: none; border-bottom: 1px solid #E2E8F0; border-right: 1px solid #DCE3EC; padding: 8px 12px; font-size: 12px; font-weight: 600; }}
 QHeaderView::section:hover {{ background: #F1F5F9; }}
@@ -199,6 +210,35 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: 
 """
 
 
+def check_icon_path() -> str:
+    """Generate a small white check-mark PNG for the checkbox stylesheet.
+
+    Qt stylesheets do not load ``data:`` URIs reliably, so the check mark is
+    rendered once with QPainter and written to a temp file referenced via url().
+    """
+    path = os.path.join(tempfile.gettempdir(), "ai-process-monitor-check.png")
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            return path
+        if QApplication.instance() is None:
+            return ""
+        pixmap = QPixmap(32, 32)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor("#FFFFFF"), 4.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(6.4, 16.8), QPointF(12.8, 23.2))
+        painter.drawLine(QPointF(12.8, 23.2), QPointF(25.6, 8.8))
+        painter.end()
+        pixmap.save(path, "PNG")
+    except OSError:
+        return ""
+    return path
+
+
 def apply_theme(app: QApplication) -> None:
     """Apply a consistent light Fusion-based look regardless of macOS appearance."""
     app.setStyle("Fusion")
@@ -222,4 +262,4 @@ def apply_theme(app: QApplication) -> None:
     font = QFontDatabase.systemFont(QFontDatabase.GeneralFont)
     font.setPixelSize(13)
     app.setFont(font)
-    app.setStyleSheet(STYLESHEET)
+    app.setStyleSheet(STYLESHEET.replace("__CHECK_ICON__", check_icon_path()))

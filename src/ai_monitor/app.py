@@ -4,21 +4,26 @@ import sys
 from datetime import datetime
 
 from PySide6.QtCore import (
-    QObject, QRunnable, Qt, QThread, QThreadPool, QTimer, Signal, Slot,
+    QObject, QRunnable, QSize, Qt, QThread, QThreadPool, QTimer, Signal, Slot,
 )
 from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-    QPlainTextEdit, QPushButton, QTableWidget, QTabWidget, QTreeWidget,
+    QPushButton, QTableWidget, QTabWidget, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .chart import HistoryChart
 from .collector import (
-    collect_launch_agents, collect_processes, enrich_ports, terminate_process,
+    collect_launch_services, collect_processes, enrich_ports,
+    load_system_launch_services, load_system_launch_services_native,
+    terminate_process,
 )
-from .dialogs import KillConfirmDialog, ProcessDetailDialog
+from .dialogs import (
+    KillBatchConfirmDialog, KillConfirmDialog, PasswordDialog,
+    ProcessDetailDialog,
+)
 from .menubar import MenuBarController, create_settings
 from .theme import (
     ACCENT_HOVER, AMBER, BLUE, CPU_COLOR, GREEN, MEMORY_COLOR, SLATE, VIOLET,
@@ -35,6 +40,8 @@ from .widgets import (
 
 REFRESH_INTERVAL_KEY = "monitor/refresh_interval_ms"
 DEFAULT_REFRESH_INTERVAL_MS = 2500
+SEARCH_DEBOUNCE_MS = 200
+PROCESS_ROW_HEIGHT = 40
 REFRESH_INTERVAL_OPTIONS = (
     ("1 秒", 1000),
     ("2.5 秒", 2500),
@@ -67,11 +74,11 @@ class ScanWorker(QObject):
 
 
 class LaunchSignals(QObject):
-    done = Signal(int, str, str)
+    done = Signal(int, object)
 
 
 class LaunchTask(QRunnable):
-    """Reads launchctl output in the global thread pool."""
+    """Reads user + system launchd services in the global thread pool."""
 
     def __init__(self, request_id: int):
         super().__init__()
@@ -80,10 +87,35 @@ class LaunchTask(QRunnable):
 
     def run(self) -> None:
         try:
-            output, note = collect_launch_agents()
+            data = collect_launch_services()
         except Exception as exc:
-            output, note = f"读取失败：{exc}", ""
-        self.signals.done.emit(self.request_id, output, note)
+            data = {
+                "user": [], "system": [],
+                "user_note": f"读取失败：{exc}",
+                "system_note": f"读取失败：{exc}",
+            }
+        self.signals.done.emit(self.request_id, data)
+
+
+class SystemLaunchTask(QRunnable):
+    """Reads system-level services using a password or the native prompt."""
+
+    def __init__(self, request_id: int, *, password: str | None = None, native: bool = False):
+        super().__init__()
+        self.request_id = request_id
+        self.password = password
+        self.native = native
+        self.signals = LaunchSignals()
+
+    def run(self) -> None:
+        try:
+            if self.native:
+                services, note = load_system_launch_services_native()
+            else:
+                services, note = load_system_launch_services(self.password)
+        except Exception as exc:
+            services, note = [], f"读取失败：{exc}"
+        self.signals.done.emit(self.request_id, {"services": services, "note": note})
 
 
 class MainWindow(QMainWindow):
@@ -106,13 +138,16 @@ class MainWindow(QMainWindow):
         self._rescan_pending = False
         self._closing = False
         self._launch_request_id = 0
-        self._launch_tasks: dict[int, LaunchTask] = {}
-        self._launch_full_text = ""
+        self._launch_tasks: dict[int, QRunnable] = {}
+        self._user_services: list[dict] = []
+        self._system_services: list[dict] = []
+        self._system_note: str = ""
         self._force_quit = False
         self._paused = False
         self._last_updated_at = "--:--:--"
         self._last_error: str | None = None
         self._cleaned_up = False
+        self._checked_pids: set[int] = set()
 
         central = QWidget()
         central.setObjectName("centralRoot")
@@ -122,6 +157,14 @@ class MainWindow(QMainWindow):
         root.setSpacing(12)
         root.addLayout(self._build_header())
         root.addLayout(self._build_toolbar())
+
+        # Debounced search: rebuilding a full process tree on every keystroke
+        # (especially with "AI only" off) blocks the UI thread, so coalesce
+        # rapid input into a single render after a short pause.
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(SEARCH_DEBOUNCE_MS)
+        self._search_timer.timeout.connect(self._apply_search)
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("mainTabs")
@@ -213,16 +256,6 @@ class MainWindow(QMainWindow):
     def _build_toolbar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
         bar.setSpacing(12)
-        self.search = QLineEdit()
-        self.search.setObjectName("searchBox")
-        self.search.setPlaceholderText("搜索进程名、命令、PID、端口、分类…")
-        self.search.setClearButtonEnabled(True)
-        self.search.addAction(search_icon(), QLineEdit.ActionPosition.LeadingPosition)
-        self.search.setMinimumWidth(260)
-        self.search.setMaximumWidth(560)
-        self.search.textChanged.connect(self.render_processes)
-        bar.addWidget(self.search, 1)
-
         self.ai_only = ToggleSwitch("仅显示 AI 相关进程")
         self.ai_only.setChecked(True)
         self.ai_only.setToolTip("关闭后会在进程树中显示系统内所有进程")
@@ -244,13 +277,20 @@ class MainWindow(QMainWindow):
         self.refresh_interval.currentIndexChanged.connect(self._on_refresh_interval_changed)
         bar.addWidget(self.refresh_interval)
 
-        self.kill_btn = QPushButton("结束选中进程")
+        self.clear_check_btn = QPushButton("清除勾选")
+        self.clear_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_check_btn.setEnabled(False)
+        self.clear_check_btn.setToolTip("取消所有已勾选（准备结束）的进程")
+        self.clear_check_btn.clicked.connect(self._clear_checked)
+        bar.addWidget(self.clear_check_btn)
+
+        self.kill_btn = QPushButton("结束勾选进程")
         self.kill_btn.setObjectName("dangerOutlineButton")
         self.kill_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.kill_btn.setEnabled(False)
         self.kill_btn.setToolTip(
-            "结束「进程监控」中选中的进程（发送 SIGTERM，Delete 快捷键）；"
-            "右键可选择强制结束或结束进程树"
+            "结束「进程监控」中已勾选的进程（勾选多行可批量结束，发送 SIGTERM，Delete 快捷键）；"
+            "未勾选时会结束当前选中的进程；右键可选择强制结束或结束进程树"
         )
         self.kill_btn.clicked.connect(self._kill_selected_process)
         bar.addWidget(self.kill_btn)
@@ -386,24 +426,59 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(0, 10, 0, 0)
         layout.setSpacing(12)
-        self.summary = QLabel("正在采集进程信息…")
-        self.summary.setObjectName("summaryBar")
-        layout.addWidget(self.summary)
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
+        self.card_shown = MetricCard(
+            "当前显示进程", accent=BLUE, unit="个", caption="当前筛选条件下展示的进程数",
+        )
+        self.card_groups = MetricCard(
+            "AI 工具组", accent=VIOLET, unit="组", caption="按工具分类汇总",
+        )
+        self.card_proc_mem = MetricCard(
+            "可见进程内存合计", accent=AMBER, unit="MB", caption="当前显示进程的 RSS 内存合计",
+        )
+        self.card_refresh = MetricCard(
+            "自动刷新", accent=GREEN, caption="双击查看详情 · 右键结束进程",
+        )
+        for card in (self.card_shown, self.card_groups, self.card_proc_mem, self.card_refresh):
+            cards.addWidget(card, 1)
+        layout.addLayout(cards)
 
         panel = QFrame()
         panel.setObjectName("panel")
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(16, 12, 16, 12)
-        panel_layout.setSpacing(0)
+        panel_layout.setSpacing(10)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        title = QLabel("进程列表")
+        title.setObjectName("panelTitle")
+        hint = QLabel("搜索仅作用于进程监控 · 支持进程名、命令、PID、端口、分类")
+        hint.setObjectName("panelHint")
+        bar.addWidget(title)
+        bar.addSpacing(4)
+        bar.addWidget(hint)
+        bar.addStretch(1)
+        self.search = QLineEdit()
+        self.search.setObjectName("searchBox")
+        self.search.setPlaceholderText("搜索进程名、命令、PID、端口、分类…")
+        self.search.setClearButtonEnabled(True)
+        self.search.addAction(search_icon(), QLineEdit.ActionPosition.LeadingPosition)
+        self.search.setMinimumWidth(240)
+        self.search.setMaximumWidth(340)
+        self.search.textChanged.connect(self._on_search_changed)
+        bar.addWidget(self.search)
+        panel_layout.addLayout(bar)
 
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(13)
+        self.tree.setColumnCount(14)
         self.tree.setHeaderLabels([
-            "进程 / PID", "PPID", "分类", "CPU %", "RSS MB", "VSZ MB",
+            "进程 / PID", "PPID", "分类", "系统", "CPU %", "RSS MB", "VSZ MB",
             "空闲时长", "组 CPU %", "组内存 MB", "启动时间", "状态",
             "监听端口", "命令行",
         ])
-        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setAlternatingRowColors(True)
         self.tree.setUniformRowHeights(True)
         self.tree.setSortingEnabled(True)
@@ -416,35 +491,39 @@ class MainWindow(QMainWindow):
         header.setStretchLastSection(True)
         header.setMinimumSectionSize(44)
         widths = {
-            0: 236, 1: 70, 2: 110, 3: 66, 4: 80, 5: 96, 6: 106,
-            7: 84, 8: 94, 9: 160, 10: 86, 11: 84,
+            0: 250, 1: 70, 2: 110, 3: 76, 4: 66, 5: 80, 6: 96, 7: 106,
+            8: 84, 9: 94, 10: 160, 11: 86, 12: 84,
         }
         for col, width in widths.items():
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.tree.setColumnWidth(col, width)
-        header.setSectionResizeMode(12, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(13, QHeaderView.ResizeMode.Stretch)
         header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         aligns = {
-            0: ALIGN_LEFT, 1: ALIGN_RIGHT, 2: ALIGN_LEFT, 3: ALIGN_RIGHT,
+            0: ALIGN_LEFT, 1: ALIGN_RIGHT, 2: ALIGN_LEFT, 3: ALIGN_LEFT,
             4: ALIGN_RIGHT, 5: ALIGN_RIGHT, 6: ALIGN_RIGHT, 7: ALIGN_RIGHT,
-            8: ALIGN_RIGHT, 9: ALIGN_LEFT, 10: ALIGN_LEFT, 11: ALIGN_RIGHT,
-            12: ALIGN_LEFT,
+            8: ALIGN_RIGHT, 9: ALIGN_RIGHT, 10: ALIGN_LEFT, 11: ALIGN_LEFT,
+            12: ALIGN_RIGHT, 13: ALIGN_LEFT,
         }
         tree_model = self.tree.model()
         for col, align in aligns.items():
             tree_model.setHeaderData(col, Qt.Orientation.Horizontal, align, Qt.ItemDataRole.TextAlignmentRole)
-        tree_model.setHeaderData(4, Qt.Orientation.Horizontal, "RSS MB：实际驻留物理内存", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(5, Qt.Orientation.Horizontal, "VSZ MB：虚拟内存大小", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(6, Qt.Orientation.Horizontal, "空闲时长：连续未使用 CPU 的时长（CPU < 0.5% 视为空闲，按 PID + 启动时间持久化跟踪）", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(7, Qt.Orientation.Horizontal, "进程组 CPU %：AI 主进程及其所有子进程的 CPU 合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(8, Qt.Orientation.Horizontal, "进程组内存 MB：AI 主进程及其所有子进程的 RSS 内存合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(12, Qt.Orientation.Horizontal, "完整命令行，悬停可查看", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(3, Qt.Orientation.Horizontal, "是否系统进程（由 root 或系统账户运行）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(5, Qt.Orientation.Horizontal, "RSS MB：实际驻留物理内存", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(6, Qt.Orientation.Horizontal, "VSZ MB：虚拟内存大小", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(7, Qt.Orientation.Horizontal, "空闲时长：连续未使用 CPU 的时长（CPU < 0.5% 视为空闲，按 PID + 启动时间持久化跟踪）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(8, Qt.Orientation.Horizontal, "进程组 CPU %：AI 主进程及其所有子进程的 CPU 合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(9, Qt.Orientation.Horizontal, "进程组内存 MB：AI 主进程及其所有子进程的 RSS 内存合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(13, Qt.Orientation.Horizontal, "完整命令行，悬停可查看", Qt.ItemDataRole.ToolTipRole)
         self.tree.setItemDelegateForColumn(2, DotDelegate(self.tree))
-        self.tree.setItemDelegateForColumn(10, PillDelegate(self.tree))
+        self.tree.setItemDelegateForColumn(3, PillDelegate(self.tree))
+        self.tree.setItemDelegateForColumn(11, PillDelegate(self.tree))
         self.tree.itemDoubleClicked.connect(self.show_process_detail)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_process_context_menu)
         self.tree.currentItemChanged.connect(self._on_tree_selection_changed)
+        self.tree.itemSelectionChanged.connect(self._update_kill_button)
+        self.tree.itemChanged.connect(self._on_tree_item_changed)
         panel_layout.addWidget(self.tree)
         self.process_empty = EmptyOverlay(self.tree.viewport(), "没有符合条件的进程")
         layout.addWidget(panel, 1)
@@ -536,9 +615,9 @@ class MainWindow(QMainWindow):
         panel_layout.setSpacing(10)
         bar = QHBoxLayout()
         bar.setSpacing(8)
-        title = QLabel("macOS launchd 后台任务")
+        title = QLabel("macOS launchd 后台服务")
         title.setObjectName("panelTitle")
-        hint = QLabel("用户级 LaunchAgents 与系统级 LaunchDaemons")
+        hint = QLabel("用户级 LaunchAgents 与系统级 LaunchDaemons · 已注册 / 运行中 / 已退出")
         hint.setObjectName("panelHint")
         bar.addWidget(title)
         bar.addSpacing(4)
@@ -546,27 +625,53 @@ class MainWindow(QMainWindow):
         bar.addStretch(1)
         self.launch_filter = QLineEdit()
         self.launch_filter.setObjectName("filterBox")
-        self.launch_filter.setPlaceholderText("筛选服务名称或 PID…")
+        self.launch_filter.setPlaceholderText("筛选程序、服务名或 PID…")
         self.launch_filter.setClearButtonEnabled(True)
         self.launch_filter.setMinimumWidth(200)
         self.launch_filter.setMaximumWidth(260)
         self.launch_filter.textChanged.connect(self._apply_launch_filter)
-        self.launch_button = QPushButton("读取 launchctl")
+        self.launch_button = QPushButton("刷新")
         self.launch_button.clicked.connect(self.refresh_launchctl)
+        self.system_button = QPushButton("读取系统级")
+        self.system_button.setToolTip("系统级服务需要管理员权限，点击后可按需输入密码")
+        self.system_button.clicked.connect(self._read_system_services)
         bar.addWidget(self.launch_filter)
         bar.addWidget(self.launch_button)
+        bar.addWidget(self.system_button)
         panel_layout.addLayout(bar)
 
-        self.launch_text = QPlainTextEdit()
-        self.launch_text.setReadOnly(True)
-        self.launch_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.launch_text.setFont(mono_font(12))
-        self.launch_text.setPlaceholderText("正在读取 launchctl，请稍候…")
-        panel_layout.addWidget(self.launch_text, 1)
-        self.launch_note = QLabel("提示：系统级列表使用 sudo -n；未授权时可能显示权限错误。")
+        self.launch_table = QTableWidget(0, 6)
+        self.launch_table.setHorizontalHeaderLabels([
+            "级别", "状态", "所属程序", "服务名", "PID", "退出状态",
+        ])
+        self._configure_table(self.launch_table, row_height=PROCESS_ROW_HEIGHT)
+        header = self.launch_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        self.launch_table.setColumnWidth(0, 84)
+        self.launch_table.setColumnWidth(1, 104)
+        self.launch_table.setColumnWidth(2, 150)
+        self.launch_table.setColumnWidth(3, 340)
+        self.launch_table.setColumnWidth(4, 84)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        header.setMinimumSectionSize(56)
+        self.launch_table.setSortingEnabled(True)
+        header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
+        aligns = {
+            0: ALIGN_LEFT, 1: ALIGN_LEFT, 2: ALIGN_LEFT, 3: ALIGN_LEFT,
+            4: ALIGN_RIGHT, 5: ALIGN_RIGHT,
+        }
+        for col, align in aligns.items():
+            self.launch_table.horizontalHeaderItem(col).setTextAlignment(align)
+        self.launch_table.setItemDelegateForColumn(0, PillDelegate(self.launch_table))
+        self.launch_table.setItemDelegateForColumn(1, PillDelegate(self.launch_table))
+        panel_layout.addWidget(self.launch_table, 1)
+        self.launch_note = QLabel("正在读取 launchctl，请稍候…")
         self.launch_note.setObjectName("mutedNote")
+        self.launch_note.setWordWrap(True)
         panel_layout.addWidget(self.launch_note)
         layout.addWidget(panel, 1)
+        self.launch_empty = EmptyOverlay(self.launch_table.viewport(), "没有符合条件的后台服务")
         self.tabs.addTab(tab, "后台服务")
 
     def _build_about_tab(self):
@@ -606,9 +711,9 @@ class MainWindow(QMainWindow):
             ("AI 工具总览", "按工具汇总进程数、CPU、内存和运行状态，双击可跳转到对应进程树。"),
             ("资源历史趋势", "每 15 秒记录一次各 AI 工具组的 CPU 与内存，保留最近 7 天；图表中两项指标各自独立缩放以展示趋势。"),
             ("进程详情", "双击进程可查看完整命令行、可执行文件、工作目录、用户、监听端口、RSS/VSZ 与空闲时长，并可直接结束该进程。"),
-            ("进程树", "按 PID / PPID 展示父子关系，显示 CPU、RSS/VSZ、空闲时长与进程组资源汇总；右键菜单可结束单个进程或整个进程树。"),
+            ("进程树", "按 PID / PPID 展示父子关系，显示 CPU、RSS/VSZ、空闲时长与进程组资源汇总，并标注系统 / 用户进程；勾选复选框或 Shift/Cmd 多选后，可一键批量结束所选进程；右键菜单可结束单个进程或整个进程树。"),
             ("Agent 会话", "按主进程 PID + 启动时间识别会话并持久化保存，记录时长、峰值 CPU、峰值内存与峰值进程数。"),
-            ("结束进程", "支持发送 SIGTERM 或 SIGKILL 结束进程，操作前会再次确认；受 macOS 权限限制，部分系统进程无法结束。"),
+            ("结束进程", "支持对多个勾选进程批量结束（一次确认）；支持发送 SIGTERM 或 SIGKILL 结束进程，操作前会再次确认，系统进程会额外警示；受 macOS 权限限制，部分系统进程无法结束。"),
         ]
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -659,8 +764,22 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- refreshing
     def _focus_search(self) -> None:
+        if self.tabs.currentIndex() != 1:
+            self.tabs.setCurrentIndex(1)
         self.search.setFocus()
         self.search.selectAll()
+
+    def _on_search_changed(self, *_args) -> None:
+        # Debounce: coalesce rapid typing into a single tree rebuild so the UI
+        # never blocks while the user types (especially with "AI only" off).
+        if hasattr(self, "_search_timer"):
+            self._search_timer.start()
+
+    def _apply_search(self) -> None:
+        if not hasattr(self, "tree"):
+            return
+        if self.tabs.currentIndex() == 1:
+            self.render_processes()
 
     def refresh(self, *_):
         """Request a fresh background scan (timer, button and shortcuts)."""
@@ -713,16 +832,13 @@ class MainWindow(QMainWindow):
         ai_rows = [r for r in self.all_rows if r.ai_related]
         roots = [r for r in ai_rows if r.pid == r.root_pid]
         groups = {(r.category or r.name) for r in roots}
-        total_mem = sum(r.memory_mb for r in ai_rows)
+        total_mem = sum(r.memory_mb for r in self.last_rows)
         shown = len(self.last_rows)
         interval_text = format_refresh_interval(self._refresh_interval_ms)
-        refresh_note = (
-            "已暂停自动刷新" if self._paused else f"自动刷新 {interval_text}"
-        )
-        self.summary.setText(
-            f"当前显示 {shown} 个进程   ·   AI 工具组 {len(groups)} 个   ·   "
-            f"可见进程内存合计 {total_mem:,.0f} MB   ·   {refresh_note}   ·   双击查看详情 · 右键结束进程"
-        )
+        self.card_shown.set_value(str(shown))
+        self.card_groups.set_value(str(len(groups)))
+        self.card_proc_mem.set_value(f"{total_mem:,.0f}")
+        self.card_refresh.set_value("已暂停" if self._paused else interval_text)
         if stamp:
             self._last_updated_at = datetime.now().strftime("%H:%M:%S")
             self._last_error = None
@@ -1008,6 +1124,10 @@ class MainWindow(QMainWindow):
             return
         query = self.search.text().strip().lower()
         rows = self.last_rows
+        # Drop checked PIDs that no longer exist so batch-kill never targets a
+        # stale/reused PID.
+        visible_pids = {row.pid for row in rows}
+        self._checked_pids &= visible_pids
         rows_by_pid = {row.pid: row for row in rows}
         children: dict[int, list] = {}
         for row in rows:
@@ -1025,30 +1145,62 @@ class MainWindow(QMainWindow):
                 if query in haystack:
                     matched.add(row.pid)
             for pid in list(matched):
-                parent = rows_by_pid.get(rows_by_pid[pid].ppid)
+                parent = rows_by_pid.get(pid)
                 while parent is not None:
-                    matched.add(parent.pid)
                     parent = rows_by_pid.get(parent.ppid)
+                    # Guard against parent cycles (e.g. kernel_task PID 0 is
+                    # its own parent); without this the loop never terminates.
+                    if parent is None or parent.pid in matched:
+                        break
+                    matched.add(parent.pid)
 
         tree = self.tree
 
+        # Default-expanded nodes: AI-related rows and their ancestors, plus any
+        # search matches. Everything else stays collapsed so an "all processes"
+        # tree (1000+ nodes) never paints thousands of rows on every refresh.
+        expand_pids: set[int] = set()
+        for row in rows:
+            if not row.ai_related:
+                continue
+            pid = row.pid
+            while pid not in expand_pids:
+                expand_pids.add(pid)
+                parent = rows_by_pid.get(pid)
+                if parent is None:
+                    break
+                pid = parent.ppid
+        if query:
+            expand_pids |= matched
+
         # Remember interaction state so the periodic rebuild does not jump.
         collapsed: set[int] = set()
+        expanded: set[int] = set()
 
-        def collect_collapsed(item: QTreeWidgetItem) -> None:
+        def collect_state(item: QTreeWidgetItem) -> None:
             for i in range(item.childCount()):
                 child = item.child(i)
-                if child.childCount() and not child.isExpanded():
-                    collapsed.add(child.data(0, Qt.ItemDataRole.UserRole))
-                collect_collapsed(child)
+                if child.childCount():
+                    pid = child.data(0, Qt.ItemDataRole.UserRole)
+                    (collapsed if not child.isExpanded() else expanded).add(pid)
+                collect_state(child)
 
         for i in range(tree.topLevelItemCount()):
             top = tree.topLevelItem(i)
-            if top.childCount() and not top.isExpanded():
-                collapsed.add(top.data(0, Qt.ItemDataRole.UserRole))
-            collect_collapsed(top)
+            if top.childCount():
+                pid = top.data(0, Qt.ItemDataRole.UserRole)
+                (collapsed if not top.isExpanded() else expanded).add(pid)
+            collect_state(top)
         current = tree.currentItem()
-        selected_pid = current.data(0, Qt.ItemDataRole.UserRole) if current is not None else None
+        selected_pids: set[int] = set()
+        if current is not None:
+            current_pid = current.data(0, Qt.ItemDataRole.UserRole)
+            if current_pid is not None:
+                selected_pids.add(current_pid)
+        for item in tree.selectedItems():
+            pid = item.data(0, Qt.ItemDataRole.UserRole)
+            if pid is not None:
+                selected_pids.add(pid)
         vscroll = tree.verticalScrollBar().value()
         hscroll = tree.horizontalScrollBar().value()
         header = tree.header()
@@ -1061,15 +1213,15 @@ class MainWindow(QMainWindow):
         tree.setSortingEnabled(False)
         tree.clear()
         visited: set[int] = set()
-        selected_item: QTreeWidgetItem | None = None
+        selected_items: dict[int, QTreeWidgetItem] = {}
 
         def add_node(row, parent_item: QTreeWidgetItem | None = None) -> None:
-            nonlocal selected_item
             if row.pid in visited:
                 return
             visited.add(row.pid)
             is_root = row.pid == row.root_pid and row.ai_related
             is_group_root = row.pid == row.root_pid
+            is_system = getattr(row, "is_system", False)
             idle_seconds = getattr(row, "idle_seconds", None)
             try:
                 port_key = int(row.ports.split(",")[0].strip()) if row.ports else -1
@@ -1079,6 +1231,7 @@ class MainWindow(QMainWindow):
                 (f"{row.name}  [{row.pid}]", ALIGN_LEFT, (row.name.lower(), int(row.pid))),
                 (str(row.ppid), ALIGN_RIGHT, int(row.ppid)),
                 (row.category or "—", ALIGN_LEFT, (row.category or "").lower()),
+                ("系统" if is_system else "用户", ALIGN_LEFT, int(is_system)),
                 (f"{row.cpu:.1f}", ALIGN_RIGHT, float(row.cpu)),
                 (f"{row.memory_mb:,.1f}", ALIGN_RIGHT, float(row.memory_mb)),
                 (f"{getattr(row, 'vsz_mb', 0.0):,.1f}", ALIGN_RIGHT, float(getattr(row, "vsz_mb", 0.0))),
@@ -1091,16 +1244,21 @@ class MainWindow(QMainWindow):
                 (row.command or "—", ALIGN_LEFT, (row.command or "").lower()),
             ]
             item = SortableTreeWidgetItem([text for text, _, _ in cells])
+            item.setSizeHint(0, QSize(0, PROCESS_ROW_HEIGHT))
             for col, (_, align, sort_key) in enumerate(cells):
                 item.setTextAlignment(col, align)
                 item.setData(col, SORT_ROLE, sort_key)
             item.setData(0, Qt.ItemDataRole.UserRole, row.pid)
             item.setData(2, DOT_COLOR_ROLE, category_color(row.category))
+            # Checkbox marks processes for batch termination (survives refreshes).
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.CheckState.Checked if row.pid in self._checked_pids else Qt.CheckState.Unchecked)
             item.setToolTip(0, row.command or row.name)
-            item.setToolTip(12, row.command or "")
-            item.setFont(12, QFont(command_font))
-            item.setForeground(12, QColor("#64748B"))
-            for col in (1, 3, 4, 5, 6, 7, 8, 11):
+            item.setToolTip(3, "系统进程：由 root 或系统账户运行，结束前请谨慎" if is_system else "用户进程")
+            item.setToolTip(13, row.command or "")
+            item.setFont(13, QFont(command_font))
+            item.setForeground(13, QColor("#64748B"))
+            for col in (1, 4, 5, 6, 7, 8, 9, 12):
                 item.setForeground(col, QColor("#475569"))
             if is_root:
                 name_font = item.font(0)
@@ -1111,13 +1269,16 @@ class MainWindow(QMainWindow):
                 tree.addTopLevelItem(item)
             else:
                 parent_item.addChild(item)
-            if selected_pid == row.pid:
-                selected_item = item
+            if row.pid in selected_pids:
+                selected_items[row.pid] = item
             for child in children.get(row.pid, []):
                 if not query or child.pid in matched:
                     add_node(child, item)
             if item.childCount():
-                item.setExpanded(row.pid not in collapsed)
+                item.setExpanded(
+                    row.pid not in collapsed
+                    and (row.pid in expanded or row.pid in expand_pids)
+                )
 
         for row in sorted(rows, key=lambda r: (r.ppid, r.pid)):
             if row.pid not in visited and row.ppid not in rows_by_pid and (not query or row.pid in matched):
@@ -1131,35 +1292,83 @@ class MainWindow(QMainWindow):
             tree.sortItems(sort_section, sort_order)
         tree.setUpdatesEnabled(True)
         tree.blockSignals(False)
-        if selected_item is not None:
-            tree.setCurrentItem(selected_item)
-            selected_item.setSelected(True)
+        if selected_items:
+            tree.setCurrentItem(next(iter(selected_items.values())))
+            for item in selected_items.values():
+                item.setSelected(True)
         tree.verticalScrollBar().setValue(min(vscroll, tree.verticalScrollBar().maximum()))
         tree.horizontalScrollBar().setValue(min(hscroll, tree.horizontalScrollBar().maximum()))
         self.process_empty.set_shown(tree.topLevelItemCount() == 0)
         self._update_kill_button()
 
     # ------------------------------------------------------------- process kill
-    def _selected_process_row(self):
+    def _selected_process_rows(self) -> list:
+        """Collect rows for the currently selected (highlighted) process items."""
         tree = getattr(self, "tree", None)
         if tree is None:
-            return None
-        item = tree.currentItem()
-        if item is None:
-            selected = tree.selectedItems()
-            item = selected[0] if selected else None
-        if item is None:
-            return None
-        pid = item.data(0, Qt.ItemDataRole.UserRole)
-        return next((r for r in self.last_rows if r.pid == pid), None)
+            return []
+        rows: list = []
+        seen: set[int] = set()
+        for item in tree.selectedItems():
+            pid = item.data(0, Qt.ItemDataRole.UserRole)
+            if pid is None or pid in seen:
+                continue
+            seen.add(pid)
+            row = next((r for r in self.last_rows if r.pid == pid), None)
+            if row is not None:
+                rows.append(row)
+        return rows
+
+    def _kill_target_rows(self) -> list:
+        """Rows to terminate: explicitly checked rows, else selected rows."""
+        rows: list = []
+        if self._checked_pids:
+            rows_by_pid = {r.pid: r for r in self.last_rows}
+            for pid in sorted(self._checked_pids):
+                row = rows_by_pid.get(pid)
+                if row is not None:
+                    rows.append(row)
+        return rows or self._selected_process_rows()
 
     def _on_tree_selection_changed(self, *_args) -> None:
         self._update_kill_button()
 
+    def _on_tree_item_changed(self, item, column) -> None:
+        """Track checkbox toggles so batch-kill marks survive refresh rebuilds."""
+        if column != 0:
+            return
+        pid = item.data(0, Qt.ItemDataRole.UserRole)
+        if pid is None:
+            return
+        if item.checkState(0) == Qt.CheckState.Checked:
+            self._checked_pids.add(pid)
+        else:
+            self._checked_pids.discard(pid)
+        self._update_kill_button()
+
+    def _clear_checked(self) -> None:
+        self._checked_pids.clear()
+        tree = getattr(self, "tree", None)
+        if tree is not None:
+            tree.blockSignals(True)
+            for i in range(tree.topLevelItemCount()):
+                self._uncheck_item_recursive(tree.topLevelItem(i))
+            tree.blockSignals(False)
+        self._update_kill_button()
+
+    def _uncheck_item_recursive(self, item) -> None:
+        item.setCheckState(0, Qt.CheckState.Unchecked)
+        for i in range(item.childCount()):
+            self._uncheck_item_recursive(item.child(i))
+
     def _update_kill_button(self) -> None:
         button = getattr(self, "kill_btn", None)
+        clear_button = getattr(self, "clear_check_btn", None)
+        has_target = bool(self._kill_target_rows())
         if button is not None:
-            button.setEnabled(self._selected_process_row() is not None)
+            button.setEnabled(has_target)
+        if clear_button is not None:
+            clear_button.setEnabled(bool(self._checked_pids))
 
     def _descendant_pids(self, pid: int) -> list[int]:
         children: dict[int, list[int]] = {}
@@ -1178,35 +1387,53 @@ class MainWindow(QMainWindow):
         return result
 
     def _kill_selected_process(self) -> None:
-        row = self._selected_process_row()
-        if row is not None:
-            self._kill_process(row, force=False, include_children=False)
+        rows = self._kill_target_rows()
+        if rows:
+            self._kill_processes(rows, force=False, include_children=False)
 
     def _kill_process(self, row, *, force: bool, include_children: bool) -> bool:
-        child_count = len(self._descendant_pids(row.pid)) if include_children else 0
+        return self._kill_processes([row], force=force, include_children=include_children)
+
+    def _kill_processes(self, rows, *, force: bool, include_children: bool) -> bool:
+        rows = list(rows)
+        if not rows:
+            return False
+        child_count = sum(len(self._descendant_pids(r.pid)) for r in rows) if include_children else 0
         host = QApplication.activeModalWidget() or self
-        confirm = KillConfirmDialog(
-            row,
-            force=force,
-            include_children=include_children,
-            child_count=child_count,
-            parent=host,
-        )
+        if len(rows) == 1:
+            confirm = KillConfirmDialog(
+                rows[0],
+                force=force,
+                include_children=include_children,
+                child_count=child_count,
+                parent=host,
+            )
+        else:
+            confirm = KillBatchConfirmDialog(
+                rows,
+                force=force,
+                include_children=include_children,
+                child_count=child_count,
+                parent=host,
+            )
         if confirm.exec() != QDialog.DialogCode.Accepted:
             return False
-        ok, message = terminate_process(
-            row.pid,
-            force=force,
-            include_children=include_children,
-            expected_create_time=getattr(row, "create_time", None),
-        )
-        self.statusBar().showMessage(message, 6000)
-        if ok:
+        all_ok = True
+        for row in rows:
+            ok, message = terminate_process(
+                row.pid,
+                force=force,
+                include_children=include_children,
+                expected_create_time=getattr(row, "create_time", None),
+            )
+            self.statusBar().showMessage(message, 6000)
+            if not ok:
+                all_ok = False
+                QMessageBox.warning(host, "结束进程失败", message)
+        if all_ok:
             QTimer.singleShot(250, self.refresh)
             QTimer.singleShot(1200, self.refresh)
-        else:
-            QMessageBox.warning(host, "结束进程失败", message)
-        return ok
+        return all_ok
 
     def _show_process_context_menu(self, pos) -> None:
         tree = self.tree
@@ -1280,51 +1507,140 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(1)
 
     # ------------------------------------------------------------------ launchd
+    @staticmethod
+    def _service_state(service: dict) -> tuple[str, int]:
+        """Map a launchd service record to a display state + sort key."""
+        if service["running"]:
+            return "运行中", 0
+        try:
+            code = int(service["exit_status"])
+        except (TypeError, ValueError):
+            code = 0
+        return ("已退出", 2) if code != 0 else ("已注册", 1)
+
     def refresh_launchctl(self):
         self._launch_request_id += 1
         request_id = self._launch_request_id
         self.launch_button.setEnabled(False)
         self.launch_button.setText("读取中…")
-        if not self.launch_text.toPlainText().strip():
-            self.launch_text.setPlaceholderText("正在读取 launchctl，请稍候…")
         task = LaunchTask(request_id)
         task.signals.done.connect(self._on_launch_loaded)
         self._launch_tasks[request_id] = task
         QThreadPool.globalInstance().start(task)
 
-    def _on_launch_loaded(self, request_id: int, output: str, note: str) -> None:
+    def _on_launch_loaded(self, request_id: int, data: dict) -> None:
         self._launch_tasks.pop(request_id, None)
         if self._closing or request_id != self._launch_request_id:
             return
-        self._launch_full_text = (output + "\n\n" + note).strip()
-        self.launch_note.setText(note or "提示：系统级列表使用 sudo -n；未授权时可能显示权限错误。")
+        self._user_services = list(data.get("user", []))
+        self._system_services = list(data.get("system", []))
+        self._system_note = data.get("system_note", "") or data.get("user_note", "")
         self.launch_button.setEnabled(True)
-        self.launch_button.setText("读取 launchctl")
-        self.launch_text.setPlaceholderText("点击「读取 launchctl」加载后台服务列表")
-        self._apply_launch_filter()
+        self.launch_button.setText("刷新")
+        self._refresh_launch_ui()
 
-    def _apply_launch_filter(self, *_):
-        if not hasattr(self, "launch_text"):
+    def _read_system_services(self) -> None:
+        """Prompt for admin credentials, then read system-level services."""
+        dialog = PasswordDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        mode, secret = dialog.result()
+        self._launch_request_id += 1
+        request_id = self._launch_request_id
+        self.system_button.setEnabled(False)
+        self.system_button.setText("读取中…")
+        task = SystemLaunchTask(
+            request_id,
+            password=secret if mode == "password" else None,
+            native=mode == "native",
+        )
+        task.signals.done.connect(self._on_system_launch_loaded)
+        self._launch_tasks[request_id] = task
+        QThreadPool.globalInstance().start(task)
+
+    def _on_system_launch_loaded(self, request_id: int, data: dict) -> None:
+        self._launch_tasks.pop(request_id, None)
+        if self._closing or request_id != self._launch_request_id:
+            return
+        services = list(data.get("services", []))
+        note = data.get("note", "")
+        if note:
+            self._system_note = note
+        else:
+            self._system_note = ""
+            self._system_services = services
+        self._refresh_launch_ui()
+
+    def _launch_summary(self) -> str:
+        parts = [f"用户级服务 {len(self._user_services)} 个"]
+        if self._system_note:
+            parts.append(f"系统级：{self._system_note}")
+        else:
+            parts.append(f"系统级服务 {len(self._system_services)} 个")
+        return " · ".join(parts)
+
+    def _refresh_launch_ui(self) -> None:
+        self._render_launch_table()
+        self.launch_note.setText(self._launch_summary())
+        self.system_button.setEnabled(True)
+        needs_password = self._system_note == "需要管理员密码"
+        self.system_button.setText("读取系统级（需密码）" if needs_password else "读取系统级")
+
+    def _render_launch_table(self) -> None:
+        if not hasattr(self, "launch_table"):
             return
         query = self.launch_filter.text().strip().lower()
-        full = self._launch_full_text
-        if not query:
-            self.launch_text.setPlainText(full)
-            return
-        lines = full.splitlines()
-        matched = [line for line in lines if query in line.lower() and not line.startswith("=====")]
-        if not matched:
-            self.launch_text.setPlainText(f"没有匹配「{self.launch_filter.text().strip()}」的服务")
-            return
-        filtered = []
-        for line in lines:
-            if line.startswith("====="):
-                filtered.append(line)
-            elif line.startswith("提示："):
-                continue
-            elif query in line.lower():
-                filtered.append(line)
-        self.launch_text.setPlainText("\n".join(filtered))
+        combined: list[tuple[str, dict]] = []
+        for service in self._user_services:
+            combined.append(("用户级", service))
+        for service in self._system_services:
+            combined.append(("系统级", service))
+
+        if query:
+            combined = [
+                (level, service) for level, service in combined
+                if query in service["label"].lower()
+                or query in service.get("program", "").lower()
+                or (service["pid"] is not None and query in str(service["pid"]))
+            ]
+
+        table = self.launch_table
+        header = table.horizontalHeader()
+        sort_section = header.sortIndicatorSection() if header.isSortIndicatorShown() else -1
+        sort_order = header.sortIndicatorOrder()
+
+        table.blockSignals(True)
+        table.setSortingEnabled(False)
+        table.setRowCount(0)
+        table.setRowCount(len(combined))
+        for i, (level, service) in enumerate(combined):
+            state, state_key = self._service_state(service)
+            pid_text = str(service["pid"]) if service["pid"] is not None else "—"
+            exit_text = "—" if service["running"] else service["exit_status"]
+            try:
+                exit_key = int(service["exit_status"])
+            except (TypeError, ValueError):
+                exit_key = -1
+            program = service.get("program") or "—"
+            values = [
+                (level, level),
+                (state, state_key),
+                (program, program.lower()),
+                (service["label"], service["label"].lower()),
+                (pid_text, int(service["pid"]) if service["pid"] is not None else -1),
+                (exit_text, exit_key),
+            ]
+            for col, (text, sort_key) in enumerate(values):
+                align = ALIGN_LEFT if col < 4 else ALIGN_RIGHT
+                table.setItem(i, col, make_item(text, sort_value=sort_key, align=align))
+        table.setSortingEnabled(True)
+        if sort_section >= 0:
+            table.sortItems(sort_section, sort_order)
+        table.blockSignals(False)
+        self.launch_empty.set_shown(len(combined) == 0)
+
+    def _apply_launch_filter(self, *_):
+        self._render_launch_table()
 
     # ------------------------------------------------------------ window / tray
     def _hide_to_menubar(self) -> None:

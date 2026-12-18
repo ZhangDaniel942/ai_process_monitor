@@ -34,6 +34,7 @@ class ProcessRow:
     create_time: float = 0.0
     vsz_mb: float = 0.0
     idle_seconds: float | None = None
+    is_system: bool = False
 
 
 # Match executable/process identities, not arbitrary substrings. In particular,
@@ -78,6 +79,34 @@ EXCLUDED_NAMES = {
 EXCLUDED_PREFIXES = ("wechatappex", "cursoruiviewserv")
 # System framework hosting CursorUIViewService; nothing launched from it is AI tooling.
 EXCLUDED_COMMAND_MARKERS = ("textinputuimachelper.framework",)
+
+# Executable paths considered "system" when the owning user cannot be read.
+SYSTEM_PATH_PREFIXES = (
+    "/System/",
+    "/usr/libexec/",
+    "/usr/sbin/",
+    "/usr/bin/",
+    "/sbin/",
+    "/bin/",
+    "/Library/Apple/",
+    "/Library/PrivilegedHelperTools/",
+)
+
+
+def _is_system_process(username: str, exe: str) -> bool:
+    """Best-effort classification of a process as a macOS system process.
+
+    System daemons run as ``root`` or under reserved underscore accounts
+    (``_windowserver``, ``_spotlight``, ...). When the username is unreadable
+    we fall back to well-known system binary paths.
+    """
+    if username == "root":
+        return True
+    if username.startswith("_"):
+        return True
+    if username:
+        return False
+    return bool(exe) and exe.startswith(SYSTEM_PATH_PREFIXES)
 
 
 def _executable_tokens(command: str, name: str) -> list[str]:
@@ -159,15 +188,18 @@ def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
                 parent_name = ""
 
             category = _classify(name, command)
+            exe = info.get("exe") or ""
+            username = info.get("username") or ""
             all_rows[pid] = ProcessRow(
                 pid=pid, ppid=int(info.get("ppid") or 0), name=name,
                 command=command, cpu=cpu,
                 memory_mb=rss_mb,
                 started=started, status=str(info.get("status") or "—"),
                 ai_related=category is not None, parent_name=parent_name,
-                category=category or "", exe=info.get("exe") or "",
-                cwd=info.get("cwd") or "", username=info.get("username") or "",
+                category=category or "", exe=exe,
+                cwd=info.get("cwd") or "", username=username,
                 create_time=float(created or 0.0), vsz_mb=vsz_mb,
+                is_system=_is_system_process(username, exe),
             )
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError, ValueError):
             continue
@@ -228,21 +260,194 @@ def collect_listening_ports() -> dict[int, list[str]]:
     return {pid: sorted(set(ports), key=lambda x: int(x)) for pid, ports in result.items()}
 
 
-def collect_launch_agents() -> tuple[str, str]:
-    outputs = []
-    for label, command in (
-        ("用户级 LaunchAgents", ["launchctl", "list"]),
-        ("系统级 LaunchDaemons", ["sudo", "-n", "launchctl", "list"]),
-    ):
-        try:
-            completed = subprocess.run(command, capture_output=True, text=True, timeout=8)
-            output = completed.stdout.strip()
-            if completed.returncode != 0 and completed.stderr.strip():
-                output = (output + "\n\n" + completed.stderr.strip()).strip()
-            outputs.append(f"===== {label} =====\n{output or '(无输出)'}")
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            outputs.append(f"===== {label} =====\n读取失败：{exc}")
-    return "\n\n".join(outputs), "提示：系统级列表使用 sudo -n；未授权时可能显示权限错误。"
+_SERVICE_NOISE_TOKENS = frozenset({
+    "com", "org", "net", "io", "ai", "app", "apps", "dev", "co", "me", "tv", "uk", "de", "cn",
+    "github", "homebrew", "mxcl", "application",
+    "apple", "microsoft", "google", "tencent", "jetbrains", "adobe", "mozilla", "docker",
+    "anthropic",
+    "desktop", "macos", "osx", "mac", "agent", "daemon", "service", "helper", "helperd",
+    "launcher", "launch", "shipit", "updater", "update", "sparkle", "progress", "wake",
+    "status", "client", "server", "ui", "xpc", "events", "event", "login", "loginitem",
+    "background", "bg", "main", "core", "shell", "plugin", "ext", "extension", "menubar",
+    "menuitem", "dock", "tray", "autostart", "startup", "inputmethod", "useragent",
+    "uihandler", "shared", "check", "1", "2", "3", "4",
+})
+_SERVICE_SUFFIX_WORDS = (
+    "serviceagent", "updater", "launcher", "service", "helper", "daemon", "agent", "shipit",
+)
+_SERVICE_HYPHEN_NOISE = frozenset({
+    "sparkle", "updater", "update", "progress", "agent", "service", "helper", "helperd",
+    "daemon", "shipit", "launcher", "launch", "wake", "status", "background", "loginitem",
+})
+_GUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _is_service_id_token(token: str) -> bool:
+    """True for PID/hex/GUID-like tokens found inside transient labels."""
+    if token.isdigit() or _GUID_RE.match(token):
+        return True
+    if len(token) >= 8 and all(c in "0123456789abcdefABCDEF" for c in token):
+        return True
+    return False
+
+
+def service_program(label: str) -> str:
+    """Best-effort program name extracted from a launchd service label.
+
+    Examples: ``application.abnerworks.Typora.273...`` -> ``Typora``,
+    ``ai.opencode.desktop.ShipIt`` -> ``opencode``,
+    ``com.tencent.xinWeChat-sparkle-updater`` -> ``xinWeChat``.
+    """
+    if not label:
+        return "—"
+    raw = label.strip()
+    parts = [p for p in raw.split(".") if p]
+    parts = [p for p in parts if not _is_service_id_token(p)]
+    cleaned = [p for p in parts if p.lower() not in _SERVICE_NOISE_TOKENS]
+
+    # De-duplicate case-insensitively, preferring the capitalized variant.
+    deduped: dict[str, str] = {}
+    order: list[str] = []
+    for token in cleaned:
+        key = token.lower()
+        if key not in deduped:
+            deduped[key] = token
+            order.append(key)
+        elif token[:1].isupper() and not deduped[key][:1].isupper():
+            deduped[key] = token
+    cleaned = [deduped[k] for k in order] or parts
+    if not cleaned:
+        return raw
+
+    if len(cleaned) == 1:
+        candidate = cleaned[0]
+    else:
+        capitalized = [
+            t for t in cleaned
+            if not t[:1].isdigit() and (t[:1].isupper() or any(c.isupper() for c in t[1:]))
+        ]
+        candidate = capitalized[-1] if capitalized else cleaned[-1]
+
+    hyphen_parts = [
+        p for p in candidate.split("-")
+        if p and p.lower() not in _SERVICE_HYPHEN_NOISE
+    ]
+    if hyphen_parts:
+        candidate = "-".join(hyphen_parts)
+
+    changed = True
+    while changed:
+        changed = False
+        low = candidate.lower()
+        for suffix in _SERVICE_SUFFIX_WORDS:
+            if low.endswith(suffix) and len(candidate) > len(suffix):
+                candidate = candidate[: -len(suffix)].rstrip("_-.")
+                changed = True
+                break
+    candidate = candidate.strip("_-.")
+    return candidate or raw
+
+
+def _parse_launchctl_list(text: str) -> list[dict]:
+    """Parse ``launchctl list`` output into structured service records.
+
+    Each line has three columns: PID, last-exit-status and label. A numeric
+    PID means the job is currently running; ``-`` means loaded but not
+    running. Returns records sorted with running services first.
+    """
+    services: list[dict] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("="):
+            continue
+        parts = stripped.split(None, 2)
+        if not parts:
+            continue
+        pid_token = parts[0]
+        # Skip the header line and any non-list output (errors, hints, ...).
+        if pid_token != "-" and not pid_token.isdigit():
+            continue
+        status_token = parts[1] if len(parts) > 1 else "0"
+        label = parts[2] if len(parts) > 2 else ""
+        running = pid_token.isdigit()
+        services.append({
+            "label": label or "(无标签)",
+            "program": service_program(label),
+            "pid": int(pid_token) if running else None,
+            "running": running,
+            "exit_status": status_token if status_token not in ("-", "") else "0",
+        })
+    services.sort(key=lambda s: (not s["running"], s["label"].lower()))
+    return services
+
+
+def _load_launch_domain(
+    command: list[str],
+    *,
+    input_text: str | None = None,
+    timeout: int = 15,
+) -> tuple[list[dict], str]:
+    """Run a launchctl listing command and return ``(services, error_note)``."""
+    try:
+        completed = subprocess.run(
+            command, input=input_text, capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return [], "读取超时"
+    except OSError as exc:
+        return [], f"读取失败：{exc}"
+    stderr = (completed.stderr or "").strip()
+    if completed.returncode != 0:
+        if "password" in stderr.lower():
+            return [], "需要管理员密码"
+        return [], f"读取失败：{stderr or f'退出码 {completed.returncode}'}"
+    return _parse_launchctl_list(completed.stdout), ""
+
+
+def collect_launch_services() -> dict:
+    """Read user-level and system-level launchd services.
+
+    User services never need a password; system services are read with a
+    non-interactive ``sudo -n`` first and report ``需要管理员密码`` when that
+    fails so the UI can offer a password prompt.
+    """
+    user_services, user_note = _load_launch_domain(["launchctl", "list"])
+    system_services, system_note = _load_launch_domain(["sudo", "-n", "launchctl", "list"])
+    return {
+        "user": user_services,
+        "system": system_services,
+        "user_note": user_note,
+        "system_note": system_note,
+    }
+
+
+def load_system_launch_services(password: str | None = None) -> tuple[list[dict], str]:
+    """Read system-level services, using ``sudo -S`` with ``password`` via stdin."""
+    if password is None:
+        return _load_launch_domain(["sudo", "-n", "launchctl", "list"])
+    return _load_launch_domain(
+        ["sudo", "-S", "-p", "", "launchctl", "list"], input_text=password + "\n"
+    )
+
+
+def load_system_launch_services_native() -> tuple[list[dict], str]:
+    """Read system-level services through the native macOS admin prompt."""
+    script = 'do shell script "launchctl list" with administrator privileges'
+    try:
+        completed = subprocess.run(
+            ["osascript", "-e", script], capture_output=True, text=True
+        )
+    except OSError as exc:
+        return [], f"无法调用系统密码提示：{exc}"
+    stderr = (completed.stderr or "").strip()
+    if completed.returncode != 0:
+        lowered = stderr.lower()
+        if "canceled" in lowered or "-128" in stderr:
+            return [], "已取消密码输入"
+        return [], f"读取失败：{stderr or f'退出码 {completed.returncode}'}"
+    return _parse_launchctl_list(completed.stdout), ""
 
 
 def enrich_ports(rows: list[ProcessRow]) -> None:
@@ -266,7 +471,7 @@ def terminate_process(
     the row snapshot and the signal. Returns ``(ok, human-readable message)``.
     """
     if pid <= 1:
-        return False, "不能结束系统关键进程（PID 1）"
+        return False, f"不能结束系统关键进程（PID {pid}）"
     if pid == os.getpid():
         return False, "不能结束监控程序自身"
 

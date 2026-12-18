@@ -7,7 +7,8 @@ from collections.abc import Callable
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QMenu, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QLineEdit, QMenu, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout,
+    QWidget,
 )
 
 from .theme import ACCENT_HOVER, TEXT_SECONDARY, mono_font
@@ -99,7 +100,8 @@ class ProcessDetailDialog(QDialog):
             role = f"子进程 · 归属主进程 PID {row.root_pid}"
         else:
             role = "子进程"
-        subtitle = QLabel(f"PID {row.pid}  ·  {row.category or '未分类'}  ·  {role}")
+        system_mark = " · 系统进程" if getattr(row, "is_system", False) else ""
+        subtitle = QLabel(f"PID {row.pid}  ·  {row.category or '未分类'}  ·  {role}{system_mark}")
         subtitle.setObjectName("dialogSubtitle")
         header.addWidget(subtitle)
         layout.addLayout(header)
@@ -136,11 +138,12 @@ class ProcessDetailDialog(QDialog):
         id_fields = [
             ("PID / PPID", f"{row.pid} / {row.ppid}"),
             ("用户", getattr(row, "username", "") or "—"),
+            ("进程类型", "系统进程" if getattr(row, "is_system", False) else "用户进程"),
+            ("监听端口", row.ports or "—"),
             ("可执行文件", getattr(row, "exe", "") or "—"),
             ("工作目录", getattr(row, "cwd", "") or "—"),
-            ("监听端口", row.ports or "—"),
         ]
-        positions = [(0, 0), (0, 1), (1, 0, 1, 2), (2, 0, 1, 2), (3, 0, 1, 2)]
+        positions = [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0, 1, 2), (3, 0, 1, 2)]
         for (label, value), pos in zip(id_fields, positions):
             box = _field(label, value)
             if len(pos) == 4:
@@ -288,6 +291,88 @@ class KillConfirmDialog(QDialog):
         warn_text.setWordWrap(True)
         warn_layout.addWidget(warn_text)
         layout.addWidget(warning)
+        if getattr(row, "is_system", False):
+            layout.addWidget(_system_warning_box())
+
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
+        footer.addStretch(1)
+        cancel_button = QPushButton("取消")
+        cancel_button.setDefault(True)
+        cancel_button.clicked.connect(self.reject)
+        confirm_button = QPushButton("强制结束" if force else "结束进程")
+        confirm_button.setObjectName("dangerButton")
+        confirm_button.setAutoDefault(False)
+        confirm_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        confirm_button.clicked.connect(self.accept)
+        footer.addWidget(cancel_button)
+        footer.addWidget(confirm_button)
+        layout.addLayout(footer)
+        cancel_button.setFocus()
+
+
+class KillBatchConfirmDialog(QDialog):
+    """Confirmation dialog before sending termination signals to several processes."""
+
+    def __init__(
+        self,
+        rows,
+        *,
+        force: bool = False,
+        include_children: bool = False,
+        child_count: int = 0,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setModal(True)
+        self.setWindowTitle("强制结束进程" if force else "结束进程")
+        self.setMinimumWidth(540)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+        panel = QFrame()
+        panel.setObjectName("panel")
+        outer.addWidget(panel)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(12)
+
+        if include_children:
+            action = "强制结束进程树" if force else "结束进程树"
+        else:
+            action = "强制结束进程" if force else "结束进程"
+        title = QLabel(f"{action}（{len(rows)} 个进程）？")
+        title.setObjectName("dialogTitle")
+        title.setWordWrap(True)
+        layout.addWidget(title)
+
+        summary_lines = [f"共 {len(rows)} 个进程"]
+        for row in rows:
+            summary_lines.append(f"PID {row.pid}  ·  {row.name}")
+        subtitle = QLabel("\n".join(summary_lines))
+        subtitle.setObjectName("dialogSubtitle")
+        subtitle.setWordWrap(True)
+        layout.addWidget(subtitle)
+
+        command_title = QLabel("完整命令行")
+        command_title.setObjectName("sectionLabel")
+        layout.addWidget(command_title)
+        command = QPlainTextEdit("\n".join(row.command or "—" for row in rows))
+        command.setReadOnly(True)
+        command.setFont(mono_font(12))
+        layout.addWidget(command)
+
+        warning = QFrame()
+        warning.setObjectName("dangerBox")
+        warn_layout = QVBoxLayout(warning)
+        warn_layout.setContentsMargins(12, 10, 12, 10)
+        warn_text = QLabel(_kill_batch_warning(force, include_children, len(rows), child_count))
+        warn_text.setObjectName("dangerText")
+        warn_text.setWordWrap(True)
+        warn_layout.addWidget(warn_text)
+        layout.addWidget(warning)
+        if any(getattr(r, "is_system", False) for r in rows):
+            layout.addWidget(_system_warning_box())
 
         footer = QHBoxLayout()
         footer.setSpacing(10)
@@ -326,3 +411,120 @@ def _kill_warning(force: bool, include_children: bool, child_count: int) -> str:
         "将向该进程发送 SIGTERM 结束信号，允许它清理后退出。"
         "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
     )
+
+
+def _kill_batch_warning(force: bool, include_children: bool, row_count: int, child_count: int) -> str:
+    if force:
+        if include_children:
+            return (
+                f"将立即向 {row_count} 个进程及其 {child_count} 个子进程发送 SIGKILL 强制结束。"
+                "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
+            )
+        return (
+            f"将立即向 {row_count} 个进程发送 SIGKILL 强制结束。"
+            "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
+        )
+    if include_children:
+        return (
+            f"将向 {row_count} 个进程及其 {child_count} 个子进程发送 SIGTERM 结束信号，允许它们清理后退出。"
+            "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
+        )
+    return (
+        f"将向 {row_count} 个进程发送 SIGTERM 结束信号，允许它们清理后退出。"
+        "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
+    )
+
+
+def _system_warning_box() -> QFrame:
+    """Extra warning shown when a target process is a macOS system process."""
+    box = QFrame()
+    box.setObjectName("dangerBox")
+    layout = QVBoxLayout(box)
+    layout.setContentsMargins(12, 10, 12, 10)
+    label = QLabel(
+        "注意：目标包含系统进程（由 root 或系统账户运行）。"
+        "结束它可能导致系统不稳定，且通常需要管理员权限。"
+    )
+    label.setObjectName("dangerText")
+    label.setWordWrap(True)
+    layout.addWidget(label)
+    return box
+
+
+class PasswordDialog(QDialog):
+    """Ask for an admin password to read system-level launchd services.
+
+    Offers two ways to authenticate: enter the password directly (returned to
+    the caller for ``sudo -S``) or delegate to the native macOS admin prompt.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setModal(True)
+        self.setWindowTitle("需要管理员权限")
+        self.setMinimumWidth(460)
+        self._result: tuple[str, str | None] = ("", None)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+        panel = QFrame()
+        panel.setObjectName("panel")
+        outer.addWidget(panel)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(12)
+
+        title = QLabel("读取系统级服务需要管理员密码")
+        title.setObjectName("dialogTitle")
+        title.setWordWrap(True)
+        layout.addWidget(title)
+
+        subtitle = QLabel(
+            "系统级 LaunchDaemons 列表需要管理员权限。你可以直接输入密码，"
+            "或使用 macOS 自带的系统密码提示（密码不会经过本应用保存或记录）。"
+        )
+        subtitle.setObjectName("dialogSubtitle")
+        subtitle.setWordWrap(True)
+        layout.addWidget(subtitle)
+
+        field = QLineEdit()
+        field.setEchoMode(QLineEdit.EchoMode.Password)
+        field.setPlaceholderText("管理员密码")
+        field.setClearButtonEnabled(False)
+        field.returnPressed.connect(self._submit_password)
+        layout.addWidget(field)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
+        native_button = QPushButton("使用系统密码提示")
+        native_button.clicked.connect(self._use_native)
+        footer.addWidget(native_button)
+        footer.addStretch(1)
+        cancel_button = QPushButton("取消")
+        cancel_button.clicked.connect(self.reject)
+        footer.addWidget(cancel_button)
+        confirm_button = QPushButton("确定")
+        confirm_button.setObjectName("primaryButton")
+        confirm_button.setDefault(True)
+        confirm_button.clicked.connect(self._submit_password)
+        footer.addWidget(confirm_button)
+        layout.addLayout(footer)
+
+        self._field = field
+        field.setFocus()
+
+    def _submit_password(self) -> None:
+        password = self._field.text()
+        if password:
+            self._result = ("password", password)
+            self.accept()
+        else:
+            self._field.setFocus()
+
+    def _use_native(self) -> None:
+        self._result = ("native", None)
+        self.accept()
+
+    def result(self) -> tuple[str, str | None]:
+        """Return ``("password", <str>)`` or ``("native", None)``."""
+        return self._result
