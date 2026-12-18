@@ -12,13 +12,14 @@ from urllib.parse import quote, unquote
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import (
-    QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
+    QColor, QDesktopServices, QFont, QSyntaxHighlighter, QTextCharFormat,
+    QTextCursor,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
-    QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextBrowser,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QComboBox, QDialog, QFrame, QGridLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
+    QPlainTextEdit, QPushButton, QSplitter, QTabWidget, QTableWidget,
+    QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from .config_center import (
@@ -32,7 +33,7 @@ from .theme import (
     ACCENT, ACCENT_SOFT, AMBER, BLUE, GREEN, RED, SLATE, TEXT,
     TEXT_MUTED, TEXT_SECONDARY, VIOLET, category_color, mono_font,
 )
-from .widgets import ALIGN_LEFT, ALIGN_RIGHT, MetricCard
+from .widgets import ALIGN_LEFT, ALIGN_RIGHT, EmptyOverlay, make_item
 
 CATEGORY_ORDER = [
     "AI 工具配置",
@@ -42,6 +43,127 @@ CATEGORY_ORDER = [
     "网络与代理配置",
     "应用程序配置",
 ]
+
+FORMAT_LABELS = {
+    "json": "JSON",
+    "jsonc": "JSONC",
+    "toml": "TOML",
+    "yaml": "YAML",
+    "ini": "INI",
+    "keyvalue": "Key-Value",
+    "gitconfig": "Git Config",
+    "shell": "Shell",
+    "markdown": "Markdown",
+    "python": "Python",
+    "ssh": "SSH Config",
+    "text": "Text",
+}
+
+CONFIG_APP_TOOLS = {
+    "opencode": "OpenCode",
+    "codex": "Codex",
+    "claude": "Claude Code",
+    "gemini": "Gemini CLI",
+    "antigravity": "Antigravity",
+    "git": "Git",
+    "gh": "GitHub CLI",
+    "pip": "pip",
+    "uv": "uv",
+    "iterm2": "iTerm2",
+    "raycast": "Raycast",
+    "qBittorrent": "qBittorrent",
+    "mpv": "mpv",
+    "codexbar": "CodexBar",
+    "cherrystudio": "Cherry Studio",
+}
+
+
+def config_tool(entry: ConfigEntry) -> str:
+    """Best-effort owning tool/application name for display in the table."""
+    home = Path.home()
+    try:
+        rel = Path(entry.path).relative_to(home)
+    except ValueError:
+        return entry.category
+    parts = rel.parts
+    if not parts:
+        return entry.category
+    root = parts[0]
+    name = rel.name.lower()
+    if root == ".config" and len(parts) > 1:
+        return CONFIG_APP_TOOLS.get(parts[1], parts[1])
+    if root in {".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zcompdump",
+                ".zsh_history", ".zsh_aliases"} or root.startswith(".zcompdump"):
+        return "Zsh"
+    if root == ".oh-my-zsh":
+        return "Oh My Zsh"
+    if root in {".bashrc", ".bash_profile", ".bash_history"}:
+        return "Bash"
+    if root == ".profile":
+        return "Shell"
+    if root in {".zshrc", ".zprofile"}:
+        return "Zsh"
+    if root == ".gitconfig":
+        return "Git"
+    if root == ".npmrc" or root == ".npm":
+        return "npm"
+    if root == ".nvmrc" or root == ".nvm":
+        return "nvm"
+    if root == ".ssh":
+        return "SSH"
+    if root == ".aws":
+        return "AWS CLI"
+    if root == ".docker":
+        return "Docker"
+    if root == ".ipython":
+        return "IPython"
+    if root == ".matplotlib":
+        return "Matplotlib"
+    if root == ".claude" or root == ".claude.json":
+        return "Claude Code"
+    if root == ".codex":
+        return "Codex"
+    if root == ".gemini":
+        return "Antigravity" if "antigravity" in str(rel).lower() else "Gemini CLI"
+    if root == ".opencode":
+        return "OpenCode"
+    if root == ".cursor":
+        return "Cursor"
+    if root == ".cc-switch":
+        return "CC-Switch"
+    if root == ".dsh":
+        return "DeepSeek Harness"
+    if root == ".hermes":
+        return "Hermes"
+    if root == ".openclaw":
+        return "OpenClaw"
+    if root == ".qoder-cn":
+        return "Qoder"
+    if root == ".minimax":
+        return "MiniMax Code"
+    if root == ".kimi-code":
+        return "Kimi Code"
+    if root == ".trae-cn":
+        return "Trae"
+    if root == ".cherrystudio":
+        return "Cherry Studio"
+    if root == ".warp":
+        return "Warp"
+    if root == ".raycast":
+        return "Raycast"
+    return root
+
+
+def config_directory(entry: ConfigEntry) -> str:
+    home = Path.home()
+    parent = Path(entry.path).parent
+    try:
+        rel_parent = parent.relative_to(home)
+    except ValueError:
+        return str(parent)
+    if str(rel_parent) == ".":
+        return "~"
+    return "~/" + str(rel_parent)
 
 
 # --------------------------------------------------------------------------
@@ -215,6 +337,7 @@ class ConfigCenterWidget(QWidget):
         self._reveal_sensitive = False
         self._initial_scan_done = False
         self._tree_sig = None
+        self._checked_paths: set[str] = set()
         self._highlighter: ConfigHighlighter | None = None
 
         self._build_ui()
@@ -230,41 +353,15 @@ class ConfigCenterWidget(QWidget):
         layout.setContentsMargins(0, 10, 0, 0)
         layout.setSpacing(12)
 
-        cards = QHBoxLayout()
-        cards.setSpacing(10)
-        self.card_discovered = MetricCard(
-            "已发现配置", accent=BLUE, unit="个", caption="按类别自动发现的配置文件",
-        )
-        self.card_monitored = MetricCard(
-            "正在监控", accent=GREEN, unit="个", caption="自动检测新增 / 修改 / 删除",
-        )
-        self.card_recent_modified = MetricCard(
-            "最近修改", accent=VIOLET, unit="个", caption="最近 24 小时更新过的配置",
-        )
-        self.card_unbacked = MetricCard(
-            "尚未备份", accent=AMBER, unit="个", caption="尚未生成历史版本的配置",
-        )
-        self.card_risk = MetricCard(
-            "有风险配置", accent=RED, unit="个", caption="语法 / 敏感 / 权限 / 重复问题",
-        )
-        self.card_changes = MetricCard(
-            "最近变化", accent=SLATE, unit="次", caption="最近 24 小时配置变化",
-        )
-        for card in (self.card_discovered, self.card_monitored,
-                     self.card_recent_modified, self.card_unbacked,
-                     self.card_risk, self.card_changes):
-            cards.addWidget(card, 1)
-        layout.addLayout(cards)
-
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
 
-        # ---- left: list panel
+        # ---- left: config table panel
         left = QFrame()
         left.setObjectName("panel")
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(14, 12, 14, 12)
-        left_layout.setSpacing(10)
+        left_layout.setSpacing(8)
         header = QHBoxLayout()
         header.setSpacing(8)
         title = QLabel("配置文件")
@@ -275,6 +372,10 @@ class ConfigCenterWidget(QWidget):
         header.addSpacing(2)
         header.addWidget(hint)
         header.addStretch(1)
+        self.reset_filter_btn = QPushButton("重置筛选")
+        self.reset_filter_btn.setToolTip("清空搜索与所有筛选条件")
+        self.reset_filter_btn.clicked.connect(self._reset_filters)
+        header.addWidget(self.reset_filter_btn)
         self.scan_btn = QPushButton("重新扫描")
         self.scan_btn.setToolTip("立即重新发现并比对配置文件")
         self.scan_btn.clicked.connect(lambda: self.refresh_scan(manual=True))
@@ -283,42 +384,97 @@ class ConfigCenterWidget(QWidget):
 
         self.search = QLineEdit()
         self.search.setObjectName("filterBox")
-        self.search.setPlaceholderText("搜索配置文件名、路径或类别…")
+        self.search.setPlaceholderText("搜索配置文件名、工具、目录、类型…")
         self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(self._rebuild_tree)
+        self.search.textChanged.connect(self._rebuild_table)
         left_layout.addWidget(self.search)
 
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(8)
-        self.status_filter = QComboBox()
-        self.status_filter.addItems(["全部状态", "可编辑", "只读 / 敏感", "有风险", "未备份", "已删除"])
-        self.status_filter.currentIndexChanged.connect(self._rebuild_tree)
+        filter_grid = QGridLayout()
+        filter_grid.setHorizontalSpacing(8)
+        filter_grid.setVerticalSpacing(6)
         self.category_filter = QComboBox()
         self.category_filter.addItem("全部分类")
         for cat in CATEGORY_ORDER:
             self.category_filter.addItem(cat)
-        self.category_filter.currentIndexChanged.connect(self._rebuild_tree)
-        filter_row.addWidget(self.status_filter, 1)
-        filter_row.addWidget(self.category_filter, 1)
-        left_layout.addLayout(filter_row)
+        self.category_filter.currentIndexChanged.connect(self._rebuild_table)
+        self.tool_filter = QComboBox()
+        self.tool_filter.addItem("全部工具")
+        self.tool_filter.currentIndexChanged.connect(self._rebuild_table)
+        self.format_filter = QComboBox()
+        self.format_filter.addItem("全部类型")
+        for key in sorted(set(FORMAT_LABELS.values())):
+            self.format_filter.addItem(key)
+        self.format_filter.currentIndexChanged.connect(self._rebuild_table)
+        self.status_filter = QComboBox()
+        self.status_filter.addItems(["全部状态", "可编辑", "只读 / 敏感", "有风险", "未备份", "已删除"])
+        self.status_filter.currentIndexChanged.connect(self._rebuild_table)
+        filter_grid.addWidget(self.category_filter, 0, 0)
+        filter_grid.addWidget(self.tool_filter, 0, 1)
+        filter_grid.addWidget(self.format_filter, 1, 0)
+        filter_grid.addWidget(self.status_filter, 1, 1)
+        filter_grid.setColumnStretch(0, 1)
+        filter_grid.setColumnStretch(1, 1)
+        left_layout.addLayout(filter_grid)
 
-        self.tree = QTreeWidget()
-        self.tree.setColumnCount(3)
-        self.tree.setHeaderLabels(["配置文件", "状态", "最近修改"])
-        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tree.setAlternatingRowColors(True)
-        self.tree.setUniformRowHeights(True)
-        self.tree.setRootIsDecorated(True)
-        self.tree.setIndentation(16)
-        header_view = self.tree.header()
-        header_view.setStretchLastSection(False)
-        header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        header_view.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.tree.setColumnWidth(1, 150)
-        self.tree.setColumnWidth(2, 128)
-        self.tree.itemSelectionChanged.connect(self._on_selection_changed)
-        left_layout.addWidget(self.tree, 1)
+        batch_row = QHBoxLayout()
+        batch_row.setSpacing(6)
+        self.batch_label = QLabel("未选择")
+        self.batch_label.setObjectName("panelHint")
+        self.batch_backup_btn = QPushButton("备份所选")
+        self.batch_backup_btn.setToolTip("为已勾选（或已选中）的配置批量创建当前版本备份")
+        self.batch_backup_btn.clicked.connect(self._batch_backup)
+        self.batch_open_btn = QPushButton("打开目录")
+        self.batch_open_btn.setToolTip("打开已勾选（或已选中）配置所在的文件夹")
+        self.batch_open_btn.clicked.connect(self._open_target_folders)
+        self.select_all_btn = QPushButton("全选")
+        self.select_all_btn.setToolTip("勾选当前列表中的所有配置")
+        self.select_all_btn.clicked.connect(self._check_all_visible)
+        self.clear_check_btn = QPushButton("清除勾选")
+        self.clear_check_btn.setToolTip("取消所有勾选")
+        self.clear_check_btn.clicked.connect(self._clear_checked)
+        batch_row.addWidget(self.batch_label)
+        batch_row.addStretch(1)
+        for btn in (self.batch_backup_btn, self.batch_open_btn,
+                    self.select_all_btn, self.clear_check_btn):
+            batch_row.addWidget(btn)
+        left_layout.addLayout(batch_row)
+
+        self.table = QTableWidget(0, 9)
+        self.table.setHorizontalHeaderLabels([
+            "配置", "所属工具", "类型", "目录", "状态", "问题", "备份", "大小", "最近修改",
+        ])
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(40)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_table_context_menu)
+        self.table.itemChanged.connect(self._on_table_item_changed)
+        header_view = self.table.horizontalHeader()
+        header_view.setHighlightSections(False)
+        header_view.setSectionsClickable(True)
+        header_view.setStretchLastSection(True)
+        header_view.setMinimumSectionSize(48)
+        widths = {0: 210, 1: 112, 2: 80, 3: 170, 4: 170, 5: 56, 6: 78, 7: 78}
+        for col, width in widths.items():
+            header_view.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(col, width)
+        header_view.setSortIndicator(8, Qt.SortOrder.DescendingOrder)
+        aligns = {
+            0: ALIGN_LEFT, 1: ALIGN_LEFT, 2: ALIGN_LEFT, 3: ALIGN_LEFT,
+            4: ALIGN_LEFT, 5: ALIGN_RIGHT, 6: ALIGN_LEFT, 7: ALIGN_RIGHT,
+            8: ALIGN_LEFT,
+        }
+        for col, align in aligns.items():
+            item = self.table.horizontalHeaderItem(col)
+            if item is not None:
+                item.setTextAlignment(align)
+        self.table.itemSelectionChanged.connect(self._on_selection_changed)
+        left_layout.addWidget(self.table, 1)
+        self.table_empty = EmptyOverlay(self.table.viewport(), "没有匹配的配置文件")
         self.list_note = QLabel("")
         self.list_note.setObjectName("mutedNote")
         left_layout.addWidget(self.list_note)
@@ -353,7 +509,7 @@ class ConfigCenterWidget(QWidget):
         meta_grid.setHorizontalSpacing(18)
         meta_grid.setVerticalSpacing(4)
         self.meta_labels: dict[str, QLabel] = {}
-        fields = ["大小", "权限", "创建时间", "最后修改", "监控", "备份", "类别 / 格式"]
+        fields = ["大小", "权限", "创建时间", "最后修改", "监控", "备份", "所属工具", "类别 / 格式"]
         for idx, name in enumerate(fields):
             lab = QLabel(name)
             lab.setObjectName("fieldLabel")
@@ -380,14 +536,21 @@ class ConfigCenterWidget(QWidget):
         self.save_btn.clicked.connect(self._save_edit)
         self.cancel_btn = QPushButton("取消")
         self.cancel_btn.clicked.connect(self._cancel_edit)
-        self.backup_btn = QPushButton("备份当前版本")
+        self.open_folder_btn = QPushButton("打开目录")
+        self.open_folder_btn.setToolTip("在 Finder 中打开当前配置所在文件夹")
+        self.open_folder_btn.clicked.connect(self._open_current_folder)
+        self.backup_btn = QPushButton("备份当前")
+        self.backup_btn.setToolTip("为当前配置创建当前版本备份")
         self.backup_btn.clicked.connect(self._manual_backup)
-        self.diff_btn = QPushButton("与上次备份对比")
+        self.diff_btn = QPushButton("对比备份")
+        self.diff_btn.setToolTip("与最近一次历史备份对比")
         self.diff_btn.clicked.connect(self._diff_latest)
-        self.reveal_btn = QPushButton("显示敏感内容")
+        self.reveal_btn = QPushButton("敏感内容")
+        self.reveal_btn.setToolTip("显示 / 隐藏敏感配置的原始内容")
         self.reveal_btn.clicked.connect(self._toggle_reveal)
         for btn in (self.edit_btn, self.save_btn, self.cancel_btn,
-                    self.backup_btn, self.diff_btn, self.reveal_btn):
+                    self.open_folder_btn, self.backup_btn, self.diff_btn,
+                    self.reveal_btn):
             actions.addWidget(btn)
         actions.addStretch(1)
         right_layout.addLayout(actions)
@@ -484,7 +647,7 @@ class ConfigCenterWidget(QWidget):
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([430, 1100])
+        splitter.setSizes([840, 700])
         layout.addWidget(splitter, 1)
 
     # ------------------------------------------------------------------ scanning
@@ -595,18 +758,11 @@ class ConfigCenterWidget(QWidget):
 
         dirty = force or first or events_added or (set(current) != previous_paths)
         if not dirty and self._analyses:
-            if manual:
-                backed_up = self.store.all_backed_up_paths()
-                self.list_note.setText(
-                    f"扫描完成：发现 {len(current)} 个配置，历史记录 {len(backed_up)} 个文件"
-                )
-            else:
-                self.list_note.setText(
-                    f"监控中 · 最近扫描 {time.strftime('%H:%M:%S')} · 每 2 秒检测一次变化"
-                )
+            self._update_list_note(manual)
             return
 
         self._entries = current
+        self._checked_paths &= (set(self._entries) | set(self._deleted))
         self._initial_scan_done = True
 
         # Analyses (including deleted entries)
@@ -624,66 +780,57 @@ class ConfigCenterWidget(QWidget):
             entry.has_backup = entry.path in backed_up
         self._analyses = analyses
 
-        self._update_cards(events_added)
-        self._rebuild_tree(force=True, preserve_selection=True)
+        self._update_filter_options()
+        self._rebuild_table(force=True, preserve_selection=True)
         self._refresh_events_table()
         if self._selected_path:
             self._populate_detail(self._selected_path, keep_editor=False)
-        if manual:
-            self.list_note.setText(
-                f"扫描完成：发现 {len(current)} 个配置，历史记录 {len(backed_up)} 个文件"
-            )
-        else:
-            self.list_note.setText(
-                f"监控中 · 最近扫描 {time.strftime('%H:%M:%S')} · 每 2 秒检测一次变化"
-            )
+        self._update_list_note(manual)
 
-    def _update_cards(self, events_changed: bool = False) -> None:
+    def _update_list_note(self, manual: bool = False) -> None:
         existing = [e for e in self._entries.values() if e.exists]
-        now = time.time()
-        recent = [e for e in existing if e.mtime and now - e.mtime <= 86400]
-        unbacked = [e for e in existing if not e.has_backup]
-        risky = [e for e in existing if e.analysis and e.analysis.risk]
-        events = self.store.events()
-        recent_events = [ev for ev in events if now - ev.get("ts", 0) <= 86400]
+        risky = sum(1 for e in existing if e.analysis and e.analysis.risk)
+        unbacked = sum(1 for e in existing if not e.has_backup)
+        stamp = time.strftime("%H:%M:%S")
+        prefix = "扫描完成" if manual else "监控中"
+        self.list_note.setText(
+            f"{prefix} · 共 {len(existing)} 个配置 · 有风险 {risky} · 未备份 {unbacked} · "
+            f"最近扫描 {stamp} · 每 2 秒检测变化"
+        )
 
-        self.card_discovered.set_value(str(len(existing)))
-        self.card_monitored.set_value(str(len(existing)))
-        self.card_recent_modified.set_value(str(len(recent)))
-        self.card_unbacked.set_value(str(len(unbacked)))
-        self.card_risk.set_value(str(len(risky)))
-        self.card_changes.set_value(str(len(recent_events)))
-
-        if recent:
-            latest = max(recent, key=lambda e: e.mtime)
-            self.card_recent_modified.caption.setText(
-                f"最近：{latest.name} · {format_time(latest.mtime)[5:16]}"
-            )
-        else:
-            self.card_recent_modified.caption.setText("最近 24 小时没有配置更新")
-        if events:
-            ev = events[0]
-            name = Path(ev.get("path", "")).name or ev.get("path", "")
-            self.card_changes.caption.setText(
-                f"最近：{name} · {ev.get('change', '')} · "
-                f"{format_time(ev.get('ts', 0))[5:16]}"
-            )
-        else:
-            self.card_changes.caption.setText("尚无配置变化记录")
-
-    # ------------------------------------------------------------------ tree
     def _all_display_entries(self) -> list[ConfigEntry]:
         return list(self._entries.values()) + list(self._deleted.values())
 
-    def _filtered_entries(self) -> dict[str, list[ConfigEntry]]:
+    def _update_filter_options(self) -> None:
+        tools = sorted({config_tool(e) for e in self._all_display_entries()}, key=str.lower)
+        current_tool = self.tool_filter.currentText()
+        if [self.tool_filter.itemText(i) for i in range(1, self.tool_filter.count())] != tools:
+            self.tool_filter.blockSignals(True)
+            self.tool_filter.clear()
+            self.tool_filter.addItem("全部工具")
+            self.tool_filter.addItems(tools)
+            idx = self.tool_filter.findText(current_tool)
+            self.tool_filter.setCurrentIndex(idx if idx >= 0 else 0)
+            self.tool_filter.blockSignals(False)
+
+    def _filtered_entries(self) -> list[ConfigEntry]:
         query = self.search.text().strip().lower()
         status = self.status_filter.currentText()
         category = self.category_filter.currentText()
-        grouped: dict[str, list[ConfigEntry]] = {}
+        tool = self.tool_filter.currentText()
+        fmt = self.format_filter.currentText()
+        result: list[ConfigEntry] = []
         for entry in self._all_display_entries():
+            tool_name = config_tool(entry)
+            fmt_label = FORMAT_LABELS.get(entry.fmt, entry.fmt.upper())
             if category not in ("全部分类", entry.category):
                 continue
-            if query and query not in entry.path.lower() and query not in entry.category.lower():
+            if tool not in ("全部工具", tool_name):
+                continue
+            if fmt not in ("全部类型", fmt_label):
+                continue
+            haystack = f"{entry.name} {entry.path} {entry.category} {tool_name} {fmt_label}".lower()
+            if query and query not in haystack:
                 continue
             an = entry.analysis
             if status == "可编辑" and (not entry.editable or entry.deleted):
@@ -696,8 +843,8 @@ class ConfigCenterWidget(QWidget):
                 continue
             if status == "已删除" and not entry.deleted:
                 continue
-            grouped.setdefault(entry.category, []).append(entry)
-        return grouped
+            result.append(entry)
+        return result
 
     def _entry_status_text(self, entry: ConfigEntry) -> str:
         tags: list[str] = []
@@ -711,104 +858,343 @@ class ConfigCenterWidget(QWidget):
             tags.append("敏感")
         if entry.analysis and entry.analysis.risk:
             tags.append("有风险")
-        if not entry.has_backup and not entry.deleted:
-            tags.append("未备份")
         if entry.generated:
             tags.append("自动生成")
         return " · ".join(tags) if tags else "正常"
 
-    def _tree_signature(self) -> tuple:
+    def _risk_issue_text(self, entry: ConfigEntry) -> tuple[str, int, str]:
+        if not entry.analysis:
+            return "—", 0, ""
+        issues = [i for i in entry.analysis.issues if i.severity in ("error", "warn")]
+        if not issues:
+            return "—", 0, ""
+        tooltip = "\n".join(f"[{i.kind}] {i.message}" for i in issues[:12])
+        return str(len(issues)), len(issues), tooltip
+
+    def _table_signature(self) -> tuple:
         items = []
         for e in self._all_display_entries():
             risk = bool(e.analysis and e.analysis.risk)
             items.append((e.path, e.exists, e.deleted, e.editable, e.read_only,
-                          e.sensitive, e.has_backup, risk, int(e.mtime or 0)))
+                          e.sensitive, e.has_backup, risk, int(e.mtime or 0),
+                          e.size, e.mode, len(e.analysis.issues) if e.analysis else 0))
         return tuple(sorted(items))
 
-    def _rebuild_tree(self, *_args, force: bool = False, preserve_selection: bool = True) -> None:
-        sig = (self._tree_signature(), self.search.text(), self.status_filter.currentText(),
-               self.category_filter.currentText())
+    def _rebuild_table(self, *_args, force: bool = False, preserve_selection: bool = True) -> None:
+        sig = (
+            self._table_signature(), self.search.text(),
+            self.category_filter.currentText(), self.tool_filter.currentText(),
+            self.format_filter.currentText(), self.status_filter.currentText(),
+        )
         if not force and sig == self._tree_sig:
             return
         self._tree_sig = sig
         selected = self._selected_path
-        grouped = self._filtered_entries()
-        self.tree.blockSignals(True)
-        self.tree.clear()
-        categories = [c for c in CATEGORY_ORDER if c in grouped]
-        categories += sorted(c for c in grouped if c not in CATEGORY_ORDER)
-        for category in categories:
-            items = sorted(grouped[category], key=lambda e: (e.deleted, (e.name or "").lower()))
-            group = QTreeWidgetItem([f"{category}  ({len(items)})", "", ""])
-            group.setFlags(group.flags() & ~Qt.ItemFlag.ItemIsSelectable)
-            font = group.font(0)
-            font.setBold(True)
-            group.setFont(0, font)
-            group.setForeground(0, QColor(TEXT_SECONDARY))
-            group.setData(0, Qt.ItemDataRole.UserRole, None)
-            self.tree.addTopLevelItem(group)
-            group.setFirstColumnSpanned(True)
-            target_item = None
-            for entry in items:
-                child = QTreeWidgetItem([
-                    entry.display_name,
-                    self._entry_status_text(entry),
-                    format_time(entry.mtime)[5:16] if entry.mtime else "—",
-                ])
-                child.setData(0, Qt.ItemDataRole.UserRole, entry.path)
-                child.setToolTip(0, entry.path)
-                child.setToolTip(1, self._entry_status_text(entry))
-                if entry.deleted:
-                    child.setForeground(0, QColor(TEXT_MUTED))
-                if entry.analysis and entry.analysis.risk:
-                    child.setForeground(1, QColor(RED))
-                elif entry.sensitive or entry.read_only:
-                    child.setForeground(1, QColor(AMBER))
-                elif entry.editable:
-                    child.setForeground(1, QColor(GREEN))
-                group.addChild(child)
-                if preserve_selection and entry.path == selected:
-                    target_item = child
-            group.setExpanded(True)
-            if target_item is not None:
-                self.tree.setCurrentItem(target_item)
-                target_item.setSelected(True)
-        if not preserve_selection or selected is None:
-            pass
-        elif self.tree.currentItem() is None and selected:
-            # selection was hidden by filter; clear detail selection
-            self._selected_path = None
-            self._clear_detail()
-        self.tree.blockSignals(False)
-        if self.tree.currentItem() is not None:
-            # make sure detail reflects current selection
-            path = self.tree.currentItem().data(0, Qt.ItemDataRole.UserRole)
-            if path and path != self._selected_path:
-                self._selected_path = path
-                self._populate_detail(path)
+        entries = self._filtered_entries()
+        table = self.table
+        header = table.horizontalHeader()
+        sort_section = header.sortIndicatorSection() if header.isSortIndicatorShown() else 8
+        sort_order = header.sortIndicatorOrder()
+
+        table.blockSignals(True)
+        table.setUpdatesEnabled(False)
+        table.setSortingEnabled(False)
+        table.setRowCount(0)
+        table.setRowCount(len(entries))
+        for row, entry in enumerate(entries):
+            tool_name = config_tool(entry)
+            fmt_label = FORMAT_LABELS.get(entry.fmt, entry.fmt.upper())
+            directory = config_directory(entry)
+            status_text = self._entry_status_text(entry)
+            issue_text, issue_count, issue_tip = self._risk_issue_text(entry)
+            backup_text = "已备份" if entry.has_backup else ("—" if entry.deleted else "未备份")
+            cells = [
+                (entry.display_name, (entry.name or "").lower(), ALIGN_LEFT,
+                 entry.path + ("\n已删除，可从历史版本恢复" if entry.deleted else "")),
+                (tool_name, tool_name.lower(), ALIGN_LEFT, f"所属工具：{tool_name}"),
+                (fmt_label, fmt_label, ALIGN_LEFT, f"格式：{entry.fmt}"),
+                (directory, directory.lower(), ALIGN_LEFT, str(Path(entry.path).parent)),
+                (status_text, status_text, ALIGN_LEFT, status_text),
+                (issue_text, issue_count, ALIGN_RIGHT, issue_tip or "未发现异常"),
+                (backup_text, 1 if entry.has_backup else 0, ALIGN_LEFT,
+                 "已有历史备份" if entry.has_backup else "尚无历史备份；保存修改前会自动备份"),
+                (format_size(entry.size), entry.size, ALIGN_RIGHT,
+                 f"{entry.size} 字节"),
+                (format_time(entry.mtime), float(entry.mtime or 0), ALIGN_LEFT,
+                 format_time(entry.mtime)),
+            ]
+            for col, (text, sort_value, align, tip) in enumerate(cells):
+                item = make_item(text, sort_value=sort_value, align=align)
+                item.setToolTip(tip)
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, entry.path)
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(
+                        Qt.CheckState.Checked if entry.path in self._checked_paths
+                        else Qt.CheckState.Unchecked,
+                    )
+                table.setItem(row, col, item)
+            # colour hints
+            if entry.deleted:
+                table.item(row, 0).setForeground(QColor(TEXT_MUTED))
+            status_item = table.item(row, 4)
+            if entry.analysis and entry.analysis.risk:
+                status_item.setForeground(QColor(RED))
+            elif entry.sensitive or entry.read_only:
+                status_item.setForeground(QColor(AMBER))
+            elif entry.editable:
+                status_item.setForeground(QColor(GREEN))
+            issue_item = table.item(row, 5)
+            if issue_count:
+                issue_item.setForeground(QColor(RED))
+            backup_item = table.item(row, 6)
+            if not entry.has_backup and not entry.deleted:
+                backup_item.setForeground(QColor(AMBER))
+            elif entry.has_backup:
+                backup_item.setForeground(QColor("#0369A1"))
+        table.setSortingEnabled(True)
+        if sort_section >= 0:
+            table.sortItems(sort_section, sort_order)
+        table.setUpdatesEnabled(True)
+        table.blockSignals(False)
+        self.table_empty.set_shown(len(entries) == 0)
+
+        selected_row = -1
+        if preserve_selection and selected:
+            for row in range(table.rowCount()):
+                item = table.item(row, 0)
+                if item is not None and item.data(Qt.ItemDataRole.UserRole) == selected:
+                    selected_row = row
+                    break
+            if selected_row < 0:
+                self._selected_path = None
+                self._clear_detail()
+            else:
+                table.selectRow(selected_row)
+                table.scrollToItem(table.item(selected_row, 0))
+        elif selected is None and table.rowCount() > 0 and preserve_selection:
+            table.selectRow(0)
+            table.scrollToItem(table.item(0, 0))
+        self._update_batch_buttons()
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() != 0:
+            return
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if not path:
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self._checked_paths.add(path)
+        else:
+            self._checked_paths.discard(path)
+        self._update_batch_buttons()
+
+    def _selected_table_paths(self) -> list[str]:
+        rows = sorted({idx.row() for idx in self.table.selectionModel().selectedRows()})
+        paths: list[str] = []
+        for row in rows:
+            item = self.table.item(row, 0)
+            if item is not None:
+                path = item.data(Qt.ItemDataRole.UserRole)
+                if path:
+                    paths.append(path)
+        return paths
+
+    def _target_paths(self) -> list[str]:
+        valid = set(self._entries) | set(self._deleted)
+        checked = [p for p in self._checked_paths if p in valid]
+        if checked:
+            return checked
+        return self._selected_table_paths()
+
+    def _update_batch_buttons(self) -> None:
+        selected = self._selected_table_paths()
+        checked = [p for p in self._checked_paths if self._get_entry(p) is not None]
+        if checked:
+            self.batch_label.setText(f"已勾选 {len(checked)} 项")
+        elif selected:
+            self.batch_label.setText(f"已选 {len(selected)} 行")
+        else:
+            self.batch_label.setText("未选择")
+        has_target = bool(self._target_paths())
+        self.batch_backup_btn.setEnabled(has_target)
+        self.batch_open_btn.setEnabled(has_target)
+        self.clear_check_btn.setEnabled(bool(self._checked_paths))
+        self.select_all_btn.setEnabled(self.table.rowCount() > 0)
+
+    def _check_all_visible(self) -> None:
+        self.table.blockSignals(True)
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is None:
+                continue
+            path = item.data(Qt.ItemDataRole.UserRole)
+            if path:
+                self._checked_paths.add(path)
+                item.setCheckState(Qt.CheckState.Checked)
+        self.table.blockSignals(False)
+        self._update_batch_buttons()
+
+    def _clear_checked(self) -> None:
+        self._checked_paths.clear()
+        self.table.blockSignals(True)
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is not None:
+                item.setCheckState(Qt.CheckState.Unchecked)
+        self.table.blockSignals(False)
+        self._update_batch_buttons()
+
+    def _batch_backup(self) -> None:
+        paths = self._target_paths()
+        if not paths:
+            return
+        count = 0
+        skipped = 0
+        for path in paths:
+            entry = self._get_entry(path)
+            if entry is None or entry.deleted or not entry.exists:
+                skipped += 1
+                continue
+            try:
+                content = Path(path).read_bytes()
+            except OSError:
+                skipped += 1
+                continue
+            version = self.store.backup(
+                path, content, reason="批量手动备份", source="配置中心",
+                mode=entry.mode, allow_duplicate=True,
+            )
+            if version is None:
+                skipped += 1
+                continue
+            self.store.add_event(path, "手动备份", "配置中心", "批量备份所选配置")
+            count += 1
+        self._tree_sig = None
+        self.refresh_scan(manual=False, force=True)
+        self._show_notice(
+            f"批量备份完成：已备份 {count} 个配置"
+            + (f"，跳过 {skipped} 个（已删除或无法读取）" if skipped else ""),
+            warn=False,
+        )
+
+    def _open_target_folders(self) -> None:
+        paths = self._target_paths()
+        if not paths:
+            return
+        opened: list[str] = []
+        for path in paths:
+            parent = Path(path).parent
+            if not parent.exists():
+                continue
+            key = str(parent)
+            if key in opened:
+                continue
+            opened.append(key)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(key))
+            if len(opened) >= 6:
+                break
+        if opened:
+            self.list_note.setText(f"已打开 {len(opened)} 个配置目录")
+
+    def _open_current_folder(self) -> None:
+        if not self._selected_path:
+            return
+        parent = Path(self._selected_path).parent
+        if parent.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(parent)))
+            self.list_note.setText(f"已打开目录：{parent}")
+
+    def _reset_filters(self) -> None:
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        for combo in (self.category_filter, self.tool_filter,
+                      self.format_filter, self.status_filter):
+            combo.blockSignals(True)
+            combo.setCurrentIndex(0)
+            combo.blockSignals(False)
+        self._rebuild_table(force=True, preserve_selection=True)
+
+    def _show_table_context_menu(self, pos) -> None:
+        row = self.table.rowAt(pos.y())
+        if row < 0:
+            return
+        item = self.table.item(row, 0)
+        if item is None:
+            return
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if not path:
+            return
+        selected_rows = sorted({idx.row() for idx in self.table.selectionModel().selectedRows()})
+        if row not in selected_rows:
+            self.table.selectRow(row)
+            selected_rows = [row]
+        entry = self._get_entry(path)
+        multi = len(selected_rows) > 1 or len(self._checked_paths) > 1
+        menu = QMenu(self)
+        act_detail = act_finder = act_copy = act_backup = None
+        act_open_all = act_backup_all = act_clear = None
+        if multi:
+            target_n = len(self._target_paths())
+            act_open_all = menu.addAction(f"打开所选 {target_n} 项所在目录")
+            act_backup_all = menu.addAction(f"批量备份所选 {target_n} 项")
+            if self._checked_paths:
+                menu.addSeparator()
+                act_clear = menu.addAction("清除勾选")
+        else:
+            act_detail = menu.addAction("查看详情")
+            act_finder = menu.addAction("在 Finder 中显示所在目录")
+            act_copy = menu.addAction("复制完整路径")
+            if entry is not None and not entry.deleted:
+                act_backup = menu.addAction("备份当前版本")
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen is act_detail:
+            self._on_selection_changed()
+        elif chosen is act_finder:
+            parent = Path(path).parent
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(parent)))
+        elif chosen is act_copy:
+            QApplication.clipboard().setText(path)
+            self.list_note.setText(f"已复制路径：{path}")
+        elif act_backup is not None and chosen is act_backup:
+            self._manual_backup()
+        elif chosen is act_open_all:
+            self._open_target_folders()
+        elif chosen is act_backup_all:
+            self._batch_backup()
+        elif chosen is act_clear:
+            self._clear_checked()
 
     def select_path(self, path: str) -> None:
-        self.search.setText("")
-        self.status_filter.setCurrentIndex(0)
-        self.category_filter.setCurrentIndex(0)
-        self._rebuild_tree(force=True, preserve_selection=False)
-        for i in range(self.tree.topLevelItemCount()):
-            group = self.tree.topLevelItem(i)
-            for j in range(group.childCount()):
-                child = group.child(j)
-                if child.data(0, Qt.ItemDataRole.UserRole) == path:
-                    group.setExpanded(True)
-                    self.tree.setCurrentItem(child)
-                    child.setSelected(True)
-                    self.tree.scrollToItem(child)
-                    return
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        for combo in (self.category_filter, self.tool_filter,
+                      self.format_filter, self.status_filter):
+            combo.blockSignals(True)
+            combo.setCurrentIndex(0)
+            combo.blockSignals(False)
+        self._rebuild_table(force=True, preserve_selection=False)
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == path:
+                self.table.selectRow(row)
+                self.table.scrollToItem(item)
+                return
 
     # ------------------------------------------------------------------ selection
     def _on_selection_changed(self) -> None:
-        item = self.tree.currentItem()
+        self._update_batch_buttons()
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        item = self.table.item(row, 0)
         if item is None:
             return
-        path = item.data(0, Qt.ItemDataRole.UserRole)
+        path = item.data(Qt.ItemDataRole.UserRole)
         if not path:
             return
         if self._editing:
@@ -878,7 +1264,10 @@ class ConfigCenterWidget(QWidget):
         self.meta_labels["最后修改"].setText(format_time(entry.mtime))
         self.meta_labels["监控"].setText("是" if entry.exists else "文件已删除")
         self.meta_labels["备份"].setText("是" if entry.has_backup else "否（保存修改前会自动备份）")
-        self.meta_labels["类别 / 格式"].setText(f"{entry.category} · {entry.fmt}")
+        self.meta_labels["所属工具"].setText(config_tool(entry))
+        self.meta_labels["类别 / 格式"].setText(
+            f"{entry.category} · {FORMAT_LABELS.get(entry.fmt, entry.fmt)}"
+        )
 
         self._set_action_state(entry)
         if not keep_editor:
@@ -914,7 +1303,8 @@ class ConfigCenterWidget(QWidget):
 
     def _set_action_state(self, entry: ConfigEntry | None) -> None:
         if entry is None:
-            for btn in (self.edit_btn, self.save_btn, self.cancel_btn, self.backup_btn,
+            for btn in (self.edit_btn, self.save_btn, self.cancel_btn,
+                        self.open_folder_btn, self.backup_btn,
                         self.diff_btn, self.reveal_btn):
                 btn.setEnabled(False)
             self.edit_btn.setToolTip("")
@@ -928,10 +1318,11 @@ class ConfigCenterWidget(QWidget):
             self.edit_btn.setToolTip("在软件内编辑此配置；保存前自动备份")
         self.save_btn.setEnabled(self._editing)
         self.cancel_btn.setEnabled(self._editing)
+        self.open_folder_btn.setEnabled(Path(entry.path).parent.exists())
         self.backup_btn.setEnabled(not entry.deleted and entry.content is not None)
         self.diff_btn.setEnabled(bool(self.store.versions(entry.path)))
         self.reveal_btn.setEnabled(bool(entry.sensitive) and not entry.deleted)
-        self.reveal_btn.setText("隐藏敏感内容" if self._reveal_sensitive else "显示敏感内容")
+        self.reveal_btn.setText("隐藏敏感" if self._reveal_sensitive else "显示敏感")
 
     def _show_notice(self, message: str, *, warn: bool = False) -> None:
         self.notice_label.setText(message)
@@ -1119,7 +1510,7 @@ class ConfigCenterWidget(QWidget):
         self.editor.setFocus()
         self.editor.moveCursor(QTextCursor.MoveOperation.Start)
         self._set_action_state(entry)
-        self.reveal_btn.setText("隐藏敏感内容")
+        self.reveal_btn.setText("隐藏敏感")
         self._show_notice("正在编辑。保存时会自动创建修改前备份；权限与语法会在保存前检查。", warn=False)
         self.detail_tabs.setCurrentIndex(0)
 
