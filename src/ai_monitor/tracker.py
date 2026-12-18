@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 DB_PATH = Path.home() / "Library" / "Application Support" / "AIProcessMonitor" / "history.sqlite3"
+# CPU usage (percent) below this value is treated as idle for idle-duration tracking.
+IDLE_CPU_THRESHOLD = 0.5
 
 
 class LifecycleTracker:
@@ -58,6 +61,16 @@ class LifecycleTracker:
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(process_events)")}
         if "duration_seconds" not in columns:
             self.db.execute("ALTER TABLE process_events ADD COLUMN duration_seconds REAL")
+        # Last CPU activity per AI process identity, used for idle duration.
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS process_idle (
+                pid INTEGER NOT NULL,
+                started TEXT NOT NULL,
+                last_active_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL,
+                PRIMARY KEY(pid, started)
+            )
+        """)
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_resource_time ON resource_samples(observed_at)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_started ON agent_sessions(started_at)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_ended ON agent_sessions(ended_at)")
@@ -97,8 +110,54 @@ class LifecycleTracker:
     def _session_key(row):
         return (int(row.pid), str(row.started))
 
+    def update_idle(self, rows) -> None:
+        """Annotate AI rows with continuous idle duration and persist it.
+
+        The idle clock starts at the last observation where CPU usage was at
+        least ``IDLE_CPU_THRESHOLD``; the state is keyed by PID + start time
+        and survives monitor restarts.
+        """
+        now_ts = time.time()
+        seen: list[tuple[int, str]] = []
+        for row in rows:
+            if not row.ai_related:
+                continue
+            key = (int(row.pid), str(row.started))
+            seen.append(key)
+            active = float(getattr(row, "cpu", 0.0) or 0.0) >= IDLE_CPU_THRESHOLD
+            if active:
+                last_active = now_ts
+            else:
+                existing = self.db.execute(
+                    "SELECT last_active_at FROM process_idle WHERE pid=? AND started=?",
+                    key,
+                ).fetchone()
+                last_active = float(existing[0]) if existing else now_ts
+                if last_active > now_ts:
+                    last_active = now_ts
+            row.idle_seconds = 0.0 if active else max(0.0, now_ts - last_active)
+            self.db.execute("""
+                INSERT INTO process_idle(pid, started, last_active_at, last_seen_at)
+                VALUES(?,?,?,?)
+                ON CONFLICT(pid, started) DO UPDATE SET
+                    last_active_at=excluded.last_active_at,
+                    last_seen_at=excluded.last_seen_at
+            """, (key[0], key[1], last_active, now_ts))
+        if seen:
+            placeholders = ",".join("(?,?)" for _ in seen)
+            params: list = []
+            for pid, started in seen:
+                params.extend((pid, started))
+            self.db.execute(
+                f"DELETE FROM process_idle WHERE (pid, started) NOT IN (VALUES {placeholders})",
+                params,
+            )
+        else:
+            self.db.execute("DELETE FROM process_idle")
+
     def update(self, rows) -> None:
-        """Update per-process events and root-level Agent sessions."""
+        """Update idle state, per-process events and root-level Agent sessions."""
+        self.update_idle(rows)
         now = datetime.now()
         now_text = now.isoformat(timespec="seconds")
         current_processes = {}

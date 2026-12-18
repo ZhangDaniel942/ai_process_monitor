@@ -61,6 +61,23 @@ def process_status_text(raw: str | None) -> str:
     return PROCESS_STATUS_TEXT.get(key, str(raw or "—"))
 
 
+def format_idle_duration(seconds: float | None) -> str:
+    """Human-readable continuous idle duration."""
+    if seconds is None:
+        return "—"
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total} 秒"
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} 分 {secs:02d} 秒"
+    hours, mins = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} 小时 {mins:02d} 分"
+    days, hrs = divmod(hours, 24)
+    return f"{days} 天 {hrs:02d} 小时"
+
+
 def make_item(
     text: str,
     *,

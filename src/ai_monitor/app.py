@@ -8,15 +8,18 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
-    QTableWidget, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QDialog, QFrame, QGridLayout, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QPlainTextEdit, QPushButton, QTableWidget, QTabWidget, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .chart import HistoryChart
-from .collector import collect_launch_agents, collect_processes, enrich_ports
-from .dialogs import ProcessDetailDialog
-from .menubar import MenuBarController
+from .collector import (
+    collect_launch_agents, collect_processes, enrich_ports, terminate_process,
+)
+from .dialogs import KillConfirmDialog, ProcessDetailDialog
+from .menubar import MenuBarController, create_settings
 from .theme import (
     ACCENT_HOVER, AMBER, BLUE, CPU_COLOR, GREEN, MEMORY_COLOR, SLATE, VIOLET,
     apply_theme, category_color, mono_font,
@@ -25,8 +28,25 @@ from .tracker import LifecycleTracker
 from .widgets import (
     ALIGN_LEFT, ALIGN_RIGHT, DOT_COLOR_ROLE, BrandMark, DotDelegate,
     EmptyOverlay, LegendChip, MetricCard, PillDelegate, StyledComboBox,
-    ToggleSwitch, make_item, process_status_text, search_icon,
+    ToggleSwitch, format_idle_duration, make_item, process_status_text,
+    search_icon,
 )
+
+
+REFRESH_INTERVAL_KEY = "monitor/refresh_interval_ms"
+DEFAULT_REFRESH_INTERVAL_MS = 2500
+REFRESH_INTERVAL_OPTIONS = (
+    ("1 秒", 1000),
+    ("2.5 秒", 2500),
+    ("5 秒", 5000),
+    ("10 秒", 10000),
+    ("30 秒", 30000),
+    ("60 秒", 60000),
+)
+
+
+def format_refresh_interval(ms: int) -> str:
+    return f"{ms / 1000:g} 秒"
 
 
 class ScanWorker(QObject):
@@ -74,6 +94,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("AI Process Monitor")
         self.resize(1600, 940)
         self.setMinimumSize(1120, 720)
+        self.statusBar().setSizeGripEnabled(False)
+        self._settings = create_settings()
+        self._refresh_interval_ms = self._load_refresh_interval()
         self.tracker = LifecycleTracker()
         self.all_rows = []
         self.last_rows = []
@@ -122,6 +145,10 @@ class MainWindow(QMainWindow):
         find_shortcut.activated.connect(self._focus_search)
         close_shortcut = QShortcut(QKeySequence("Meta+W"), self)
         close_shortcut.activated.connect(self.close)
+        for sequence in ("Delete", "Backspace"):
+            kill_shortcut = QShortcut(QKeySequence(sequence), self.tree)
+            kill_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            kill_shortcut.activated.connect(self._kill_selected_process)
 
         # Background process collection thread
         self._scan_thread = QThread(self)
@@ -139,9 +166,18 @@ class MainWindow(QMainWindow):
         self.tabs.setFocus()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start(2500)
+        self.timer.start(self._refresh_interval_ms)
         self.refresh()
         self.refresh_launchctl()
+
+    def _load_refresh_interval(self) -> int:
+        raw = self._settings.value(REFRESH_INTERVAL_KEY, DEFAULT_REFRESH_INTERVAL_MS)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_REFRESH_INTERVAL_MS
+        allowed = {ms for _, ms in REFRESH_INTERVAL_OPTIONS}
+        return value if value in allowed else DEFAULT_REFRESH_INTERVAL_MS
 
     # ------------------------------------------------------------------ layout
     def _build_header(self) -> QHBoxLayout:
@@ -193,6 +229,31 @@ class MainWindow(QMainWindow):
         self.ai_only.toggled.connect(self._on_ai_only_toggled)
         bar.addWidget(self.ai_only)
         bar.addStretch(1)
+
+        interval_label = QLabel("刷新间隔")
+        interval_label.setObjectName("toolbarLabel")
+        bar.addWidget(interval_label)
+        self.refresh_interval = StyledComboBox()
+        for label, ms in REFRESH_INTERVAL_OPTIONS:
+            self.refresh_interval.addItem(label, ms)
+        current_index = self.refresh_interval.findData(self._refresh_interval_ms)
+        if current_index >= 0:
+            self.refresh_interval.setCurrentIndex(current_index)
+        self.refresh_interval.setMinimumWidth(92)
+        self.refresh_interval.setToolTip("设置自动刷新间隔，选择后立即生效并自动保存")
+        self.refresh_interval.currentIndexChanged.connect(self._on_refresh_interval_changed)
+        bar.addWidget(self.refresh_interval)
+
+        self.kill_btn = QPushButton("结束选中进程")
+        self.kill_btn.setObjectName("dangerOutlineButton")
+        self.kill_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.kill_btn.setEnabled(False)
+        self.kill_btn.setToolTip(
+            "结束「进程监控」中选中的进程（发送 SIGTERM，Delete 快捷键）；"
+            "右键可选择强制结束或结束进程树"
+        )
+        self.kill_btn.clicked.connect(self._kill_selected_process)
+        bar.addWidget(self.kill_btn)
 
         self.hide_btn = QPushButton("隐藏到菜单栏")
         self.hide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -332,10 +393,11 @@ class MainWindow(QMainWindow):
         panel_layout.setSpacing(0)
 
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(11)
+        self.tree.setColumnCount(13)
         self.tree.setHeaderLabels([
-            "进程 / PID", "PPID", "分类", "CPU %", "内存 MB", "组 CPU %",
-            "组内存 MB", "启动时间", "状态", "监听端口", "命令行",
+            "进程 / PID", "PPID", "分类", "CPU %", "RSS MB", "VSZ MB",
+            "空闲时长", "组 CPU %", "组内存 MB", "启动时间", "状态",
+            "监听端口", "命令行",
         ])
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tree.setAlternatingRowColors(True)
@@ -344,28 +406,39 @@ class MainWindow(QMainWindow):
         self.tree.setMouseTracking(True)
         self.tree.setIndentation(18)
         header = self.tree.header()
+        header.setObjectName("processTreeHeader")
         header.setHighlightSections(False)
         header.setStretchLastSection(True)
         header.setMinimumSectionSize(44)
-        widths = {0: 276, 1: 66, 2: 98, 3: 66, 4: 86, 5: 84, 6: 92, 7: 162, 8: 88, 9: 80}
+        widths = {
+            0: 236, 1: 70, 2: 110, 3: 66, 4: 80, 5: 96, 6: 106,
+            7: 84, 8: 94, 9: 160, 10: 86, 11: 84,
+        }
         for col, width in widths.items():
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.tree.setColumnWidth(col, width)
-        header.setSectionResizeMode(10, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(12, QHeaderView.ResizeMode.Stretch)
         aligns = {
             0: ALIGN_LEFT, 1: ALIGN_RIGHT, 2: ALIGN_LEFT, 3: ALIGN_RIGHT,
-            4: ALIGN_RIGHT, 5: ALIGN_RIGHT, 6: ALIGN_RIGHT, 7: ALIGN_LEFT,
-            8: ALIGN_LEFT, 9: ALIGN_RIGHT, 10: ALIGN_LEFT,
+            4: ALIGN_RIGHT, 5: ALIGN_RIGHT, 6: ALIGN_RIGHT, 7: ALIGN_RIGHT,
+            8: ALIGN_RIGHT, 9: ALIGN_LEFT, 10: ALIGN_LEFT, 11: ALIGN_RIGHT,
+            12: ALIGN_LEFT,
         }
         tree_model = self.tree.model()
         for col, align in aligns.items():
             tree_model.setHeaderData(col, Qt.Orientation.Horizontal, align, Qt.ItemDataRole.TextAlignmentRole)
-        tree_model.setHeaderData(5, Qt.Orientation.Horizontal, "进程组 CPU %：AI 主进程及其所有子进程的 CPU 合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(6, Qt.Orientation.Horizontal, "进程组内存 MB：AI 主进程及其所有子进程的内存合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(10, Qt.Orientation.Horizontal, "完整命令行，悬停可查看", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(4, Qt.Orientation.Horizontal, "RSS MB：实际驻留物理内存", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(5, Qt.Orientation.Horizontal, "VSZ MB：虚拟内存大小", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(6, Qt.Orientation.Horizontal, "空闲时长：连续未使用 CPU 的时长（CPU < 0.5% 视为空闲，按 PID + 启动时间持久化跟踪）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(7, Qt.Orientation.Horizontal, "进程组 CPU %：AI 主进程及其所有子进程的 CPU 合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(8, Qt.Orientation.Horizontal, "进程组内存 MB：AI 主进程及其所有子进程的 RSS 内存合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(12, Qt.Orientation.Horizontal, "完整命令行，悬停可查看", Qt.ItemDataRole.ToolTipRole)
         self.tree.setItemDelegateForColumn(2, DotDelegate(self.tree))
-        self.tree.setItemDelegateForColumn(8, PillDelegate(self.tree))
+        self.tree.setItemDelegateForColumn(10, PillDelegate(self.tree))
         self.tree.itemDoubleClicked.connect(self.show_process_detail)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._show_process_context_menu)
+        self.tree.currentItemChanged.connect(self._on_tree_selection_changed)
         panel_layout.addWidget(self.tree)
         self.process_empty = EmptyOverlay(self.tree.viewport(), "没有符合条件的进程")
         layout.addWidget(panel, 1)
@@ -512,7 +585,7 @@ class MainWindow(QMainWindow):
         title_row.addWidget(version, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
         head_text.addLayout(title_row)
-        desc = QLabel("本地运行、只读采集的 macOS AI 进程监控工具，用于观察 AI 工具及其子进程的资源占用和 Agent 会话生命周期。")
+        desc = QLabel("本地运行的 macOS AI 进程监控工具，用于观察 AI 工具及其子进程的资源占用和 Agent 会话生命周期，并可按需结束进程。")
         desc.setObjectName("infoText")
         desc.setWordWrap(True)
         head_text.addWidget(desc)
@@ -522,10 +595,10 @@ class MainWindow(QMainWindow):
         features = [
             ("AI 工具总览", "按工具汇总进程数、CPU、内存和运行状态，双击可跳转到对应进程树。"),
             ("资源历史趋势", "每 15 秒记录一次各 AI 工具组的 CPU 与内存，保留最近 7 天；图表中两项指标各自独立缩放以展示趋势。"),
-            ("进程详情", "双击进程可查看完整命令行、可执行文件、工作目录、用户和监听端口。"),
-            ("进程树", "按 PID / PPID 展示父子关系，主进程汇总归属子进程的资源占用。"),
+            ("进程详情", "双击进程可查看完整命令行、可执行文件、工作目录、用户、监听端口、RSS/VSZ 与空闲时长，并可直接结束该进程。"),
+            ("进程树", "按 PID / PPID 展示父子关系，显示 CPU、RSS/VSZ、空闲时长与进程组资源汇总；右键菜单可结束单个进程或整个进程树。"),
             ("Agent 会话", "按主进程 PID + 启动时间识别会话并持久化保存，记录时长、峰值 CPU、峰值内存与峰值进程数。"),
-            ("只读与权限", "CPU 数值在首次采样后才有参考意义；端口扫描和进程详情受 macOS 权限限制，部分字段可能为空。"),
+            ("结束进程", "支持发送 SIGTERM 或 SIGKILL 结束进程，操作前会再次确认；受 macOS 权限限制，部分系统进程无法结束。"),
         ]
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -563,7 +636,10 @@ class MainWindow(QMainWindow):
         code_layout.addStretch(1)
         layout.addWidget(code)
 
-        safety = QLabel("本程序只读取系统信息，不会终止进程、修改 launchd 服务或发送任何网络请求。")
+        safety = QLabel(
+            "默认只读取系统信息，不会修改 launchd 服务或发送任何网络请求；"
+            "仅当你明确确认「结束进程」时，才会向所选进程发送 SIGTERM / SIGKILL 信号。"
+        )
         safety.setObjectName("infoText")
         safety.setWordWrap(True)
         layout.addWidget(safety)
@@ -629,10 +705,13 @@ class MainWindow(QMainWindow):
         groups = {(r.category or r.name) for r in roots}
         total_mem = sum(r.memory_mb for r in ai_rows)
         shown = len(self.last_rows)
-        refresh_note = "已暂停自动刷新" if self._paused else "自动刷新 2.5 秒"
+        interval_text = format_refresh_interval(self._refresh_interval_ms)
+        refresh_note = (
+            "已暂停自动刷新" if self._paused else f"自动刷新 {interval_text}"
+        )
         self.summary.setText(
             f"当前显示 {shown} 个进程   ·   AI 工具组 {len(groups)} 个   ·   "
-            f"可见进程内存合计 {total_mem:,.0f} MB   ·   {refresh_note}   ·   双击进程查看详情"
+            f"可见进程内存合计 {total_mem:,.0f} MB   ·   {refresh_note}   ·   双击查看详情 · 右键结束进程"
         )
         if stamp:
             self._last_updated_at = datetime.now().strftime("%H:%M:%S")
@@ -648,6 +727,20 @@ class MainWindow(QMainWindow):
         menubar = getattr(self, "menubar", None)
         if menubar is not None:
             menubar.update_status()
+
+    def _on_refresh_interval_changed(self, *_args) -> None:
+        ms = self.refresh_interval.currentData()
+        if ms is None:
+            return
+        ms = int(ms)
+        if ms == self._refresh_interval_ms:
+            return
+        self._refresh_interval_ms = ms
+        self._settings.setValue(REFRESH_INTERVAL_KEY, ms)
+        self._settings.sync()
+        if self.timer.isActive():
+            self.timer.start(ms)
+        self._update_summary_and_status()
 
     def _on_ai_only_toggled(self, checked: bool) -> None:
         if not self.all_rows:
@@ -957,6 +1050,8 @@ class MainWindow(QMainWindow):
                 (row.category or "—", ALIGN_LEFT),
                 (f"{row.cpu:.1f}", ALIGN_RIGHT),
                 (f"{row.memory_mb:,.1f}", ALIGN_RIGHT),
+                (f"{getattr(row, 'vsz_mb', 0.0):,.1f}", ALIGN_RIGHT),
+                (format_idle_duration(getattr(row, "idle_seconds", None)), ALIGN_RIGHT),
                 (f"{row.total_cpu:.1f}" if is_group_root else "—", ALIGN_RIGHT),
                 (f"{row.total_memory_mb:,.1f}" if is_group_root else "—", ALIGN_RIGHT),
                 (row.started, ALIGN_LEFT),
@@ -970,10 +1065,10 @@ class MainWindow(QMainWindow):
             item.setData(0, Qt.ItemDataRole.UserRole, row.pid)
             item.setData(2, DOT_COLOR_ROLE, category_color(row.category))
             item.setToolTip(0, row.command or row.name)
-            item.setToolTip(10, row.command or "")
-            item.setFont(10, QFont(command_font))
-            item.setForeground(10, QColor("#64748B"))
-            for col in (1, 3, 4, 5, 6, 9):
+            item.setToolTip(12, row.command or "")
+            item.setFont(12, QFont(command_font))
+            item.setForeground(12, QColor("#64748B"))
+            for col in (1, 3, 4, 5, 6, 7, 8, 11):
                 item.setForeground(col, QColor("#475569"))
             if is_root:
                 name_font = item.font(0)
@@ -1007,12 +1102,139 @@ class MainWindow(QMainWindow):
         tree.verticalScrollBar().setValue(min(vscroll, tree.verticalScrollBar().maximum()))
         tree.horizontalScrollBar().setValue(min(hscroll, tree.horizontalScrollBar().maximum()))
         self.process_empty.set_shown(tree.topLevelItemCount() == 0)
+        self._update_kill_button()
+
+    # ------------------------------------------------------------- process kill
+    def _selected_process_row(self):
+        tree = getattr(self, "tree", None)
+        if tree is None:
+            return None
+        item = tree.currentItem()
+        if item is None:
+            selected = tree.selectedItems()
+            item = selected[0] if selected else None
+        if item is None:
+            return None
+        pid = item.data(0, Qt.ItemDataRole.UserRole)
+        return next((r for r in self.last_rows if r.pid == pid), None)
+
+    def _on_tree_selection_changed(self, *_args) -> None:
+        self._update_kill_button()
+
+    def _update_kill_button(self) -> None:
+        button = getattr(self, "kill_btn", None)
+        if button is not None:
+            button.setEnabled(self._selected_process_row() is not None)
+
+    def _descendant_pids(self, pid: int) -> list[int]:
+        children: dict[int, list[int]] = {}
+        for row in self.all_rows:
+            children.setdefault(row.ppid, []).append(row.pid)
+        result: list[int] = []
+        seen = {pid}
+        stack = list(children.get(pid, []))
+        while stack:
+            child = stack.pop()
+            if child in seen:
+                continue
+            seen.add(child)
+            result.append(child)
+            stack.extend(children.get(child, []))
+        return result
+
+    def _kill_selected_process(self) -> None:
+        row = self._selected_process_row()
+        if row is not None:
+            self._kill_process(row, force=False, include_children=False)
+
+    def _kill_process(self, row, *, force: bool, include_children: bool) -> bool:
+        child_count = len(self._descendant_pids(row.pid)) if include_children else 0
+        host = QApplication.activeModalWidget() or self
+        confirm = KillConfirmDialog(
+            row,
+            force=force,
+            include_children=include_children,
+            child_count=child_count,
+            parent=host,
+        )
+        if confirm.exec() != QDialog.DialogCode.Accepted:
+            return False
+        ok, message = terminate_process(
+            row.pid,
+            force=force,
+            include_children=include_children,
+            expected_create_time=getattr(row, "create_time", None),
+        )
+        self.statusBar().showMessage(message, 6000)
+        if ok:
+            QTimer.singleShot(250, self.refresh)
+            QTimer.singleShot(1200, self.refresh)
+        else:
+            QMessageBox.warning(host, "结束进程失败", message)
+        return ok
+
+    def _show_process_context_menu(self, pos) -> None:
+        tree = self.tree
+        item = tree.itemAt(pos)
+        if item is None:
+            return
+        tree.setCurrentItem(item)
+        pid = item.data(0, Qt.ItemDataRole.UserRole)
+        row = next((r for r in self.last_rows if r.pid == pid), None)
+        if row is None:
+            return
+        child_count = len(self._descendant_pids(row.pid))
+        menu = QMenu(tree)
+        detail_action = menu.addAction("查看进程详情")
+        detail_action.setData("detail")
+        menu.addSeparator()
+        term_action = menu.addAction("结束进程（SIGTERM）")
+        term_action.setData("term")
+        kill_action = menu.addAction("强制结束（SIGKILL）")
+        kill_action.setData("kill")
+        if child_count:
+            menu.addSeparator()
+            tree_term_action = menu.addAction(
+                f"结束进程树（SIGTERM，含 {child_count} 个子进程）"
+            )
+            tree_term_action.setData("tree-term")
+            tree_kill_action = menu.addAction(
+                f"强制结束进程树（SIGKILL，含 {child_count} 个子进程）"
+            )
+            tree_kill_action.setData("tree-kill")
+        chosen = menu.exec(tree.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        choice = chosen.data()
+        if choice == "detail":
+            self._show_process_detail(row)
+        elif choice == "term":
+            self._kill_process(row, force=False, include_children=False)
+        elif choice == "kill":
+            self._kill_process(row, force=True, include_children=False)
+        elif choice == "tree-term":
+            self._kill_process(row, force=False, include_children=True)
+        elif choice == "tree-kill":
+            self._kill_process(row, force=True, include_children=True)
+
+    def _show_process_detail(self, row) -> None:
+        child_count = len(self._descendant_pids(row.pid))
+        dialog = ProcessDetailDialog(
+            row,
+            self,
+            on_kill=lambda force, include_children: self._kill_process(
+                row, force=force, include_children=include_children
+            ),
+            child_count=child_count,
+            refresh_interval_text=format_refresh_interval(self._refresh_interval_ms),
+        )
+        dialog.exec()
 
     def show_process_detail(self, item, column):
         pid = item.data(0, Qt.ItemDataRole.UserRole)
         row = next((r for r in self.last_rows if r.pid == pid), None)
         if row:
-            ProcessDetailDialog(row, self).exec()
+            self._show_process_detail(row)
 
     def open_tool_in_process_tab(self, row, column):
         name_item = self.overview_table.item(row, 0)
@@ -1093,7 +1315,7 @@ class MainWindow(QMainWindow):
         if not self._closing:
             if enabled:
                 if not self.timer.isActive():
-                    self.timer.start(2500)
+                    self.timer.start(self._refresh_interval_ms)
             else:
                 self.timer.stop()
         self._update_summary_and_status()

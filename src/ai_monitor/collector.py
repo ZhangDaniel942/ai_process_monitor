@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -30,6 +31,9 @@ class ProcessRow:
     exe: str = ""
     cwd: str = ""
     username: str = ""
+    create_time: float = 0.0
+    vsz_mb: float = 0.0
+    idle_seconds: float | None = None
 
 
 # Match executable/process identities, not arbitrary substrings. In particular,
@@ -142,6 +146,8 @@ def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
             created = info.get("create_time")
             started = datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S") if created else "—"
             mem = info.get("memory_info")
+            rss_mb = (mem.rss / (1024 * 1024)) if mem else 0.0
+            vsz_mb = (mem.vms / (1024 * 1024)) if mem else 0.0
             try:
                 cpu = float(proc.cpu_percent(interval=None))
             except (psutil.AccessDenied, psutil.NoSuchProcess):
@@ -156,11 +162,12 @@ def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
             all_rows[pid] = ProcessRow(
                 pid=pid, ppid=int(info.get("ppid") or 0), name=name,
                 command=command, cpu=cpu,
-                memory_mb=(mem.rss / (1024 * 1024)) if mem else 0.0,
+                memory_mb=rss_mb,
                 started=started, status=str(info.get("status") or "—"),
                 ai_related=category is not None, parent_name=parent_name,
                 category=category or "", exe=info.get("exe") or "",
                 cwd=info.get("cwd") or "", username=info.get("username") or "",
+                create_time=float(created or 0.0), vsz_mb=vsz_mb,
             )
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError, ValueError):
             continue
@@ -242,3 +249,93 @@ def enrich_ports(rows: list[ProcessRow]) -> None:
     ports = collect_listening_ports()
     for row in rows:
         row.ports = ", ".join(ports.get(row.pid, []))
+
+
+def terminate_process(
+    pid: int,
+    *,
+    force: bool = False,
+    include_children: bool = False,
+    expected_create_time: float | None = None,
+) -> tuple[bool, str]:
+    """Send SIGTERM (or SIGKILL when ``force``) to a process.
+
+    With ``include_children`` every descendant currently attached to the
+    process is signalled as well. The monitor's own process and PID 1 are
+    always refused. ``expected_create_time`` guards against PID reuse between
+    the row snapshot and the signal. Returns ``(ok, human-readable message)``.
+    """
+    if pid <= 1:
+        return False, "不能结束系统关键进程（PID 1）"
+    if pid == os.getpid():
+        return False, "不能结束监控程序自身"
+
+    try:
+        proc = psutil.Process(pid)
+        if expected_create_time and abs(proc.create_time() - expected_create_time) > 0.5:
+            return False, f"PID {pid} 已被其他进程复用，已取消操作"
+        try:
+            name = proc.name()
+        except (psutil.AccessDenied, psutil.ZombieProcess):
+            name = f"PID {pid}"
+    except psutil.NoSuchProcess:
+        return False, f"PID {pid} 已退出"
+    except psutil.AccessDenied:
+        return False, f"权限不足，无法访问 PID {pid}"
+    except psutil.ZombieProcess:
+        return False, f"PID {pid} 已处于僵尸状态"
+
+    descendants: list[psutil.Process] = []
+    if include_children:
+        try:
+            descendants = proc.children(recursive=True)
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            descendants = []
+
+    signaled = 0
+    denied = 0
+    gone = 0
+    errors: list[str] = []
+    # Signal the parent first so it stops spawning, then its descendants
+    # (already snapshotted, so reparenting does not lose them).
+    for target in [proc, *descendants]:
+        try:
+            if force:
+                target.kill()
+            else:
+                target.terminate()
+            signaled += 1
+        except psutil.NoSuchProcess:
+            gone += 1
+        except psutil.AccessDenied:
+            denied += 1
+        except (psutil.ZombieProcess, OSError) as exc:
+            errors.append(str(exc))
+
+    if include_children:
+        extra = max(0, signaled - 1)
+        scope = f"{name} [{pid}] 及 {extra} 个子进程" if extra else f"{name} [{pid}]"
+    else:
+        scope = f"{name} [{pid}]"
+
+    if signaled == 0:
+        if denied:
+            return False, f"权限不足，无法结束 {scope}（该进程可能属于其他用户或需要更高权限）"
+        if gone:
+            return False, f"{name} [{pid}] 已退出"
+        detail = errors[0] if errors else "未知错误"
+        return False, f"结束 {scope} 失败：{detail}"
+
+    if force:
+        message = f"已强制结束 {scope}" if signaled > 1 else f"已强制结束 {name} [{pid}]"
+    else:
+        message = f"已向 {scope} 发送结束信号" if signaled > 1 else f"已向 {name} [{pid}] 发送结束信号"
+
+    notes = []
+    if denied:
+        notes.append(f"{denied} 个进程无权限")
+    if errors:
+        notes.append(errors[0])
+    if notes:
+        message += "（" + "，".join(notes) + "）"
+    return True, message

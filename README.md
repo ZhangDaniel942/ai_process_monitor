@@ -2,12 +2,30 @@
 
 macOS desktop monitor for AI-related processes, process trees, resource usage, launchd services, and durable AI Agent sessions.
 
-## Features
+**English** | [简体中文](#简体中文)
 
-- Explicit process identity rules to reduce false positives.
-- AI tool overview grouped by category, with process count, CPU, memory, state, and root PID.
-- Process tree with parent/child relationships and process-group resource totals.
-- Double-click a process to inspect executable path, working directory, user, ports, and full command line.
+## Screenshots / 界面截图
+
+| AI Overview / AI 总览 | Process Monitor / 进程监控 |
+| --- | --- |
+| ![AI Overview](docs/screenshots/overview.png) | ![Process Monitor](docs/screenshots/processes.png) |
+| **Agent Sessions / Agent 会话** | **Process Detail / 进程详情** |
+| ![Agent Sessions](docs/screenshots/sessions.png) | ![Process Detail](docs/screenshots/process-detail.png) |
+
+---
+
+## English
+
+### Features
+
+- **AI tool overview:** grouped by tool category, with process count, CPU, memory, state, and root PID. Double-click a tool to open its process tree.
+- **Process tree:** parent/child relationships with per-process and process-group resource totals. Columns can be resized; subtle divider lines in the header mark the drag handles.
+- **Process metrics:** CPU usage, RSS (resident physical memory), VSZ (virtual memory size), process state, idle duration, start time, listening ports, and full command line.
+- **Idle duration:** continuous time during which a process has used less than 0.5% CPU. It is tracked per PID + process start time and persisted in SQLite, so it survives app restarts. Use it together with CPU/RSS to decide whether an AI process is safe to terminate.
+- **Process detail:** double-click a process to inspect executable path, working directory, user, ports, RSS, VSZ, idle duration, and full command line; processes can also be terminated from this dialog.
+- **Kill processes:** select a process and click **结束选中进程** (or press Delete), right-click it, or use the button inside the process detail dialog. You can send SIGTERM, force-kill with SIGKILL, or terminate the selected process together with its child process tree.
+- Every termination asks for confirmation and refuses PID 1, the monitor itself, and reused PIDs. Permission errors from processes owned by other users are reported without changing anything else.
+- **Configurable refresh interval:** choose 1, 2.5 (default), 5, 10, 30, or 60 seconds from the **刷新间隔** selector in the toolbar. The setting takes effect immediately, persists across restarts, and remains in effect across menu-bar pause/resume.
 - SQLite resource history sampled every 15 seconds; keeps the most recent 7 days.
 - Resource history chart with 1-hour, 6-hour, and 24-hour ranges and per-tool filtering.
 - **Agent sessions:** one durable session per AI root process identity (PID + OS start time).
@@ -16,28 +34,37 @@ macOS desktop monitor for AI-related processes, process trees, resource usage, l
 - Existing process START/STOP events and resource history database are retained.
 - launchd user/system service listing.
 
-## Menu bar (macOS)
+### Metric reference
 
-The app also lives in the macOS menu bar as a template status icon that adapts to light and dark menu bars. The tray menu is modeled after [cc-switch](https://github.com/farion1231/cc-switch):
+| Metric | Meaning |
+| --- | --- |
+| RSS | Resident Set Size — physical memory actually held in RAM |
+| VSZ | Virtual memory size (address space, not necessarily physical RAM) |
+| CPU % | Current CPU usage sampled at the refresh interval |
+| Process State | Running, sleeping, idle, stopped, zombie, etc. |
+| Idle Duration | Continuous time since the process last used at least 0.5% CPU |
 
-- Live status and summary lines (AI processes, tool groups, total memory, total CPU).
-- **打开主界面** / **立即刷新**.
-- **AI 工具** submenu: one entry per running AI tool with process count, CPU, memory, and state; clicking an entry opens the process tree filtered to that tool.
-- **暂停自动刷新**: stops/resumes the 2.5-second timer while manual refresh still works.
-- **轻量模式（仅菜单栏运行）**: hides the main window and the Dock icon while monitoring keeps running in the background; choose **打开主界面** or any tool entry to restore the window and Dock icon.
-- **关闭窗口时驻留菜单栏** (default on, persisted): closing the main window (red button or `⌘W`) keeps the app running in the menu bar instead of quitting. Turn it off if closing the window should quit the app. **退出** in the menu bar menu always quits.
-- A **隐藏到菜单栏** button in the toolbar hides the window to the menu bar directly.
+### Download & install
 
-## Agent session semantics
+Prebuilt packages are available on the [GitHub Releases](https://github.com/ZhangDaniel942/ai_process_monitor/releases/latest) page:
 
-- A session begins at the AI root process's OS start time when first observed.
-- CPU, memory, and process-count peaks are based on the monitor's 2.5-second refresh observations; brief spikes between refreshes can be missed.
-- A process is considered ended when a later scan no longer finds the same root PID + start-time identity.
-- If an Agent exits while the monitor is closed, its end time is recorded when the monitor next observes that it is gone. This is an observation time, not an exact kernel exit timestamp.
-- PID reuse is handled by pairing PID with process start time.
-- Sessions are not deleted by the 7-day resource-history cleanup; session history is retained.
+- `AI-Process-Monitor-v0.4.0-macOS-arm64.dmg`
+- `AI-Process-Monitor-v0.4.0-macOS-arm64.zip`
 
-## Install / upgrade
+Requirements: macOS 12 or later on Apple Silicon (arm64). The prebuilt app bundles Python, PySide6, and psutil, so no terminal or virtualenv is needed at runtime.
+
+1. Open the DMG and drag **AI Process Monitor.app** into **Applications** (or unzip the ZIP and move the app to Applications).
+2. Launch the app from Applications.
+
+> **Gatekeeper note:** the app is ad-hoc signed, not notarized with an Apple Developer ID. On first launch macOS may block an app downloaded from the internet. Open **System Settings → Privacy & Security** and click **Open Anyway**, or right-click the app and choose **Open**. You can also remove the quarantine attribute:
+>
+> ```bash
+> xattr -dr com.apple.quarantine "/Applications/AI Process Monitor.app"
+> ```
+>
+> To distribute a build that opens without this warning, sign it with a Developer ID certificate and notarize it.
+
+### Run from source / upgrade
 
 From the project root:
 
@@ -50,9 +77,9 @@ The history database is retained at:
 
 `~/Library/Application Support/AIProcessMonitor/history.sqlite3`
 
-The v0.4.0 schema adds `agent_sessions` using `CREATE TABLE IF NOT EXISTS`; it does not delete or replace existing tables.
+The v0.4.0 schema adds `agent_sessions` and `process_idle` using `CREATE TABLE IF NOT EXISTS`; it does not delete or replace existing tables.
 
-## Standalone macOS app
+### Build a standalone macOS app
 
 Build a double-clickable `.app` bundle (includes Python, PySide6 and psutil; no terminal or virtualenv needed at runtime):
 
@@ -63,19 +90,164 @@ cp -R "dist/AI Process Monitor.app" /Applications/
 
 - The app icon is rendered from the in-app brand mark by `packaging/make_icon.py` and cached in `build/AppIcon.icns`.
 - Rebuild and re-copy after code changes; the app bundle does not track the source tree.
-- The bundle is ad-hoc signed, which is fine for personal use on the same Mac. Distributing it to other Macs would require Developer ID signing and notarization.
-- The app uses the same database path, so history and sessions survive rebuilds.
+- The bundle is ad-hoc signed, which is fine for personal use on the same Mac. Distributing it to other Macs requires Developer ID signing and notarization.
+- The app uses the same database path, so history, sessions, and idle-duration state survive rebuilds.
 - Quit any `uv run ai-monitor` instance before launching the app so only one monitor writes samples.
 
-## Notes
+### Menu bar (macOS)
+
+The app also lives in the macOS menu bar as a template status icon that adapts to light and dark menu bars. The tray menu is modeled after [cc-switch](https://github.com/farion1231/cc-switch):
+
+- Live status and summary lines (AI processes, tool groups, total memory, total CPU), with the active refresh interval shown.
+- **打开主界面** / **立即刷新**.
+- **AI 工具** submenu: one entry per running AI tool with process count, CPU, memory, and state; clicking an entry opens the process tree filtered to that tool.
+- **暂停自动刷新**: stops/resumes the timer while manual refresh still works; resuming uses the configured refresh interval.
+- **轻量模式（仅菜单栏运行）**: hides the main window and the Dock icon while monitoring keeps running in the background; choose **打开主界面** or any tool entry to restore the window and Dock icon.
+- **关闭窗口时驻留菜单栏** (default on, persisted): closing the main window (red button or `⌘W`) keeps the app running in the menu bar instead of quitting. Turn it off if closing the window should quit the app. **退出** in the menu bar menu always quits.
+- A **隐藏到菜单栏** button in the toolbar hides the window to the menu bar directly.
+
+### Agent session semantics
+
+- A session begins at the AI root process's OS start time when first observed.
+- CPU, memory, and process-count peaks are based on the monitor's refresh observations; brief spikes between refreshes can be missed.
+- A process is considered ended when a later scan no longer finds the same root PID + start-time identity.
+- If an Agent exits while the monitor is closed, its end time is recorded when the monitor next observes that it is gone. This is an observation time, not an exact kernel exit timestamp.
+- PID reuse is handled by pairing PID with process start time.
+- Sessions are not deleted by the 7-day resource-history cleanup; session history is retained.
+
+### Notes
 
 - CPU percentages are based on sampling; the first sample may be zero.
-- Historical resource snapshots are stored every 15 seconds and old samples are pruned after 7 days.
+- Historical resource snapshots are stored every 15 seconds and old samples are pruned after 7 days; this is independent of the UI refresh interval.
+- Idle duration starts at the first observation as idle; after a monitor restart, persisted last-active timestamps are restored for processes with the same PID + start time.
 - macOS privacy controls may prevent reading executable paths, working directories, usernames, or listening ports for some processes.
 - The chart independently scales CPU and memory to show their trends; it is not a shared physical axis.
-- The app is read-only: it does not terminate processes, modify launchd services, or send network requests.
+- The app only reads system information unless you explicitly confirm **结束进程** / **强制结束**; it never modifies launchd services and never sends network requests. Termination signals are only sent to the selected PIDs (or its process tree when chosen).
 
-## Development
+### Development
+
+```bash
+uv sync
+uv run python -m ai_monitor.app
+```
+
+---
+
+<a id="简体中文"></a>
+
+## 简体中文
+
+macOS 桌面端 AI 相关进程、进程树、资源占用、launchd 后台服务与持久化 Agent 会话监控工具。
+
+### 功能特性
+
+- **AI 工具总览：** 按工具分类汇总进程数、CPU、内存、运行状态和主进程 PID，双击任意工具可在「进程监控」中查看对应进程树。
+- **进程树：** 按 PID / PPID 展示父子关系与进程组资源合计；所有列均可拖拽调整宽度，表头栏目之间的分隔线标示拖拽位置。
+- **进程指标：** CPU 使用率、RSS（实际驻留物理内存）、VSZ（虚拟内存大小）、进程状态、空闲时长、启动时间、监听端口和完整命令行。
+- **空闲时长：** 进程连续使用 CPU 低于 0.5% 的时长，按 PID + 进程启动时间识别并持久化到 SQLite，重启监控程序后仍可保留，方便结合 CPU / RSS 判断是否可以结束进程。
+- **进程详情：** 双击进程可查看可执行文件、工作目录、用户、监听端口、RSS、VSZ、空闲时长和完整命令行，也可在详情对话框中直接结束进程。
+- **结束进程：** 在「进程监控」中选中进程后点击 **结束选中进程**（或按 Delete），也可以右键进程或使用进程详情对话框中的按钮。支持发送 SIGTERM、使用 SIGKILL 强制结束，或连同整个子进程树一起结束。
+- 每次结束操作都会二次确认；始终拒绝结束 PID 1、监控程序自身以及已被复用的 PID。遇到其他用户进程的权限错误时会如实提示，不会改动其他进程。
+- **可配置刷新间隔：** 工具栏的 **刷新间隔** 下拉框支持 1、2.5（默认）、5、10、30、60 秒。修改后立即生效并自动保存，重启后保持；在菜单栏暂停后再恢复也会沿用已设置的间隔。
+- SQLite 资源历史每 15 秒采样一次，保留最近 7 天。
+- 资源历史趋势图支持最近 1 小时、6 小时、24 小时以及按工具筛选。
+- **Agent 会话：** 每个 AI 主进程身份（PID + 系统启动时间）对应一个持久化会话。
+- 会话记录包含开始/结束观察时间、运行时长、峰值 CPU、峰值内存、最后观察到的 CPU/内存以及峰值子进程数。
+- 会话在重启监控程序后保持持久化；如果重启时 Agent 仍在运行，已有会话会继续而不是重复创建。
+- 保留已有的进程 START/STOP 事件和资源历史数据库。
+- 列出 macOS 用户级与系统级 launchd 后台服务。
+
+### 指标说明
+
+| 指标 | 用途 |
+| --- | --- |
+| RSS | 实际驻留物理内存 |
+| VSZ | 虚拟内存大小（地址空间，不等于实际物理内存） |
+| CPU % | 当前 CPU 使用率（按刷新间隔采样） |
+| Process State | 运行、休眠等状态 |
+| Idle Duration | 连续空闲时间，即连续 CPU 使用率低于 0.5% 的时长 |
+
+### 下载与安装
+
+预构建安装包发布在 [GitHub Releases](https://github.com/ZhangDaniel942/ai_process_monitor/releases/latest) 页面：
+
+- `AI-Process-Monitor-v0.4.0-macOS-arm64.dmg`
+- `AI-Process-Monitor-v0.4.0-macOS-arm64.zip`
+
+系统要求：macOS 12 及以上，Apple Silicon（arm64）。应用已内置 Python、PySide6 和 psutil，运行时不需要终端或虚拟环境。
+
+1. 打开 DMG，将 **AI Process Monitor.app** 拖入 **Applications**（或解压 ZIP 后把应用移到 Applications）。
+2. 从 Applications 启动应用。
+
+> **Gatekeeper 提示：** 当前应用使用临时签名（ad-hoc signed），未使用 Apple Developer ID 公证。首次打开从网络下载的应用时，macOS 可能会拦截。请前往 **系统设置 → 隐私与安全性** 点击 **仍要打开**，或右键应用选择 **打开**。也可以移除隔离属性：
+>
+> ```bash
+> xattr -dr com.apple.quarantine "/Applications/AI Process Monitor.app"
+> ```
+>
+> 如果需要让其他人无需该提示直接打开，需要使用 Developer ID 证书签名并完成 Apple 公证。
+
+### 从源码安装 / 升级
+
+在项目根目录执行：
+
+```bash
+uv sync
+uv run ai-monitor
+```
+
+历史数据库保存在：
+
+`~/Library/Application Support/AIProcessMonitor/history.sqlite3`
+
+v0.4.0 的数据库结构通过 `CREATE TABLE IF NOT EXISTS` 新增 `agent_sessions` 和 `process_idle` 表，不会删除或替换已有数据表。
+
+### 构建独立 macOS 应用
+
+构建可双击打开的 `.app` 应用包（内置 Python、PySide6 与 psutil，运行时不需要终端或虚拟环境）：
+
+```bash
+./packaging/build_app.sh
+cp -R "dist/AI Process Monitor.app" /Applications/
+```
+
+- 应用图标由 `packaging/make_icon.py` 根据内置品牌标识绘制，并缓存在 `build/AppIcon.icns`。
+- 修改代码后需要重新构建并复制；`.app` 不会自动跟踪源码目录。
+- 应用包为临时签名，适合在本机个人使用；分发到其他 Mac 需要 Developer ID 签名与 Apple 公证。
+- 应用使用同一个数据库路径，因此历史数据、会话和空闲时长状态在重新构建后仍会保留。
+- 启动 `.app` 前请退出所有 `uv run ai-monitor` 实例，避免多个监控实例同时写入采样数据。
+
+### 菜单栏（macOS）
+
+应用同时驻留在 macOS 菜单栏，使用模板状态图标，可自适应浅色和深色菜单栏。托盘菜单参考 [cc-switch](https://github.com/farion1231/cc-switch)：
+
+- 实时状态与汇总信息（AI 进程数、工具组数、总内存、总 CPU），并显示当前刷新间隔。
+- **打开主界面** / **立即刷新**。
+- **AI 工具** 子菜单：列出每个运行中的 AI 工具及进程数、CPU、内存和状态；点击后打开按该工具筛选的进程树。
+- **暂停自动刷新**：暂停/恢复自动刷新定时器，手动刷新仍可用；恢复时使用当前设置的刷新间隔。
+- **轻量模式（仅菜单栏运行）**：隐藏主窗口和 Dock 图标，监控继续在后台运行；选择 **打开主界面** 或任意工具条目可恢复窗口和 Dock 图标。
+- **关闭窗口时驻留菜单栏**（默认开启并持久化）：点击窗口关闭按钮或 `⌘W` 时应用继续驻留菜单栏而不退出；关闭该选项后关闭窗口会退出应用。菜单栏中的 **退出** 始终会完全退出。
+- 工具栏中的 **隐藏到菜单栏** 按钮可直接将窗口隐藏到菜单栏。
+
+### Agent 会话语义
+
+- 会话开始时间取首次观察到的 AI 主进程系统启动时间。
+- CPU、内存和进程数峰值基于监控刷新采样；两次刷新之间的短暂峰值可能不会被记录。
+- 当后续扫描找不到相同的「根 PID + 启动时间」身份时，认为该进程已结束。
+- 如果 Agent 在监控程序关闭期间退出，结束时间会记录为监控程序下次发现其消失的时刻，而不是内核精确退出时间。
+- 通过 PID 与进程启动时间配对，正确处理 PID 复用。
+- 会话历史不会被 7 天资源历史清理删除，会长期保留。
+
+### 说明
+
+- CPU 百分比基于采样计算，首次采样可能为 0。
+- 历史资源快照每 15 秒保存一次，超过 7 天的数据会自动清理；该周期与界面刷新间隔相互独立。
+- 空闲时长从首次观察到空闲开始累计；监控程序重启后，相同「PID + 启动时间」的进程会恢复已持久化的最后活跃时间。
+- macOS 隐私权限可能限制读取部分进程的可执行文件路径、工作目录、用户名或监听端口。
+- 图表中 CPU 与内存各自独立缩放以展示趋势，并非共享同一物理纵轴。
+- 除明确确认 **结束进程** / **强制结束** 外，应用只读取系统信息，不会修改 launchd 服务，也不会发起任何网络请求；结束信号仅发送给所选 PID（或选择结束进程树时包含其子进程）。
+
+### 开发
 
 ```bash
 uv sync

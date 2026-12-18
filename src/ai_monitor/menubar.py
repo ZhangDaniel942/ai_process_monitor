@@ -165,12 +165,15 @@ def set_dock_icon_visible(visible: bool) -> None:
         pass
 
 
-def _create_settings() -> QSettings:
+def create_settings() -> QSettings:
     """Native preferences normally; an INI override keeps tests off real prefs."""
     override = os.environ.get("AI_MONITOR_SETTINGS_INI")
     if override:
         return QSettings(override, QSettings.Format.IniFormat)
     return QSettings(SETTINGS_ORG, SETTINGS_APP)
+
+
+_create_settings = create_settings
 
 
 def _read_bool(settings: QSettings, key: str, default: bool) -> bool:
@@ -187,7 +190,7 @@ class MenuBarController(QObject):
     def __init__(self, window, parent: QObject | None = None):
         super().__init__(parent or window)
         self.window = window
-        self._settings = _create_settings()
+        self._settings = create_settings()
         self._stay_on_close = _read_bool(self._settings, STAY_ON_CLOSE_KEY, True)
         self._syncing = False
         self._pending_tools = False
@@ -285,13 +288,15 @@ class MenuBarController(QObject):
         last_updated = getattr(window, "_last_updated_at", "--:--:--")
         error = getattr(window, "_last_error", None)
 
+        interval_ms = int(getattr(window, "_refresh_interval_ms", 2500) or 2500)
+        interval_text = f"{interval_ms / 1000:g} 秒"
         if error:
             short = error if len(error) <= 64 else error[:61] + "…"
             status_text = f"采集异常：{short}"
         elif paused:
             status_text = f"已暂停自动刷新 · 最后刷新 {last_updated}"
         else:
-            status_text = f"实时监控中 · 最后刷新 {last_updated}"
+            status_text = f"实时监控中（每 {interval_text}） · 最后刷新 {last_updated}"
         self._a_status.setText(status_text)
 
         rows = list(getattr(window, "all_rows", []) or [])

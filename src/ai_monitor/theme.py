@@ -104,6 +104,7 @@ QLabel#panelTitle {{ color: {TEXT}; font-size: 14px; font-weight: 700; }}
 QLabel#panelHint {{ color: {TEXT_MUTED}; font-size: 12px; }}
 QLabel#mutedNote {{ color: {TEXT_MUTED}; font-size: 11px; }}
 QLabel#summaryBar {{ background: {SURFACE_ALT}; border: 1px solid #E8EDF5; border-radius: 10px; padding: 8px 12px; color: #475569; font-size: 12px; }}
+QLabel#toolbarLabel {{ color: {TEXT_SECONDARY}; font-size: 12px; font-weight: 600; }}
 QLabel#versionChip {{ background: {ACCENT_SOFT}; color: {ACCENT_HOVER}; border: 1px solid #DBEAFE; border-radius: 10px; padding: 3px 10px; font-size: 11px; font-weight: 700; }}
 QLabel#infoTitle {{ color: {TEXT}; font-size: 13px; font-weight: 700; }}
 QLabel#infoText {{ color: {TEXT_SECONDARY}; font-size: 12px; }}
@@ -130,6 +131,27 @@ QPushButton#primaryButton {{ background: {ACCENT}; color: #FFFFFF; border: 1px s
 QPushButton#primaryButton:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; color: #FFFFFF; }}
 QPushButton#primaryButton:pressed {{ background: #1E40AF; border-color: #1E40AF; }}
 QPushButton#primaryButton:disabled {{ background: #93C5FD; border-color: #93C5FD; color: #FFFFFF; }}
+QPushButton#dangerOutlineButton {{ color: #B91C1C; border: 1px solid #FCA5A5; background: {SURFACE}; }}
+QPushButton#dangerOutlineButton:hover {{ background: #FEF2F2; border-color: #F87171; color: #991B1B; }}
+QPushButton#dangerOutlineButton:pressed {{ background: #FEE2E2; }}
+QPushButton#dangerOutlineButton:disabled {{ color: #FCA5A5; border-color: #FECACA; background: {SURFACE_ALT}; }}
+QPushButton#dangerButton {{ background: #DC2626; color: #FFFFFF; border: 1px solid #DC2626; }}
+QPushButton#dangerButton:hover {{ background: #B91C1C; border-color: #B91C1C; color: #FFFFFF; }}
+QPushButton#dangerButton:pressed {{ background: #991B1B; border-color: #991B1B; }}
+QPushButton#dangerButton:disabled {{ background: #FCA5A5; border-color: #FCA5A5; color: #FFFFFF; }}
+
+/* Confirmation callouts */
+QFrame#dangerBox {{ background: #FEF2F2; border: 1px solid #FECACA; border-radius: 10px; }}
+QLabel#dangerText {{ color: #B91C1C; font-size: 12px; }}
+QStatusBar {{ background: {BG}; color: #475569; font-size: 12px; padding: 0px 24px 6px 24px; }}
+QStatusBar::item {{ border: none; }}
+
+/* Popup menus */
+QMenu {{ background: {SURFACE}; border: 1px solid #DCE3EC; padding: 6px; }}
+QMenu::item {{ padding: 7px 22px 7px 14px; border-radius: 6px; color: #334155; font-size: 12px; }}
+QMenu::item:selected {{ background: {ACCENT_SOFT}; color: {ACCENT_HOVER}; }}
+QMenu::item:disabled {{ color: {TEXT_MUTED}; }}
+QMenu::separator {{ height: 1px; background: #E8EDF5; margin: 5px 8px; }}
 
 /* Tabs */
 QTabWidget::pane {{ border: none; background: transparent; top: 2px; }}
@@ -148,6 +170,8 @@ QTableWidget::item:hover, QTreeWidget::item:hover {{ background: #F8FAFC; }}
 QTableWidget::item:selected, QTreeWidget::item:selected {{ background: {ACCENT_SOFT}; color: {ACCENT_HOVER}; }}
 QHeaderView {{ background: transparent; }}
 QHeaderView::section {{ background: transparent; color: {TEXT_SECONDARY}; border: none; border-bottom: 1px solid #E2E8F0; padding: 8px 12px; font-size: 12px; font-weight: 600; }}
+QHeaderView#processTreeHeader::section {{ border-right: 1px solid #DCE3EC; padding-right: 10px; }}
+QHeaderView#processTreeHeader::section:hover {{ background: #F1F5F9; }}
 QTableCornerButton::section {{ background: transparent; border: none; }}
 
 /* Combo boxes (arrow is painted by StyledComboBox) */

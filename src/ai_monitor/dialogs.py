@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QMenu, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from .theme import ACCENT_HOVER, TEXT_SECONDARY, mono_font
-from .widgets import PILL_STYLES, process_status_text
+from .widgets import PILL_STYLES, format_idle_duration, process_status_text
 
 
 def _field(label: str, value: str) -> QWidget:
@@ -43,11 +45,20 @@ def _card(section_title: str) -> tuple[QFrame, QVBoxLayout]:
 
 
 class ProcessDetailDialog(QDialog):
-    """Read-only snapshot of a single process, opened by double-clicking it."""
+    """Process snapshot opened by double-clicking; can request termination."""
 
-    def __init__(self, row, parent=None):
+    def __init__(
+        self,
+        row,
+        parent=None,
+        *,
+        on_kill=None,
+        child_count: int = 0,
+        refresh_interval_text: str = "2.5 秒",
+    ):
         super().__init__(parent)
         self._row = row
+        self._on_kill: Callable[[bool, bool], bool] | None = on_kill
         self.setWindowTitle(f"进程详情 - {row.name} [{row.pid}]")
         self.resize(820, 660)
         self.setMinimumWidth(680)
@@ -101,7 +112,9 @@ class ProcessDetailDialog(QDialog):
         is_root = row.pid == row.root_pid
         res_fields = [
             ("CPU", f"{row.cpu:.1f}%"),
-            ("内存", f"{row.memory_mb:,.1f} MB"),
+            ("RSS 内存", f"{row.memory_mb:,.1f} MB"),
+            ("VSZ 虚拟内存", f"{getattr(row, 'vsz_mb', 0.0):,.1f} MB"),
+            ("空闲时长", format_idle_duration(getattr(row, "idle_seconds", None))),
             ("进程组 CPU", f"{row.total_cpu:.1f}%" if is_root else "—"),
             ("进程组内存", f"{row.total_memory_mb:,.1f} MB" if is_root else "—"),
             ("启动时间", row.started),
@@ -153,19 +166,54 @@ class ProcessDetailDialog(QDialog):
         # Footer
         footer = QHBoxLayout()
         footer.setSpacing(10)
-        hint = QLabel("提示：信息为打开对话框时的快照，列表每 2.5 秒自动刷新。")
+        hint = QLabel(
+            f"提示：信息为打开对话框时的快照，列表每 {refresh_interval_text}自动刷新。"
+        )
         hint.setObjectName("mutedNote")
         footer.addWidget(hint)
         footer.addStretch(1)
         self.copy_button = QPushButton("复制命令行")
         self.copy_button.clicked.connect(self._copy_command)
+        footer.addWidget(self.copy_button)
+        self.kill_button = None
+        if self._on_kill is not None:
+            self.kill_button = QPushButton("结束进程")
+            self.kill_button.setObjectName("dangerOutlineButton")
+            self.kill_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.kill_button.setToolTip("结束该进程：SIGTERM、SIGKILL 或结束整个进程树")
+            menu = QMenu(self.kill_button)
+            term_action = menu.addAction("结束进程（SIGTERM）")
+            term_action.triggered.connect(
+                lambda _checked=False: self._request_kill(False, False)
+            )
+            kill_action = menu.addAction("强制结束（SIGKILL）")
+            kill_action.triggered.connect(
+                lambda _checked=False: self._request_kill(True, False)
+            )
+            if child_count > 0:
+                menu.addSeparator()
+                tree_term = menu.addAction("结束进程树（SIGTERM）")
+                tree_term.triggered.connect(
+                    lambda _checked=False: self._request_kill(False, True)
+                )
+                tree_kill = menu.addAction("强制结束进程树（SIGKILL）")
+                tree_kill.triggered.connect(
+                    lambda _checked=False: self._request_kill(True, True)
+                )
+            self.kill_button.setMenu(menu)
+            footer.addWidget(self.kill_button)
         close_button = QPushButton("关闭")
         close_button.setObjectName("primaryButton")
         close_button.setDefault(True)
         close_button.clicked.connect(self.accept)
-        footer.addWidget(self.copy_button)
         footer.addWidget(close_button)
         layout.addLayout(footer)
+
+    def _request_kill(self, force: bool, include_children: bool) -> None:
+        if self._on_kill is None:
+            return
+        if self._on_kill(force, include_children):
+            self.accept()
 
     def _copy_command(self) -> None:
         QApplication.clipboard().setText(self._row.command or "")
@@ -176,3 +224,105 @@ class ProcessDetailDialog(QDialog):
     def _reset_copy_button(self) -> None:
         self.copy_button.setText("复制命令行")
         self.copy_button.setEnabled(True)
+
+
+class KillConfirmDialog(QDialog):
+    """Confirmation dialog before sending a termination signal."""
+
+    def __init__(
+        self,
+        row,
+        *,
+        force: bool = False,
+        include_children: bool = False,
+        child_count: int = 0,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._row = row
+        self.setModal(True)
+        self.setWindowTitle("强制结束进程" if force else "结束进程")
+        self.setMinimumWidth(540)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+        panel = QFrame()
+        panel.setObjectName("panel")
+        outer.addWidget(panel)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(12)
+
+        if include_children:
+            action = "强制结束进程树" if force else "结束进程树"
+        else:
+            action = "强制结束进程" if force else "结束进程"
+        title = QLabel(f"{action}：{row.name}？")
+        title.setObjectName("dialogTitle")
+        title.setWordWrap(True)
+        layout.addWidget(title)
+
+        subtitle = QLabel(
+            f"PID {row.pid}  ·  {row.category or '未分类'}"
+            + (f"  ·  将同时处理 {child_count} 个子进程" if include_children else "")
+        )
+        subtitle.setObjectName("dialogSubtitle")
+        layout.addWidget(subtitle)
+
+        command_title = QLabel("完整命令行")
+        command_title.setObjectName("sectionLabel")
+        layout.addWidget(command_title)
+        command = QPlainTextEdit(row.command or "—")
+        command.setReadOnly(True)
+        command.setFont(mono_font(12))
+        command.setFixedHeight(78)
+        command.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        layout.addWidget(command)
+
+        warning = QFrame()
+        warning.setObjectName("dangerBox")
+        warn_layout = QVBoxLayout(warning)
+        warn_layout.setContentsMargins(12, 10, 12, 10)
+        warn_text = QLabel(_kill_warning(force, include_children, child_count))
+        warn_text.setObjectName("dangerText")
+        warn_text.setWordWrap(True)
+        warn_layout.addWidget(warn_text)
+        layout.addWidget(warning)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
+        footer.addStretch(1)
+        cancel_button = QPushButton("取消")
+        cancel_button.setDefault(True)
+        cancel_button.clicked.connect(self.reject)
+        confirm_button = QPushButton("强制结束" if force else "结束进程")
+        confirm_button.setObjectName("dangerButton")
+        confirm_button.setAutoDefault(False)
+        confirm_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        confirm_button.clicked.connect(self.accept)
+        footer.addWidget(cancel_button)
+        footer.addWidget(confirm_button)
+        layout.addLayout(footer)
+        cancel_button.setFocus()
+
+
+def _kill_warning(force: bool, include_children: bool, child_count: int) -> str:
+    if force:
+        if include_children:
+            return (
+                f"将立即向该进程及其 {child_count} 个子进程发送 SIGKILL 强制结束。"
+                "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
+            )
+        return (
+            "将立即向该进程发送 SIGKILL 强制结束。"
+            "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
+        )
+    if include_children:
+        return (
+            f"将向该进程及其 {child_count} 个子进程发送 SIGTERM 结束信号，允许它们清理后退出。"
+            "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
+        )
+    return (
+        "将向该进程发送 SIGTERM 结束信号，允许它清理后退出。"
+        "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
+    )
