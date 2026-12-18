@@ -1,4 +1,4 @@
-# Daniel AI Process Monitor v0.4.0
+# AI Process Monitor v0.4.0
 
 macOS desktop monitor for AI-related processes, process trees, resource usage, launchd services, and durable AI Agent sessions.
 
@@ -43,12 +43,12 @@ From the project root:
 
 ```bash
 uv sync
-uv run daniel-ai-monitor
+uv run ai-monitor
 ```
 
 The history database is retained at:
 
-`~/Library/Application Support/DanielAIProcessMonitor/history.sqlite3`
+`~/Library/Application Support/AIProcessMonitor/history.sqlite3`
 
 The v0.4.0 schema adds `agent_sessions` using `CREATE TABLE IF NOT EXISTS`; it does not delete or replace existing tables.
 
@@ -58,14 +58,14 @@ Build a double-clickable `.app` bundle (includes Python, PySide6 and psutil; no 
 
 ```bash
 ./packaging/build_app.sh
-cp -R "dist/Daniel AI Process Monitor.app" /Applications/
+cp -R "dist/AI Process Monitor.app" /Applications/
 ```
 
 - The app icon is rendered from the in-app brand mark by `packaging/make_icon.py` and cached in `build/AppIcon.icns`.
 - Rebuild and re-copy after code changes; the app bundle does not track the source tree.
 - The bundle is ad-hoc signed, which is fine for personal use on the same Mac. Distributing it to other Macs would require Developer ID signing and notarization.
 - The app uses the same database path, so history and sessions survive rebuilds.
-- Quit any `uv run daniel-ai-monitor` instance before launching the app so only one monitor writes samples.
+- Quit any `uv run ai-monitor` instance before launching the app so only one monitor writes samples.
 
 ## Notes
 

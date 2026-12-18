@@ -4,7 +4,7 @@ import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 
-DB_PATH = Path.home() / "Library" / "Application Support" / "DanielAIProcessMonitor" / "history.sqlite3"
+DB_PATH = Path.home() / "Library" / "Application Support" / "AIProcessMonitor" / "history.sqlite3"
 
 
 class LifecycleTracker:

@@ -31,8 +31,8 @@ from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from .theme import category_color
 
-SETTINGS_ORG = "DanielAIProcessMonitor"
-SETTINGS_APP = "DanielAIProcessMonitor"
+SETTINGS_ORG = "AIProcessMonitor"
+SETTINGS_APP = "AIProcessMonitor"
 STAY_ON_CLOSE_KEY = "menubar/stay_on_close"
 
 
@@ -197,7 +197,7 @@ class MenuBarController(QObject):
 
         self._tray = QSystemTrayIcon(self)
         self._tray.setIcon(make_tray_icon())
-        self._tray.setToolTip("Daniel AI Process Monitor")
+        self._tray.setToolTip("AI Process Monitor")
 
         self._menu = QMenu()
         self._build_menu()
@@ -270,7 +270,7 @@ class MenuBarController(QObject):
             try:
                 if self._available:
                     self._tray.showMessage(
-                        "Daniel AI Process Monitor",
+                        "AI Process Monitor",
                         "已驻留菜单栏，监控仍在后台运行。点击菜单栏图标可重新打开主界面。",
                         QSystemTrayIcon.MessageIcon.Information,
                         3000,
@@ -314,7 +314,7 @@ class MenuBarController(QObject):
             self._syncing = False
 
         self._tray.setToolTip(
-            "Daniel AI Process Monitor\n" + status_text + "\n" + summary_text
+            "AI Process Monitor\n" + status_text + "\n" + summary_text
         )
         self._update_tools(tools, force=force_tools)
 

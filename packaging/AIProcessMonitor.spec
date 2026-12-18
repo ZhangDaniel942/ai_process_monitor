@@ -6,14 +6,14 @@ Usage (from the project root):
     .venv/bin/python packaging/make_icon.py
     uv run --with pyinstaller pyinstaller --noconfirm --clean \
         --workpath build/pyinstaller --distpath dist \
-        packaging/DanielAIProcessMonitor.spec
+        packaging/AIProcessMonitor.spec
 """
 
 import tomllib
 from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve().parent
-APP_NAME = "Daniel AI Process Monitor"
+APP_NAME = "AI Process Monitor"
 VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 ICON = ROOT / "build" / "AppIcon.icns"
 
@@ -62,7 +62,7 @@ app = BUNDLE(
     coll,
     name=f"{APP_NAME}.app",
     icon=str(ICON),
-    bundle_identifier="com.daniel.ai-process-monitor",
+    bundle_identifier="com.ai-process-monitor",
     info_plist={
         "CFBundleName": APP_NAME,
         "CFBundleDisplayName": APP_NAME,

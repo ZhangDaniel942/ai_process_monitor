@@ -1,5 +1,5 @@
 [project]
-name = "daniel-ai-process-monitor"
+name = "ai-process-monitor"
 version = "0.4.0"
 description = "A macOS desktop monitor for AI-related processes and local services."
 requires-python = ">=3.12"
@@ -9,7 +9,7 @@ dependencies = [
 ]
 
 [project.scripts]
-daniel-ai-monitor = "ai_monitor.app:main"
+ai-monitor = "ai_monitor.app:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build a standalone macOS .app bundle for Daniel AI Process Monitor.
+# Build a standalone macOS .app bundle for AI Process Monitor.
 #
 # Usage:  ./packaging/build_app.sh
-# Output: dist/Daniel AI Process Monitor.app
+# Output: dist/AI Process Monitor.app
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,14 +15,14 @@ echo "==> Rendering app icon"
 .venv/bin/python packaging/make_icon.py
 
 echo "==> Cleaning previous build output"
-rm -rf "build/pyinstaller" "dist/Daniel AI Process Monitor.app"
+rm -rf "build/pyinstaller" "dist/AI Process Monitor.app"
 
 echo "==> Running PyInstaller"
 uv run --with pyinstaller pyinstaller --noconfirm --clean \
   --workpath build/pyinstaller \
   --distpath dist \
-  packaging/DanielAIProcessMonitor.spec
+  packaging/AIProcessMonitor.spec
 
 echo
-echo "Built: $(pwd)/dist/Daniel AI Process Monitor.app"
-echo "Install: cp -R \"dist/Daniel AI Process Monitor.app\" /Applications/"
+echo "Built: $(pwd)/dist/AI Process Monitor.app"
+echo "Install: cp -R \"dist/AI Process Monitor.app\" /Applications/"

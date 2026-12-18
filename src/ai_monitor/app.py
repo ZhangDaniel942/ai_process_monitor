@@ -71,7 +71,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Daniel AI Process Monitor")
+        self.setWindowTitle("AI Process Monitor")
         self.resize(1600, 940)
         self.setMinimumSize(1120, 720)
         self.tracker = LifecycleTracker()
@@ -504,7 +504,7 @@ class MainWindow(QMainWindow):
         head_text.setSpacing(4)
         title_row = QHBoxLayout()
         title_row.setSpacing(10)
-        title = QLabel("Daniel AI Process Monitor")
+        title = QLabel("AI Process Monitor")
         title.setStyleSheet("font-size: 22px; font-weight: 700; color: #0F172A;")
         version = QLabel("v0.4.0")
         version.setObjectName("versionChip")
@@ -555,7 +555,7 @@ class MainWindow(QMainWindow):
         code.setObjectName("codeBox")
         code_layout = QHBoxLayout(code)
         code_layout.setContentsMargins(12, 10, 12, 10)
-        db_path = QLabel("~/Library/Application Support/DanielAIProcessMonitor/history.sqlite3")
+        db_path = QLabel("~/Library/Application Support/AIProcessMonitor/history.sqlite3")
         db_path.setFont(mono_font(12))
         db_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         db_path.setStyleSheet("color: #334155; background: transparent;")
@@ -1149,7 +1149,7 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("Daniel AI Process Monitor")
+    app.setApplicationName("AI Process Monitor")
     app.setQuitOnLastWindowClosed(False)
     apply_theme(app)
     window = MainWindow()
