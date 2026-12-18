@@ -42,6 +42,8 @@ MEMORY_COLOR = "#F59E0B"
 CATEGORY_COLORS = {
     "OpenCode": "#2563EB",
     "DeepSeek Harness": "#4D6BFE",
+    "OpenClaw": "#F43F5E",
+    "Hermes": "#8B5CF6",
     "Claude Code": "#D97706",
     "Claude": "#D97706",
     "Cursor": "#7C3AED",

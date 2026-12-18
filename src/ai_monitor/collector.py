@@ -42,6 +42,8 @@ class ProcessRow:
 CLI_RULES: tuple[tuple[str, str], ...] = (
     ("opencode", "OpenCode"),
     ("dsh", "DeepSeek Harness"),
+    ("openclaw", "OpenClaw"),
+    ("hermes", "Hermes"),
     ("codex", "Codex"),
     ("claude", "Claude Code"),
     ("claude-code", "Claude Code"),
@@ -70,6 +72,10 @@ APP_RULES: tuple[tuple[str, str], ...] = (
     ("deepseek harness", "DeepSeek Harness"),
     ("dsh-desktop", "DeepSeek Harness"),
     ("dsh-cua-native", "DeepSeek Harness"),
+    ("openclaw.app", "OpenClaw"),
+    ("openclaw", "OpenClaw"),
+    ("hermes-agent", "Hermes"),
+    ("ai.hermes", "Hermes"),
 )
 
 # Known non-AI applications / helpers that should never be direct matches.
