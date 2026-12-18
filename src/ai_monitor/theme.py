@@ -41,6 +41,7 @@ MEMORY_COLOR = "#F59E0B"
 # Accent dot color per AI tool category
 CATEGORY_COLORS = {
     "OpenCode": "#2563EB",
+    "DeepSeek Harness": "#4D6BFE",
     "Claude Code": "#D97706",
     "Claude": "#D97706",
     "Cursor": "#7C3AED",

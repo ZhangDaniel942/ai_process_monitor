@@ -41,6 +41,7 @@ class ProcessRow:
 # never use short tokens such as "roo" or "mcp" as standalone substring rules.
 CLI_RULES: tuple[tuple[str, str], ...] = (
     ("opencode", "OpenCode"),
+    ("dsh", "DeepSeek Harness"),
     ("codex", "Codex"),
     ("claude", "Claude Code"),
     ("claude-code", "Claude Code"),
@@ -66,6 +67,9 @@ APP_RULES: tuple[tuple[str, str], ...] = (
     ("lm studio.app", "LM Studio"),
     ("ollama.app", "Ollama"),
     ("gemini.app", "Gemini"),
+    ("deepseek harness", "DeepSeek Harness"),
+    ("dsh-desktop", "DeepSeek Harness"),
+    ("dsh-cua-native", "DeepSeek Harness"),
 )
 
 # Known non-AI applications / helpers that should never be direct matches.
