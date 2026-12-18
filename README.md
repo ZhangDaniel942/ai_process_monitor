@@ -20,7 +20,8 @@ macOS desktop monitor for AI-related processes, process trees, resource usage, l
 
 - **AI tool overview:** grouped by tool category, with process count, CPU, memory, state, and root PID. Double-click a tool to open its process tree.
 - **Sortable, resizable tables:** the AI overview table, process monitor tree, and Agent sessions table all support click-to-sort column headers and drag-resizable columns; subtle divider lines in the header mark the drag handles.
-- **Process tree:** parent/child relationships with per-process and process-group resource totals.
+- **Supported AI tools:** Claude Code, Claude Desktop, Codex, Gemini CLI, Grok Build, Antigravity, OpenCode, OpenClaw, Hermes, Pi, Oh My Pi, MiniMax Code, Kimi Code, DeepSeek Harness, GitHub Copilot CLI, WorkBuddy, CodeBuddy CLI, ZCode and Qoder CLI (matching the apps managed by CC-Switch), plus Cursor, Windsurf, Ollama, LM Studio and other common tools.
+- **Process tree:** parent/child relationships with per-process and process-group resource totals, including a **品牌 / Brand** column showing the company / app logo.
 - **Process metrics:** CPU usage, RSS (resident physical memory), VSZ (virtual memory size), process state, idle duration, start time, listening ports, and full command line.
 - **Idle duration:** continuous time during which a process has used less than 0.5% CPU. It is tracked per PID + process start time and persisted in SQLite, so it survives app restarts. Use it together with CPU/RSS to decide whether an AI process is safe to terminate.
 - **Process detail:** double-click a process to inspect executable path, working directory, user, ports, RSS, VSZ, idle duration, and full command line; processes can also be terminated from this dialog.
@@ -145,7 +146,8 @@ macOS 桌面端 AI 相关进程、进程树、资源占用、launchd 后台服�
 
 - **AI 工具总览：** 按工具分类汇总进程数、CPU、内存、运行状态和主进程 PID，双击任意工具可在「进程监控」中查看对应进程树。
 - **统一表格交互：** AI 总览、进程监控与 Agent 会话列表均支持点击表头排序，所有列均可拖拽调整宽度，表头栏目之间的分隔线标示拖拽位置。
-- **进程树：** 按 PID / PPID 展示父子关系与进程组资源合计。
+- **支持的 AI 工具：** Claude Code、Claude Desktop、Codex、Gemini CLI、Grok Build、Antigravity、OpenCode、OpenClaw、Hermes、Pi、Oh My Pi、MiniMax Code、Kimi Code、DeepSeek Harness、GitHub Copilot CLI、WorkBuddy、CodeBuddy CLI、ZCode、Qoder CLI（对应 CC-Switch 管理的应用），以及 Cursor、Windsurf、Ollama、LM Studio 等常见工具。
+- **进程树：** 按 PID / PPID 展示父子关系与进程组资源合计，并新增「品牌」列显示对应公司 / 应用 Logo。
 - **进程指标：** CPU 使用率、RSS（实际驻留物理内存）、VSZ（虚拟内存大小）、进程状态、空闲时长、启动时间、监听端口和完整命令行。
 - **空闲时长：** 进程连续使用 CPU 低于 0.5% 的时长，按 PID + 进程启动时间识别并持久化到 SQLite，重启监控程序后仍可保留，方便结合 CPU / RSS 判断是否可以结束进程。
 - **进程详情：** 双击进程可查看可执行文件、工作目录、用户、监听端口、RSS、VSZ、空闲时长和完整命令行，也可在详情对话框中直接结束进程。

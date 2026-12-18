@@ -15,8 +15,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from .logos import logo_key_for_category, logo_pixmap
 from .theme import (
     ACCENT, ACCENT_HOVER, BORDER, SURFACE_ALT, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    category_color,
 )
 
 ALIGN_LEFT = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -25,6 +27,7 @@ ALIGN_CENTER = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
 
 SORT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 DOT_COLOR_ROLE = int(Qt.ItemDataRole.UserRole) + 2
+LOGO_KEY_ROLE = int(Qt.ItemDataRole.UserRole) + 3
 
 # Raw psutil status -> Chinese label
 PROCESS_STATUS_TEXT = {
@@ -487,4 +490,58 @@ class DotDelegate(QStyledItemDelegate):
         text_rect = QRectF(x + 16.0, opt.rect.y(), opt.rect.width() - 28.0, opt.rect.height())
         elided = opt.fontMetrics.elidedText(text, Qt.TextElideMode.ElideRight, int(text_rect.width()))
         painter.drawText(text_rect, ALIGN_LEFT, elided)
+        painter.restore()
+
+
+class LogoDelegate(QStyledItemDelegate):
+    """Paint the AI tool's company/app logo in a cell.
+
+    Falls back to a colored monogram badge for categories without a bundled
+    logo, and a muted dash for non-AI processes.
+    """
+
+    def paint(self, painter, option, index) -> None:
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
+
+        category = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip()
+        key = str(index.data(LOGO_KEY_ROLE) or "") or (logo_key_for_category(category) or "")
+        if not category and not key:
+            painter.save()
+            painter.setPen(QColor(TEXT_MUTED))
+            painter.drawText(opt.rect, ALIGN_CENTER, "—")
+            painter.restore()
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        size = 22.0
+        target = QRectF(
+            opt.rect.center().x() - size / 2.0,
+            opt.rect.center().y() - size / 2.0,
+            size,
+            size,
+        )
+        pixmap = logo_pixmap(key) if key else None
+        if pixmap is not None and not pixmap.isNull():
+            painter.drawPixmap(target.toRect(), pixmap)
+        else:
+            label = category or key
+            color = QColor(category_color(label))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawRoundedRect(target, 5.0, 5.0)
+            words = [w for w in label.replace("_", " ").split() if w]
+            initials = "".join(w[0] for w in words[:2]).upper() or "AI"
+            font = QFont(opt.font)
+            font.setBold(True)
+            font.setPixelSize(10)
+            painter.setFont(font)
+            painter.setPen(QColor("#FFFFFF"))
+            painter.drawText(target, int(Qt.AlignmentFlag.AlignCenter), initials)
         painter.restore()

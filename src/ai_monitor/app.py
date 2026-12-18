@@ -25,16 +25,18 @@ from .dialogs import (
     ProcessDetailDialog,
 )
 from .menubar import MenuBarController, create_settings
+from .logos import logo_key_for_category
 from .theme import (
     ACCENT_HOVER, AMBER, BLUE, CPU_COLOR, GREEN, MEMORY_COLOR, SLATE, VIOLET,
     apply_theme, category_color, mono_font,
 )
 from .tracker import LifecycleTracker
 from .widgets import (
-    ALIGN_LEFT, ALIGN_RIGHT, DOT_COLOR_ROLE, SORT_ROLE, BrandMark, DotDelegate,
-    EmptyOverlay, LegendChip, MetricCard, PillDelegate, SortableTreeWidgetItem,
-    StyledComboBox, ToggleSwitch, format_idle_duration, make_item,
-    process_status_text, search_icon,
+    ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, DOT_COLOR_ROLE, LOGO_KEY_ROLE,
+    SORT_ROLE, BrandMark, DotDelegate, EmptyOverlay, LegendChip, LogoDelegate,
+    MetricCard, PillDelegate, SortableTreeWidgetItem, StyledComboBox,
+    ToggleSwitch, format_idle_duration, make_item, process_status_text,
+    search_icon,
 )
 
 
@@ -472,10 +474,10 @@ class MainWindow(QMainWindow):
         panel_layout.addLayout(bar)
 
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(14)
+        self.tree.setColumnCount(15)
         self.tree.setHeaderLabels([
-            "进程 / PID", "PPID", "分类", "系统", "CPU %", "RSS MB", "VSZ MB",
-            "空闲时长", "组 CPU %", "组内存 MB", "启动时间", "状态",
+            "进程 / PID", "PPID", "品牌", "分类", "系统", "CPU %", "RSS MB",
+            "VSZ MB", "空闲时长", "组 CPU %", "组内存 MB", "启动时间", "状态",
             "监听端口", "命令行",
         ])
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -491,33 +493,35 @@ class MainWindow(QMainWindow):
         header.setStretchLastSection(True)
         header.setMinimumSectionSize(44)
         widths = {
-            0: 250, 1: 70, 2: 110, 3: 76, 4: 66, 5: 80, 6: 96, 7: 106,
-            8: 84, 9: 94, 10: 160, 11: 86, 12: 84,
+            0: 250, 1: 70, 2: 64, 3: 110, 4: 76, 5: 66, 6: 80, 7: 96,
+            8: 106, 9: 84, 10: 94, 11: 160, 12: 86, 13: 84,
         }
         for col, width in widths.items():
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.tree.setColumnWidth(col, width)
-        header.setSectionResizeMode(13, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(14, QHeaderView.ResizeMode.Stretch)
         header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         aligns = {
-            0: ALIGN_LEFT, 1: ALIGN_RIGHT, 2: ALIGN_LEFT, 3: ALIGN_LEFT,
-            4: ALIGN_RIGHT, 5: ALIGN_RIGHT, 6: ALIGN_RIGHT, 7: ALIGN_RIGHT,
-            8: ALIGN_RIGHT, 9: ALIGN_RIGHT, 10: ALIGN_LEFT, 11: ALIGN_LEFT,
-            12: ALIGN_RIGHT, 13: ALIGN_LEFT,
+            0: ALIGN_LEFT, 1: ALIGN_RIGHT, 2: ALIGN_CENTER, 3: ALIGN_LEFT,
+            4: ALIGN_LEFT, 5: ALIGN_RIGHT, 6: ALIGN_RIGHT, 7: ALIGN_RIGHT,
+            8: ALIGN_RIGHT, 9: ALIGN_RIGHT, 10: ALIGN_RIGHT, 11: ALIGN_LEFT,
+            12: ALIGN_LEFT, 13: ALIGN_RIGHT, 14: ALIGN_LEFT,
         }
         tree_model = self.tree.model()
         for col, align in aligns.items():
             tree_model.setHeaderData(col, Qt.Orientation.Horizontal, align, Qt.ItemDataRole.TextAlignmentRole)
-        tree_model.setHeaderData(3, Qt.Orientation.Horizontal, "是否系统进程（由 root 或系统账户运行）", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(5, Qt.Orientation.Horizontal, "RSS MB：实际驻留物理内存", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(6, Qt.Orientation.Horizontal, "VSZ MB：虚拟内存大小", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(7, Qt.Orientation.Horizontal, "空闲时长：连续未使用 CPU 的时长（CPU < 0.5% 视为空闲，按 PID + 启动时间持久化跟踪）", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(8, Qt.Orientation.Horizontal, "进程组 CPU %：AI 主进程及其所有子进程的 CPU 合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(9, Qt.Orientation.Horizontal, "进程组内存 MB：AI 主进程及其所有子进程的 RSS 内存合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
-        tree_model.setHeaderData(13, Qt.Orientation.Horizontal, "完整命令行，悬停可查看", Qt.ItemDataRole.ToolTipRole)
-        self.tree.setItemDelegateForColumn(2, DotDelegate(self.tree))
-        self.tree.setItemDelegateForColumn(3, PillDelegate(self.tree))
-        self.tree.setItemDelegateForColumn(11, PillDelegate(self.tree))
+        tree_model.setHeaderData(2, Qt.Orientation.Horizontal, "品牌：AI 工具所属公司 / 应用 Logo", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(4, Qt.Orientation.Horizontal, "是否系统进程（由 root 或系统账户运行）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(6, Qt.Orientation.Horizontal, "RSS MB：实际驻留物理内存", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(7, Qt.Orientation.Horizontal, "VSZ MB：虚拟内存大小", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(8, Qt.Orientation.Horizontal, "空闲时长：连续未使用 CPU 的时长（CPU < 0.5% 视为空闲，按 PID + 启动时间持久化跟踪）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(9, Qt.Orientation.Horizontal, "进程组 CPU %：AI 主进程及其所有子进程的 CPU 合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(10, Qt.Orientation.Horizontal, "进程组内存 MB：AI 主进程及其所有子进程的 RSS 内存合计（仅主进程行显示）", Qt.ItemDataRole.ToolTipRole)
+        tree_model.setHeaderData(14, Qt.Orientation.Horizontal, "完整命令行，悬停可查看", Qt.ItemDataRole.ToolTipRole)
+        self.tree.setItemDelegateForColumn(2, LogoDelegate(self.tree))
+        self.tree.setItemDelegateForColumn(3, DotDelegate(self.tree))
+        self.tree.setItemDelegateForColumn(4, PillDelegate(self.tree))
+        self.tree.setItemDelegateForColumn(12, PillDelegate(self.tree))
         self.tree.itemDoubleClicked.connect(self.show_process_detail)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_process_context_menu)
@@ -1230,6 +1234,7 @@ class MainWindow(QMainWindow):
             cells = [
                 (f"{row.name}  [{row.pid}]", ALIGN_LEFT, (row.name.lower(), int(row.pid))),
                 (str(row.ppid), ALIGN_RIGHT, int(row.ppid)),
+                (row.category or "", ALIGN_CENTER, (row.category or "").lower()),
                 (row.category or "—", ALIGN_LEFT, (row.category or "").lower()),
                 ("系统" if is_system else "用户", ALIGN_LEFT, int(is_system)),
                 (f"{row.cpu:.1f}", ALIGN_RIGHT, float(row.cpu)),
@@ -1249,16 +1254,18 @@ class MainWindow(QMainWindow):
                 item.setTextAlignment(col, align)
                 item.setData(col, SORT_ROLE, sort_key)
             item.setData(0, Qt.ItemDataRole.UserRole, row.pid)
-            item.setData(2, DOT_COLOR_ROLE, category_color(row.category))
+            item.setData(2, LOGO_KEY_ROLE, logo_key_for_category(row.category) or "")
+            item.setData(3, DOT_COLOR_ROLE, category_color(row.category))
             # Checkbox marks processes for batch termination (survives refreshes).
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(0, Qt.CheckState.Checked if row.pid in self._checked_pids else Qt.CheckState.Unchecked)
             item.setToolTip(0, row.command or row.name)
-            item.setToolTip(3, "系统进程：由 root 或系统账户运行，结束前请谨慎" if is_system else "用户进程")
-            item.setToolTip(13, row.command or "")
-            item.setFont(13, QFont(command_font))
-            item.setForeground(13, QColor("#64748B"))
-            for col in (1, 4, 5, 6, 7, 8, 9, 12):
+            item.setToolTip(2, row.category or "")
+            item.setToolTip(4, "系统进程：由 root 或系统账户运行，结束前请谨慎" if is_system else "用户进程")
+            item.setToolTip(14, row.command or "")
+            item.setFont(14, QFont(command_font))
+            item.setForeground(14, QColor("#64748B"))
+            for col in (1, 5, 6, 7, 8, 9, 10, 13):
                 item.setForeground(col, QColor("#475569"))
             if is_root:
                 name_font = item.font(0)
