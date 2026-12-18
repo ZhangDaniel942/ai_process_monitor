@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .accessibility import install_safe_item_view_accessibility
 from .chart import HistoryChart
 from .collector import (
     collect_launch_services, collect_processes, enrich_ports,
@@ -1738,6 +1739,7 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    install_safe_item_view_accessibility()
     app.setApplicationName("AI Process Monitor")
     app.setQuitOnLastWindowClosed(False)
     apply_theme(app)
