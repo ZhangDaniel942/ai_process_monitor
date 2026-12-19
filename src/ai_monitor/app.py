@@ -604,6 +604,40 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(self.tree)
         self.process_empty = EmptyOverlay(self.tree.viewport(), "没有符合条件的进程")
         layout.addWidget(panel, 1)
+
+        self_profile_panel = QFrame()
+        self_profile_panel.setObjectName("infoCard")
+        self_profile_layout = QVBoxLayout(self_profile_panel)
+        self_profile_layout.setContentsMargins(14, 10, 14, 10)
+        self_profile_layout.setSpacing(4)
+        self_profile_header = QHBoxLayout()
+        self_profile_header.setSpacing(8)
+        self_profile_title = QLabel("自身性能（Monitor Self-Profile）")
+        self_profile_title.setObjectName("panelTitle")
+        self_profile_hint = QLabel("监控程序自身的资源占用与扫描开销 · 完整指标见「说明」页")
+        self_profile_hint.setObjectName("panelHint")
+        self_profile_header.addWidget(self_profile_title)
+        self_profile_header.addSpacing(4)
+        self_profile_header.addWidget(self_profile_hint)
+        self_profile_header.addStretch(1)
+        self_profile_layout.addLayout(self_profile_header)
+        self.process_self_profile_metrics = QLabel("暂无自身性能数据")
+        self.process_self_profile_metrics.setObjectName("infoText")
+        self.process_self_profile_metrics.setWordWrap(True)
+        self.process_self_profile_metrics.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self_profile_layout.addWidget(self.process_self_profile_metrics)
+        self.process_self_profile_stages = QLabel("暂无模块耗时数据")
+        self.process_self_profile_stages.setWordWrap(True)
+        self.process_self_profile_stages.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.process_self_profile_stages.setStyleSheet(
+            "font-family: Menlo; font-size: 11px; color: #475569;"
+        )
+        self_profile_layout.addWidget(self.process_self_profile_stages)
+        layout.addWidget(self_profile_panel)
         self.process_tab = tab
         self.tabs.addTab(tab, "进程监控")
 
@@ -1113,22 +1147,34 @@ class MainWindow(QMainWindow):
             self._request_auto_refresh()
 
     def refresh_self_profile(self) -> None:
-        """Render the in-memory self-profile snapshot into the About tab."""
+        """Render the in-memory self-profile snapshot into About and Process tabs."""
         snapshot = get_profiler().snapshot()
-        self.self_profile_cpu.setText(f"{snapshot.cpu_percent:.1f}%")
-        self.self_profile_rss.setText(f"{snapshot.rss_mb:,.1f} MB")
-        self.self_profile_threads.setText(
-            f"{snapshot.process_threads} / {snapshot.background_threads}"
-        )
-        self.self_profile_processes.setText(str(snapshot.last_process_count))
-        self.self_profile_scan_last.setText(f"{snapshot.last_scan_ms:.1f} ms")
-        self.self_profile_scan_avg.setText(
-            f"{snapshot.avg_scan_ms:.1f} ms（{snapshot.scan_count} 次）"
-        )
-        self.self_profile_scan_p95.setText(f"{snapshot.p95_scan_ms:.1f} ms")
-        self.self_profile_sqlite.setText(
-            f"{snapshot.sqlite_writes:,} 次 / {snapshot.sqlite_ms:.1f} ms"
-        )
+        cpu_text = f"{snapshot.cpu_percent:.1f}%"
+        rss_text = f"{snapshot.rss_mb:,.1f} MB"
+        threads_text = f"{snapshot.process_threads} / {snapshot.background_threads}"
+        processes_text = str(snapshot.last_process_count)
+        last_text = f"{snapshot.last_scan_ms:.1f} ms"
+        avg_text = f"{snapshot.avg_scan_ms:.1f} ms（{snapshot.scan_count} 次）"
+        p95_text = f"{snapshot.p95_scan_ms:.1f} ms"
+        sqlite_text = f"{snapshot.sqlite_writes:,} 次 / {snapshot.sqlite_ms:.1f} ms"
+        self.self_profile_cpu.setText(cpu_text)
+        self.self_profile_rss.setText(rss_text)
+        self.self_profile_threads.setText(threads_text)
+        self.self_profile_processes.setText(processes_text)
+        self.self_profile_scan_last.setText(last_text)
+        self.self_profile_scan_avg.setText(avg_text)
+        self.self_profile_scan_p95.setText(p95_text)
+        self.self_profile_sqlite.setText(sqlite_text)
+        self.process_self_profile_metrics.setText(" · ".join((
+            f"自身 CPU {cpu_text}",
+            f"RSS {rss_text}",
+            f"线程（总数 / 后台） {threads_text}",
+            f"扫描进程 {processes_text}",
+            f"最近扫描 {last_text}",
+            f"平均扫描 {avg_text}",
+            f"P95 扫描 {p95_text}",
+            f"SQLite 写入 {sqlite_text}",
+        )))
         labels = {
             "collector": "进程采集",
             "ports": "端口查询",
@@ -1141,6 +1187,7 @@ class MainWindow(QMainWindow):
         }
         if not snapshot.stages:
             self.self_profile_stages.setText("暂无模块耗时数据")
+            self.process_self_profile_stages.setText("暂无模块耗时数据")
             return
         parts = []
         for stage in snapshot.stages:
@@ -1149,7 +1196,9 @@ class MainWindow(QMainWindow):
                 f"{label} {stage.last_ms:.1f} / {stage.avg_ms:.1f} / "
                 f"{stage.p95_ms:.1f} ms"
             )
-        self.self_profile_stages.setText(" · ".join(parts))
+        stages_text = " · ".join(parts)
+        self.self_profile_stages.setText(stages_text)
+        self.process_self_profile_stages.setText(stages_text)
 
     def _persist_self_profile(self) -> None:
         try:
@@ -1173,6 +1222,7 @@ class MainWindow(QMainWindow):
                     "ui.overview", (time.perf_counter() - stage_started) * 1000.0
                 )
             elif current is getattr(self, "process_tab", None):
+                self.refresh_self_profile()
                 stage_started = time.perf_counter()
                 self.render_processes()
                 profiler.record_stage(
