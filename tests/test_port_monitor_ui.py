@@ -6,12 +6,15 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
+import ai_monitor.port_monitor_ui as port_ui
 from ai_monitor.port_monitor import PortEntry, PortSnapshot
 from ai_monitor.port_monitor_ui import PortMonitorWidget
 from ai_monitor.theme import apply_theme
@@ -137,6 +140,58 @@ class PortMonitorUITests(unittest.TestCase):
         widget.hide()
         self.app.processEvents()
         self.assertFalse(widget._timer.isActive())
+        widget.close()
+
+    def test_refresh_button_stays_stable_during_automatic_scans(self) -> None:
+        widget = self._widget()
+        widget.show()
+        self.app.processEvents()
+        widget._timer.stop()
+
+        class _DummyPool:
+            def __init__(self) -> None:
+                self.started = []
+
+            def start(self, task) -> None:
+                self.started.append(task)
+
+        pool = _DummyPool()
+        original_text = widget.refresh_btn.text()
+        original_width = widget.refresh_btn.width()
+        original_toggle_x = widget.auto_toggle.x()
+        original_combo_x = widget.interval_combo.x()
+
+        with mock.patch.object(
+            port_ui,
+            "QThreadPool",
+            SimpleNamespace(globalInstance=lambda: pool),
+        ):
+            widget.refresh_ports(manual=False)
+        self.app.processEvents()
+        # An automatic scan must not relabel / resize the toolbar or move
+        # its neighbours; that was the source of the visible flicker.
+        self.assertTrue(widget.refresh_btn.isEnabled())
+        self.assertEqual(widget.refresh_btn.text(), original_text)
+        self.assertEqual(widget.refresh_btn.width(), original_width)
+        self.assertEqual(widget.auto_toggle.x(), original_toggle_x)
+        self.assertEqual(widget.interval_combo.x(), original_combo_x)
+        widget._on_scan_done(widget._request_id, self.snapshot)
+
+        # A manual scan may disable the button for feedback, but keeps the
+        # same label and geometry so the row still does not jump.
+        with mock.patch.object(
+            port_ui,
+            "QThreadPool",
+            SimpleNamespace(globalInstance=lambda: pool),
+        ):
+            widget.refresh_ports(manual=True)
+        self.app.processEvents()
+        self.assertFalse(widget.refresh_btn.isEnabled())
+        self.assertEqual(widget.refresh_btn.text(), original_text)
+        self.assertEqual(widget.refresh_btn.width(), original_width)
+        self.assertEqual(widget.auto_toggle.x(), original_toggle_x)
+        widget._on_scan_done(widget._request_id, self.snapshot)
+        self.assertTrue(widget.refresh_btn.isEnabled())
         widget.close()
 
     def test_process_ports_table_updates_selection(self) -> None:

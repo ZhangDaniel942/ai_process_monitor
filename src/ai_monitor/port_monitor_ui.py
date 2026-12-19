@@ -588,8 +588,12 @@ class PortMonitorWidget(QWidget):
         self._last_scan_at = time.monotonic()
         self._request_id += 1
         request_id = self._request_id
-        self.refresh_btn.setEnabled(False)
-        self.refresh_btn.setText("读取中…")
+        if manual:
+            # Automatic scans must not touch the toolbar: changing the label
+            # width (or the disabled color) every interval makes the whole
+            # button row visibly flicker. Only a user-initiated scan briefly
+            # disables the button, and its label never changes.
+            self.refresh_btn.setEnabled(False)
         task = _PortScanTask(request_id)
         task.signals.done.connect(self._on_scan_done)
         self._tasks[request_id] = task
@@ -602,7 +606,6 @@ class PortMonitorWidget(QWidget):
             return
         self._in_flight = False
         self.refresh_btn.setEnabled(True)
-        self.refresh_btn.setText("刷新")
         if isinstance(snapshot, PortSnapshot):
             self.apply_snapshot(snapshot)
         else:
