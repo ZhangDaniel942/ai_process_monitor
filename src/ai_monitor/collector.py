@@ -3,11 +3,17 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 import psutil
+
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX hosts
+    pwd = None
 
 
 @dataclass
@@ -223,43 +229,157 @@ def _classify(name: str, command: str) -> str | None:
     return None
 
 
+@dataclass(slots=True)
+class _StaticProcessInfo:
+    """Slow-changing process identity fields cached by (pid, create_time)."""
+
+    command: str
+    exe: str
+    cwd: str
+    category: str | None
+    started: str
+    details_complete: bool = True
+    retry_after: float = 0.0
+
+
+# command line / executable / working directory rarely change during the
+# lifetime of a process. Keying by start time makes PID reuse safe.
+_STATIC_CACHE: dict[tuple[int, float], _StaticProcessInfo] = {}
+_UID_NAME_CACHE: dict[int, str] = {}
+_RETRY_INCOMPLETE_DETAILS_SECONDS = 10.0
+
+# Attributes needed on every scan. Detailed fields (cmdline/exe/cwd) are
+# fetched only when a process identity first appears or its cache entry needs
+# a retry after a transient permission/zombie failure.
+_BASIC_PROCESS_ATTRS = [
+    "pid", "ppid", "name", "create_time", "status", "memory_info", "uids",
+]
+
+
+def _uid_username(uid) -> str:
+    """Resolve a real UID to a user name with a per-UID cache.
+
+    psutil's ``Process.username()`` calls ``pwd.getpwuid`` for every process
+    on every scan; caching the UID lookup removes ~780 redundant libc calls
+    per snapshot without changing the result.
+    """
+    if uid is None:
+        return ""
+    try:
+        uid_int = int(uid)
+    except (TypeError, ValueError):
+        return ""
+    cached = _UID_NAME_CACHE.get(uid_int)
+    if cached is not None:
+        return cached
+    if pwd is None:
+        name = str(uid_int)
+    else:
+        try:
+            name = pwd.getpwuid(uid_int).pw_name
+        except (KeyError, OSError):
+            name = str(uid_int)
+    _UID_NAME_CACHE[uid_int] = name
+    return name
+
+
+def _build_static_info(proc, name: str, created: float) -> _StaticProcessInfo:
+    complete = True
+
+    def read(method, default):
+        nonlocal complete
+        try:
+            return method()
+        except (psutil.AccessDenied, psutil.NoSuchProcess,
+                psutil.ZombieProcess, OSError):
+            complete = False
+            return default
+
+    cmdline = read(proc.cmdline, None)
+    command = " ".join(str(part) for part in (cmdline or []))
+    exe = read(proc.exe, "") or ""
+    cwd = read(proc.cwd, "") or ""
+    started = (
+        datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S")
+        if created else "—"
+    )
+    return _StaticProcessInfo(
+        command=command,
+        exe=exe,
+        cwd=cwd,
+        category=_classify(name, command),
+        started=started,
+        details_complete=complete,
+        retry_after=(
+            time.monotonic() + _RETRY_INCOMPLETE_DETAILS_SECONDS
+            if not complete else 0.0
+        ),
+    )
+
+
+def reset_process_cache() -> None:
+    """Clear collector caches (used by tests and when resetting state)."""
+    _STATIC_CACHE.clear()
+    _UID_NAME_CACHE.clear()
+
+
+def process_cache_stats() -> dict[str, int]:
+    """Expose lightweight cache counters for diagnostics/tests."""
+    return {"static_entries": len(_STATIC_CACHE), "uid_entries": len(_UID_NAME_CACHE)}
+
+
 def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
     """Collect processes and attach descendants to the nearest recognized AI root."""
     all_rows: dict[int, ProcessRow] = {}
-    attrs = ["pid", "ppid", "name", "cmdline", "create_time", "status", "memory_info", "exe", "cwd", "username"]
-    for proc in psutil.process_iter(attrs=attrs):
+    seen_keys: set[tuple[int, float]] = set()
+    now_monotonic = time.monotonic()
+    for proc in psutil.process_iter(attrs=_BASIC_PROCESS_ATTRS):
         try:
             info = proc.info
             pid = int(info["pid"])
             name = info.get("name") or "—"
-            cmdline = info.get("cmdline") or []
-            command = " ".join(str(x) for x in cmdline)
-            created = info.get("create_time")
-            started = datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S") if created else "—"
+            created = float(info.get("create_time") or 0.0)
+            key = (pid, created)
+            seen_keys.add(key)
+            static = _STATIC_CACHE.get(key)
+            if static is None or (
+                not static.details_complete and now_monotonic >= static.retry_after
+            ):
+                static = _build_static_info(proc, name, created)
+                _STATIC_CACHE[key] = static
+            command = static.command
+            category = static.category
+
             mem = info.get("memory_info")
             rss_mb = (mem.rss / (1024 * 1024)) if mem else 0.0
             vsz_mb = (mem.vms / (1024 * 1024)) if mem else 0.0
             try:
                 cpu = float(proc.cpu_percent(interval=None))
-            except (psutil.AccessDenied, psutil.NoSuchProcess):
+            except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
                 cpu = 0.0
 
-            category = _classify(name, command)
-            exe = info.get("exe") or ""
-            username = info.get("username") or ""
+            uids = info.get("uids")
+            username = _uid_username(getattr(uids, "real", None))
+            exe = static.exe
             all_rows[pid] = ProcessRow(
                 pid=pid, ppid=int(info.get("ppid") or 0), name=name,
                 command=command, cpu=cpu,
                 memory_mb=rss_mb,
-                started=started, status=str(info.get("status") or "—"),
+                started=static.started, status=str(info.get("status") or "—"),
                 ai_related=category is not None, parent_name="",
                 category=category or "", exe=exe,
-                cwd=info.get("cwd") or "", username=username,
-                create_time=float(created or 0.0), vsz_mb=vsz_mb,
+                cwd=static.cwd, username=username,
+                create_time=created, vsz_mb=vsz_mb,
                 is_system=_is_system_process(username, exe),
             )
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError, ValueError):
             continue
+
+    # Bound the cache to processes that still exist in this snapshot.
+    if len(_STATIC_CACHE) != len(seen_keys):
+        for key in list(_STATIC_CACHE):
+            if key not in seen_keys:
+                del _STATIC_CACHE[key]
 
     # Resolve parent names from the snapshot we just collected. Calling
     # ``proc.parent()`` for every process added ~40 ms per scan because it
@@ -290,23 +410,71 @@ def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
                     continue
                 stack.append(child_pid)
 
+    # Apply ownership and aggregate resources per AI root in one pass over
+    # the assigned set (including every visible descendant).
     for pid, root_pid in assigned.items():
         row = all_rows[pid]
+        root = all_rows[root_pid]
         row.root_pid = root_pid
         row.ai_related = True
         if pid != root_pid:
-            row.category = all_rows[root_pid].category
-
-    # Aggregate resources per AI root (including every visible descendant).
-    for pid, root_pid in assigned.items():
-        root = all_rows[root_pid]
-        member = all_rows[pid]
-        root.total_cpu += member.cpu
-        root.total_memory_mb += member.memory_mb
+            row.category = root.category
+        root.total_cpu += row.cpu
+        root.total_memory_mb += row.memory_mb
 
     rows = [r for r in all_rows.values() if (r.ai_related or not ai_only)]
     rows.sort(key=lambda r: (r.root_pid or r.pid, r.ppid, -r.cpu, r.pid))
     return rows
+
+
+def refresh_process_row_details(row: ProcessRow) -> bool:
+    """Refresh slow detail fields for an existing row before showing details.
+
+    Returns False when the PID vanished or was reused by another process.
+    This is only called on user interaction (opening process details), so it
+    does not add per-scan cost.
+    """
+    try:
+        proc = psutil.Process(row.pid)
+        created = float(proc.create_time())
+        if row.create_time and abs(created - row.create_time) > 0.5:
+            return False
+        name = proc.name() or row.name
+        try:
+            cmdline = proc.cmdline()
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            cmdline = None
+        if cmdline is not None:
+            row.command = " ".join(str(part) for part in cmdline)
+        try:
+            row.exe = proc.exe() or row.exe
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            pass
+        try:
+            row.cwd = proc.cwd() or row.cwd
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            pass
+        try:
+            row.username = proc.username() or row.username
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            pass
+        category = _classify(name, row.command)
+        row.category = category or ""
+        row.ai_related = category is not None
+        row.is_system = _is_system_process(row.username, row.exe)
+        _STATIC_CACHE[(row.pid, created)] = _StaticProcessInfo(
+            command=row.command,
+            exe=row.exe,
+            cwd=row.cwd,
+            category=category,
+            started=row.started,
+            details_complete=True,
+            retry_after=0.0,
+        )
+        return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess,
+            OSError, ValueError):
+        return False
 
 
 def collect_listening_ports() -> dict[int, list[str]]:

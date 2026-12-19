@@ -1,6 +1,6 @@
 [project]
 name = "ai-process-monitor"
-version = "0.6.0"
+version = "0.7.0"
 description = "A macOS desktop monitor for AI-related processes and local services."
 requires-python = ">=3.12"
 dependencies = [

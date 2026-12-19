@@ -12,7 +12,7 @@ from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-    QPushButton, QTableWidget, QTabWidget, QTreeWidget,
+    QPushButton, QScrollArea, QTableWidget, QTabWidget, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -21,7 +21,8 @@ from .chart import HistoryChart
 from .collector import (
     collect_launch_services, collect_listening_ports, collect_process_row,
     collect_processes, enrich_ports, load_system_launch_services,
-    load_system_launch_services_native, terminate_process,
+    load_system_launch_services_native, refresh_process_row_details,
+    terminate_process,
 )
 from .config_center_ui import ConfigCenterWidget
 from .environment_center_ui import EnvironmentCenterWidget
@@ -33,6 +34,7 @@ from .dialogs import (
 )
 from .menubar import MenuBarController, create_settings
 from .logos import logo_key_for_category
+from .self_profile import get_profiler
 from .theme import (
     ACCENT_HOVER, AMBER, BLUE, CPU_COLOR, GREEN, MEMORY_COLOR, SLATE, VIOLET,
     apply_theme, category_color, mono_font,
@@ -53,6 +55,8 @@ DEFAULT_REFRESH_INTERVAL_MS = 2500
 # does not keep waking the CPU for a window nobody is looking at.
 BACKGROUND_REFRESH_INTERVAL_MS = 15000
 SEARCH_DEBOUNCE_MS = 200
+SELF_PROFILE_FLUSH_MS = 60000
+SCAN_AUTO_COALESCE_SECONDS = 0.3
 PROCESS_ROW_HEIGHT = 40
 REFRESH_INTERVAL_OPTIONS = (
     ("1 秒", 1000),
@@ -95,13 +99,29 @@ class ScanWorker(QObject):
 
     @Slot(int, bool)
     def scan(self, scan_id: int, include_ports: bool = True) -> None:
+        profiler = get_profiler()
+        started = time.perf_counter()
         try:
+            collect_started = time.perf_counter()
             rows = collect_processes(ai_only=False)
+            profiler.record_stage(
+                "collector", (time.perf_counter() - collect_started) * 1000.0
+            )
             if include_ports:
+                ports_started = time.perf_counter()
                 enrich_ports(rows, self._cached_ports())
+                profiler.record_stage(
+                    "ports", (time.perf_counter() - ports_started) * 1000.0
+                )
         except Exception as exc:  # keep the UI alive if a scan fails
+            profiler.record_scan(
+                (time.perf_counter() - started) * 1000.0, 0, failed=True
+            )
             self.failed.emit(scan_id, f"{type(exc).__name__}: {exc}")
             return
+        profiler.record_scan(
+            (time.perf_counter() - started) * 1000.0, len(rows)
+        )
         self.finished.emit(scan_id, rows)
 
 
@@ -182,6 +202,9 @@ class MainWindow(QMainWindow):
         self._checked_pids: set[int] = set()
         self._shown_once = False
         self._was_minimized = False
+        self._last_scan_started_at = 0.0
+        self._last_scan_finished_at = 0.0
+        self._last_scan_include_ports: bool | None = None
 
         central = QWidget()
         central.setObjectName("centralRoot")
@@ -247,6 +270,12 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self._update_refresh_timer()
+        # Self-profile snapshots are persisted in low-frequency batches; the
+        # in-memory profiler handles every scan without touching SQLite.
+        self._profile_flush_timer = QTimer(self)
+        self._profile_flush_timer.setInterval(SELF_PROFILE_FLUSH_MS)
+        self._profile_flush_timer.timeout.connect(self._persist_self_profile)
+        self._profile_flush_timer.start()
         # The window is still hidden here, so this initial scan stays cheap
         # (no lsof pass / no UI rebuilds). Opening the process tab triggers a
         # scan with port enrichment through _on_tab_changed.
@@ -744,9 +773,14 @@ class MainWindow(QMainWindow):
 
     def _build_about_tab(self):
         tab = QWidget()
+        self.about_tab = tab
         outer = QVBoxLayout(tab)
         outer.setContentsMargins(0, 10, 0, 0)
         outer.setSpacing(0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         panel = QFrame()
         panel.setObjectName("panel")
         layout = QVBoxLayout(panel)
@@ -762,7 +796,7 @@ class MainWindow(QMainWindow):
         title_row.setSpacing(10)
         title = QLabel("AI Process Monitor")
         title.setStyleSheet("font-size: 22px; font-weight: 700; color: #0F172A;")
-        version = QLabel("v0.6.0")
+        version = QLabel("v0.7.0")
         version.setObjectName("versionChip")
         title_row.addWidget(title)
         title_row.addWidget(version, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -823,6 +857,64 @@ class MainWindow(QMainWindow):
         code_layout.addStretch(1)
         layout.addWidget(code)
 
+        profile_title = QLabel("自身性能（Monitor Self-Profile）")
+        profile_title.setObjectName("sectionLabel")
+        layout.addWidget(profile_title)
+        profile_card = QFrame()
+        profile_card.setObjectName("infoCard")
+        profile_layout = QVBoxLayout(profile_card)
+        profile_layout.setContentsMargins(14, 12, 14, 12)
+        profile_layout.setSpacing(10)
+        profile_grid = QGridLayout()
+        profile_grid.setHorizontalSpacing(24)
+        profile_grid.setVerticalSpacing(8)
+
+        def add_profile_metric(row_idx: int, col_idx: int, title: str, attr: str) -> None:
+            cell = QVBoxLayout()
+            cell.setSpacing(2)
+            caption = QLabel(title)
+            caption.setObjectName("fieldLabel")
+            value = QLabel("—")
+            value.setObjectName("fieldValue")
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            cell.addWidget(caption)
+            cell.addWidget(value)
+            profile_grid.addLayout(cell, row_idx, col_idx)
+            setattr(self, attr, value)
+
+        add_profile_metric(0, 0, "自身 CPU", "self_profile_cpu")
+        add_profile_metric(0, 1, "自身 RSS 内存", "self_profile_rss")
+        add_profile_metric(0, 2, "线程（总数 / 后台）", "self_profile_threads")
+        add_profile_metric(0, 3, "最近扫描进程数", "self_profile_processes")
+        add_profile_metric(1, 0, "最近扫描耗时", "self_profile_scan_last")
+        add_profile_metric(1, 1, "平均扫描耗时", "self_profile_scan_avg")
+        add_profile_metric(1, 2, "P95 扫描耗时", "self_profile_scan_p95")
+        add_profile_metric(1, 3, "SQLite 写入（次数 / 耗时）", "self_profile_sqlite")
+        for col_idx in range(4):
+            profile_grid.setColumnStretch(col_idx, 1)
+
+        stages_caption = QLabel("各模块耗时（最近 / 平均 / P95）")
+        stages_caption.setObjectName("fieldLabel")
+        profile_layout.addLayout(profile_grid)
+        profile_layout.addWidget(stages_caption)
+        self.self_profile_stages = QLabel("暂无模块耗时数据")
+        self.self_profile_stages.setWordWrap(True)
+        self.self_profile_stages.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.self_profile_stages.setStyleSheet(
+            "font-family: Menlo; font-size: 11px; color: #475569;"
+        )
+        profile_layout.addWidget(self.self_profile_stages)
+        profile_note = QLabel(
+            "自身性能仅保存在内存环形缓冲中，约每 60 秒批量写入 history.sqlite3 的独立表 "
+            "self_profile_samples（保留 7 天），不会在每次扫描时落库。"
+        )
+        profile_note.setObjectName("infoText")
+        profile_note.setWordWrap(True)
+        profile_layout.addWidget(profile_note)
+        layout.addWidget(profile_card)
+
         safety = QLabel(
             "默认只读取本机信息，不会修改 launchd 服务；仅在点击 HuggingFace "
             "搜索 / 下载时访问网络。只有在你明确确认后，才会删除 HuggingFace "
@@ -832,7 +924,9 @@ class MainWindow(QMainWindow):
         safety.setWordWrap(True)
         layout.addWidget(safety)
         layout.addStretch(1)
-        outer.addWidget(panel, 1)
+        scroll.setWidget(panel)
+        scroll.viewport().setAutoFillBackground(False)
+        outer.addWidget(scroll, 1)
         self.tabs.addTab(tab, "说明")
 
     # ------------------------------------------------------------- refreshing
@@ -854,6 +948,13 @@ class MainWindow(QMainWindow):
         if self.tabs.currentWidget() is self.process_tab:
             self.render_processes()
 
+    def _include_ports_for_current_tab(self) -> bool:
+        """Ports are only shown on the process tab and while visible."""
+        return bool(
+            not self._is_background_mode()
+            and self.tabs.currentWidget() is getattr(self, "process_tab", None)
+        )
+
     def refresh(self, *_args):
         """Request a fresh background scan (timer, button and shortcuts)."""
         if self._closing:
@@ -866,27 +967,71 @@ class MainWindow(QMainWindow):
         self._scan_id += 1
         # Ports are only shown on the process tab; skip the lsof pass when
         # another tab is visible (and always while hidden/minimized).
-        include_ports = bool(
-            not self._is_background_mode()
-            and self.tabs.currentWidget() is getattr(self, "process_tab", None)
-        )
+        include_ports = self._include_ports_for_current_tab()
+        self._last_scan_include_ports = include_ports
+        self._last_scan_started_at = time.monotonic()
         self.scan_requested.emit(self._scan_id, include_ports)
+
+    def _request_auto_refresh(self) -> None:
+        """Coalesce automatic refresh triggers while always honoring port need.
+
+        Window restore / tab switch / menu open can arrive back-to-back. A
+        same-mode request within the coalesce window is skipped so one visual
+        transition never queues two identical scans. Manual ``refresh()`` is
+        never coalesced.
+        """
+        if self._closing:
+            return
+        include_ports = self._include_ports_for_current_tab()
+        if self._scan_in_flight:
+            if include_ports != getattr(self, "_last_scan_include_ports", None):
+                self._rescan_pending = True
+            return
+        now = time.monotonic()
+        same_mode = include_ports == getattr(self, "_last_scan_include_ports", None)
+        if (
+            same_mode
+            and (
+                now - self._last_scan_started_at < SCAN_AUTO_COALESCE_SECONDS
+                or now - self._last_scan_finished_at < SCAN_AUTO_COALESCE_SECONDS
+            )
+        ):
+            return
+        self.refresh()
 
     def _on_scan_finished(self, scan_id: int, rows) -> None:
         if scan_id != self._scan_id or self._closing:
             return
         self._scan_in_flight = False
+        self._last_scan_finished_at = time.monotonic()
+        profiler = get_profiler()
         try:
             self.all_rows = list(rows)
+            tracker_started = time.perf_counter()
             self.tracker.update(self.all_rows)
+            profiler.record_stage(
+                "tracker.update", (time.perf_counter() - tracker_started) * 1000.0
+            )
+            sample_started = time.perf_counter()
             self.tracker.sample_resources(self.all_rows)
+            profiler.record_stage(
+                "tracker.sample", (time.perf_counter() - sample_started) * 1000.0
+            )
             checked = self.ai_only.isChecked()
             self.last_rows = [r for r in self.all_rows if r.ai_related] if checked else list(self.all_rows)
-            self._update_summary_and_status(stamp=True)
+            background = self._is_background_mode()
+            if background:
+                # Keep monitoring/session tracking running, but skip hidden
+                # card/status/menu rebuilds. The menu flushes its full status
+                # on open via MenuBarController.update_status().
+                self._last_updated_at = datetime.now().strftime("%H:%M:%S")
+                self._last_error = None
+            else:
+                self._update_summary_and_status(stamp=True)
             # Do not rebuild hidden tabs while the window is in the menu bar.
             # Visible tabs that own an independent timer/cache (ports, config,
             # environment, HF cache) are not rescanned on every process tick.
-            if not self._is_background_mode():
+            if not background:
                 self._refresh_visible(periodic=True)
         except Exception as exc:
             self._show_status_error(f"刷新失败：{type(exc).__name__}: {exc}")
@@ -965,33 +1110,100 @@ class MainWindow(QMainWindow):
         if self.tabs.currentWidget() is getattr(self, "process_tab", None):
             # Trigger a scan so the newly visible process tab gets fresh rows
             # with listening-port enrichment.
-            self.refresh()
+            self._request_auto_refresh()
+
+    def refresh_self_profile(self) -> None:
+        """Render the in-memory self-profile snapshot into the About tab."""
+        snapshot = get_profiler().snapshot()
+        self.self_profile_cpu.setText(f"{snapshot.cpu_percent:.1f}%")
+        self.self_profile_rss.setText(f"{snapshot.rss_mb:,.1f} MB")
+        self.self_profile_threads.setText(
+            f"{snapshot.process_threads} / {snapshot.background_threads}"
+        )
+        self.self_profile_processes.setText(str(snapshot.last_process_count))
+        self.self_profile_scan_last.setText(f"{snapshot.last_scan_ms:.1f} ms")
+        self.self_profile_scan_avg.setText(
+            f"{snapshot.avg_scan_ms:.1f} ms（{snapshot.scan_count} 次）"
+        )
+        self.self_profile_scan_p95.setText(f"{snapshot.p95_scan_ms:.1f} ms")
+        self.self_profile_sqlite.setText(
+            f"{snapshot.sqlite_writes:,} 次 / {snapshot.sqlite_ms:.1f} ms"
+        )
+        labels = {
+            "collector": "进程采集",
+            "ports": "端口查询",
+            "tracker.update": "Tracker 更新",
+            "tracker.sample": "资源采样",
+            "ui.refresh": "UI 刷新",
+            "ui.overview": "总览刷新",
+            "ui.process_tree": "进程树渲染",
+            "ui.sessions": "会话刷新",
+        }
+        if not snapshot.stages:
+            self.self_profile_stages.setText("暂无模块耗时数据")
+            return
+        parts = []
+        for stage in snapshot.stages:
+            label = labels.get(stage.name, stage.name)
+            parts.append(
+                f"{label} {stage.last_ms:.1f} / {stage.avg_ms:.1f} / "
+                f"{stage.p95_ms:.1f} ms"
+            )
+        self.self_profile_stages.setText(" · ".join(parts))
+
+    def _persist_self_profile(self) -> None:
+        try:
+            self.tracker.record_self_profile()
+        except Exception:
+            # Self-profiling must never interrupt monitoring.
+            pass
 
     def _refresh_visible(self, *, periodic: bool = False) -> None:
         # Compare widgets rather than hard-coded tab indices so reordering
         # tabs can never refresh the wrong page.
-        current = self.tabs.currentWidget()
-        if current is getattr(self, "overview_tab", None):
-            self.update_overview()
-            self.refresh_history_chart()
-        elif current is getattr(self, "process_tab", None):
-            self.render_processes()
-        elif current is getattr(self, "session_tab", None):
-            self.refresh_sessions()
-        elif periodic:
-            # Data-driven tabs above are cheap to re-render from the scan we
-            # just received. The remaining tabs do their own I/O and already
-            # run visibility-gated timers, so a process tick must not trigger
-            # another lsof / config / env / HF-cache scan.
-            return
-        elif current is getattr(self, "port_monitor", None):
-            self.port_monitor.refresh_ports(manual=False)
-        elif current is getattr(self, "config_center", None):
-            self.config_center.refresh_scan(manual=False)
-        elif current is getattr(self, "environment_center", None):
-            self.environment_center.refresh_scan(manual=False)
-        elif current is getattr(self, "hf_cache", None):
-            self.hf_cache.refresh_cache(manual=False)
+        profiler = get_profiler()
+        started = time.perf_counter()
+        try:
+            current = self.tabs.currentWidget()
+            if current is getattr(self, "overview_tab", None):
+                stage_started = time.perf_counter()
+                self.update_overview()
+                self.refresh_history_chart()
+                profiler.record_stage(
+                    "ui.overview", (time.perf_counter() - stage_started) * 1000.0
+                )
+            elif current is getattr(self, "process_tab", None):
+                stage_started = time.perf_counter()
+                self.render_processes()
+                profiler.record_stage(
+                    "ui.process_tree", (time.perf_counter() - stage_started) * 1000.0
+                )
+            elif current is getattr(self, "session_tab", None):
+                stage_started = time.perf_counter()
+                self.refresh_sessions()
+                profiler.record_stage(
+                    "ui.sessions", (time.perf_counter() - stage_started) * 1000.0
+                )
+            elif current is getattr(self, "about_tab", None):
+                self.refresh_self_profile()
+            elif periodic:
+                # Data-driven tabs above are cheap to re-render from the scan we
+                # just received. The remaining tabs do their own I/O and already
+                # run visibility-gated timers, so a process tick must not trigger
+                # another lsof / config / env / HF-cache scan.
+                return
+            elif current is getattr(self, "port_monitor", None):
+                self.port_monitor.refresh_ports(manual=False)
+            elif current is getattr(self, "config_center", None):
+                self.config_center.refresh_scan(manual=False)
+            elif current is getattr(self, "environment_center", None):
+                self.environment_center.refresh_scan(manual=False)
+            elif current is getattr(self, "hf_cache", None):
+                self.hf_cache.refresh_cache(manual=False)
+        finally:
+            profiler.record_stage(
+                "ui.refresh", (time.perf_counter() - started) * 1000.0
+            )
 
     # ----------------------------------------------------------------- overview
     def update_overview(self):
@@ -1585,6 +1797,7 @@ class MainWindow(QMainWindow):
             self._kill_process(row, force=True, include_children=True)
 
     def _show_process_detail(self, row) -> None:
+        refresh_process_row_details(row)
         child_count = len(self._descendant_pids(row.pid))
         dialog = ProcessDetailDialog(
             row,
@@ -1818,7 +2031,10 @@ class MainWindow(QMainWindow):
         self._update_refresh_timer()
         self._sync_child_activity()
         if not first:
-            self.refresh()
+            # Hidden ticks skip card/menu rebuilds; make sure the restored
+            # window immediately reflects the latest collected rows.
+            self._update_summary_and_status()
+            self._request_auto_refresh()
         self._refresh_visible()
 
     def hideEvent(self, event):
@@ -1844,7 +2060,8 @@ class MainWindow(QMainWindow):
             and self.isVisible()
             and not self._closing
         ):
-            self.refresh()
+            self._update_summary_and_status()
+            self._request_auto_refresh()
             self._refresh_visible()
 
     def _hide_to_menubar(self) -> None:
@@ -1889,6 +2106,9 @@ class MainWindow(QMainWindow):
         self._closing = True
         if hasattr(self, "timer"):
             self.timer.stop()
+        if hasattr(self, "_profile_flush_timer"):
+            self._profile_flush_timer.stop()
+        self._persist_self_profile()
         hf_cache = getattr(self, "hf_cache", None)
         if hf_cache is not None:
             try:

@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -17,6 +18,7 @@ import ai_monitor.app as app_module
 import ai_monitor.port_monitor_ui as port_ui
 import ai_monitor.tracker as tracker_module
 from ai_monitor.port_monitor import empty_snapshot
+from ai_monitor.self_profile import SelfProfileSnapshot, StageProfile
 from ai_monitor.theme import apply_theme
 
 
@@ -203,6 +205,184 @@ class MainWindowPowerTests(unittest.TestCase):
         window.refresh()
         self._wait_idle()
         self.assertEqual(calls, [False])
+
+    def test_all_tab_order_is_preserved_and_self_profile_lives_in_about(self) -> None:
+        window = self.window
+        texts = [window.tabs.tabText(i) for i in range(window.tabs.count())]
+        self.assertEqual(
+            texts,
+            [
+                "AI 总览", "进程监控", "HuggingFace 缓存", "端口监控",
+                "Agent 会话", "后台服务", "配置中心", "环境配置", "说明",
+            ],
+        )
+        for attr in (
+            "self_profile_cpu", "self_profile_rss", "self_profile_threads",
+            "self_profile_processes", "self_profile_scan_last",
+            "self_profile_scan_avg", "self_profile_scan_p95",
+            "self_profile_sqlite", "self_profile_stages",
+        ):
+            self.assertTrue(hasattr(window, attr), attr)
+
+        snapshot = SelfProfileSnapshot(
+            observed_at=time.time(),
+            cpu_percent=12.5,
+            rss_mb=64.0,
+            process_threads=7,
+            background_threads=2,
+            scan_count=4,
+            scan_error_count=1,
+            last_scan_ms=15.0,
+            avg_scan_ms=20.0,
+            p95_scan_ms=30.0,
+            last_process_count=123,
+            sqlite_writes=5,
+            sqlite_ms=2.5,
+            stages=(
+                StageProfile("collector", 4, 3.0, 4.0, 5.0),
+                StageProfile("ui.refresh", 4, 1.5, 2.0, 2.5),
+            ),
+        )
+        fake_profiler = SimpleNamespace(snapshot=lambda: snapshot)
+        with mock.patch.object(
+            app_module, "get_profiler", return_value=fake_profiler
+        ):
+            window.refresh_self_profile()
+        self.assertEqual(window.self_profile_cpu.text(), "12.5%")
+        self.assertEqual(window.self_profile_rss.text(), "64.0 MB")
+        self.assertEqual(window.self_profile_threads.text(), "7 / 2")
+        self.assertEqual(window.self_profile_processes.text(), "123")
+        self.assertEqual(window.self_profile_scan_last.text(), "15.0 ms")
+        self.assertEqual(window.self_profile_scan_avg.text(), "20.0 ms（4 次）")
+        self.assertEqual(window.self_profile_scan_p95.text(), "30.0 ms")
+        self.assertEqual(window.self_profile_sqlite.text(), "5 次 / 2.5 ms")
+        stages_text = window.self_profile_stages.text()
+        self.assertIn("进程采集 3.0 / 4.0 / 5.0 ms", stages_text)
+        self.assertIn("UI 刷新 1.5 / 2.0 / 2.5 ms", stages_text)
+
+    def test_auto_refresh_coalesces_duplicate_triggers_and_requests(self) -> None:
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        self._wait_idle()
+        calls: list[tuple[int, bool]] = []
+        window.scan_requested.connect(
+            lambda scan_id, include_ports: calls.append((scan_id, include_ports))
+        )
+
+        # A trigger right after a completed scan with the same port mode is
+        # coalesced instead of starting another background scan.
+        window._last_scan_started_at = time.monotonic()
+        window._last_scan_finished_at = time.monotonic()
+        window._request_auto_refresh()
+        window._request_auto_refresh()
+        self.app.processEvents()
+        self.assertFalse(window._scan_in_flight)
+        self.assertEqual(calls, [])
+
+        window._last_scan_started_at = 0.0
+        window._last_scan_finished_at = 0.0
+        window._request_auto_refresh()
+        window._request_auto_refresh()
+        window._request_auto_refresh()
+        self.assertFalse(window._rescan_pending)
+        self._wait_idle()
+        self.assertEqual(len(calls), 1)
+
+        # A different port-enrichment requirement during an in-flight scan
+        # queues exactly one follow-up scan.
+        window._scan_in_flight = True
+        window._rescan_pending = False
+        window._last_scan_include_ports = False
+        original_current = window.tabs.currentWidget()
+        try:
+            window.tabs.setCurrentWidget(window.process_tab)
+            self.app.processEvents()
+            # _on_tab_changed already requested the follow-up; explicit
+            # duplicate calls must not add another pending scan.
+            window._request_auto_refresh()
+            self.assertTrue(window._rescan_pending)
+        finally:
+            window._scan_in_flight = False
+            window._rescan_pending = False
+            window.tabs.setCurrentWidget(original_current)
+            self.app.processEvents()
+
+    def test_background_mode_skips_ui_rebuilds_but_keeps_tracking(self) -> None:
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        self._wait_idle()
+        window.hide()
+        self.app.processEvents()
+        self.assertTrue(window._is_background_mode())
+
+        with mock.patch.object(window, "_update_summary_and_status") as summary, \
+                mock.patch.object(window, "_refresh_visible") as refresh_visible, \
+                mock.patch.object(
+                    window.tracker, "update", wraps=window.tracker.update
+                ) as tracker_update, \
+                mock.patch.object(
+                    window.tracker,
+                    "sample_resources",
+                    wraps=window.tracker.sample_resources,
+                ) as tracker_sample:
+            window.refresh()
+            self._wait_idle()
+            tracker_update.assert_called_once()
+            tracker_sample.assert_called_once()
+            summary.assert_not_called()
+            refresh_visible.assert_not_called()
+        self.assertFalse(window._last_scan_include_ports)
+        self.assertNotEqual(window._last_updated_at, "--:--:--")
+        self.assertIsNone(window._last_error)
+
+        # Restoring the window immediately refreshes visible summaries and
+        # triggers the visible-tab path again.
+        with mock.patch.object(
+            window, "_update_summary_and_status",
+            wraps=window._update_summary_and_status,
+        ) as summary, mock.patch.object(
+            window, "_refresh_visible", wraps=window._refresh_visible
+        ) as refresh_visible:
+            window.show()
+            self.app.processEvents()
+            self._wait_idle()
+            self.assertGreaterEqual(summary.call_count, 1)
+            self.assertGreaterEqual(refresh_visible.call_count, 1)
+        self.assertEqual(
+            window.timer.interval(), app_module.DEFAULT_REFRESH_INTERVAL_MS
+        )
+
+    def test_process_detail_refreshes_slow_fields_before_dialog(self) -> None:
+        window = self.window
+        row = SimpleNamespace(pid=4242)
+        with mock.patch.object(
+            app_module, "refresh_process_row_details"
+        ) as refresh_detail, mock.patch.object(
+            app_module, "ProcessDetailDialog"
+        ) as dialog_cls:
+            window._show_process_detail(row)
+        refresh_detail.assert_called_once_with(row)
+        dialog_cls.assert_called_once()
+        dialog_cls.return_value.exec.assert_called_once()
+
+    def test_persist_self_profile_never_raises_and_cleanup_stops_timers(self) -> None:
+        window = self.window
+        self.assertTrue(window._profile_flush_timer.isActive())
+        with mock.patch.object(
+            window.tracker,
+            "record_self_profile",
+            side_effect=RuntimeError("db error"),
+        ):
+            window._persist_self_profile()
+
+        with mock.patch.object(window, "_persist_self_profile") as persist:
+            window._cleanup()
+            persist.assert_called_once_with()
+        self.assertFalse(window._profile_flush_timer.isActive())
+        self.assertFalse(window.timer.isActive())
+        self.assertFalse(window._scan_thread.isRunning())
 
 
 if __name__ == "__main__":

@@ -436,7 +436,11 @@ class MenuBarController(QObject):
         window = getattr(self, "window", None)
         if window is not None and not getattr(window, "_closing", False):
             try:
-                window.refresh()
+                request_refresh = getattr(window, "_request_auto_refresh", None)
+                if callable(request_refresh):
+                    request_refresh()
+                else:
+                    window.refresh()
             except Exception:
                 pass
         # Force-apply the latest tool list right as the menu opens.

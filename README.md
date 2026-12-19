@@ -1,4 +1,4 @@
-# AI Process Monitor v0.6.0
+# AI Process Monitor v0.7.0
 
 macOS desktop monitor for AI-related processes, process trees, listening ports, resource usage, launchd services, and durable AI Agent sessions.
 
@@ -40,6 +40,8 @@ macOS desktop monitor for AI-related processes, process trees, listening ports, 
 - **Port monitor:** lists the TCP LISTEN and local UDP sockets visible to the current user, with port, protocol, bind address, process name, PID, executable path and start time. Search by port / process / PID, filter TCP / UDP, sort by port, refresh manually or with a timer, reverse-lookup a port to find the owning process, and jump from a port to its process details or to the Process Monitor. Uses the native `lsof` with a psutil fallback, never sudo; sockets hidden by macOS permissions are reported in a note.
 - **HuggingFace Cache Monitor:** inspects the local HuggingFace Hub cache (default `~/.cache/huggingface/hub`, respecting `HF_HUB_CACHE` / `HUGGINGFACE_HUB_CACHE` / `HF_HOME`) with repository, revision, path, file list, size and incomplete-download details; supports search and type filtering and can delete a whole cached repository, a single cached file, or incomplete `.incomplete` files after explicit confirmation. Also searches public models and datasets on the HuggingFace Hub, downloads or updates a repository into the local cache with revision / allow-pattern filters, an optional session-only token, live progress and cancellation. Deletions and downloads use the standard `huggingface_hub` cache layout and never use sudo.
 - launchd user/system service listing in a structured table: each service shows **user/system level**, **已注册 / 运行中 / 已退出** state, **所属程序** (program name inferred from the service label, e.g. Typora or opencode), service name, PID, and **退出状态** (last exit status). System-level services are read with a password prompt (or the native macOS admin prompt) when needed.
+- **Monitor Self-Profile (in the About tab):** shows the monitor's own CPU, RSS, thread count, latest/average/P95 scan latency, scanned process count, SQLite write count/latency, and timings for collector, port lookup, tracker update/sample and UI rendering. Timings stay in bounded in-memory ring buffers; aggregated snapshots are persisted about every 60 seconds to an independent `self_profile_samples` table (7-day retention), never on every scan.
+- **Performance and lightweight mode:** scans read only basic fields for every process and cache slow-changing details (command line, executable, working directory) keyed by PID + start time, reusing per-UID username lookups; opening process details refreshes slow fields on demand. Tracker writes are batched and unchanged sessions/idle rows are skipped. While hidden to the menu bar or minimized, the monitor keeps basic process and Agent session tracking at a 15-second cadence but skips summary card / menu rebuilds, port lookup, charts and auxiliary tab scans, and coalesces duplicate scan triggers. Existing SQLite tables and history are retained.
 
 ### Metric reference
 
@@ -55,8 +57,8 @@ macOS desktop monitor for AI-related processes, process trees, listening ports, 
 
 Prebuilt packages are available on the [GitHub Releases](https://github.com/ZhangDaniel942/ai_process_monitor/releases/latest) page:
 
-- `AI-Process-Monitor-v0.6.0-macOS-arm64.dmg`
-- `AI-Process-Monitor-v0.6.0-macOS-arm64.zip`
+- `AI-Process-Monitor-v0.7.0-macOS-arm64.dmg`
+- `AI-Process-Monitor-v0.7.0-macOS-arm64.zip`
 
 Requirements: macOS 12 or later on Apple Silicon (arm64). The prebuilt app bundles Python, PySide6, psutil and huggingface_hub, so no terminal or virtualenv is needed at runtime.
 
@@ -84,7 +86,7 @@ The history database is retained at:
 
 `~/Library/Application Support/AIProcessMonitor/history.sqlite3`
 
-The v0.4.0 schema adds `agent_sessions` and `process_idle` using `CREATE TABLE IF NOT EXISTS`; it does not delete or replace existing tables.
+The v0.4.0 schema adds `agent_sessions` and `process_idle` using `CREATE TABLE IF NOT EXISTS`; it does not delete or replace existing tables. v0.7.0 adds an independent `self_profile_samples` table the same way, leaving existing tables, columns, indexes and history intact.
 
 ### Build a standalone macOS app
 
@@ -173,6 +175,9 @@ macOS 桌面端 AI 相关进程、进程树、监听端口、资源占用、laun
 - **HuggingFace 缓存监控：** 查看本地 HuggingFace Hub 缓存（默认 `~/.cache/huggingface/hub`，支持 `HF_HUB_CACHE` / `HUGGINGFACE_HUB_CACHE` / `HF_HOME`），展示缓存仓库、修订、路径、文件列表、占用空间、最近修改与未完成下载文件；支持搜索、仓库类型筛选，并可在明确确认后删除整个缓存仓库、单个缓存文件或 `.incomplete` 未完成下载文件。支持在线搜索 HuggingFace Hub 上的公共模型与数据集（按下载量排序），按修订版本与文件过滤规则下载 / 更新到本地缓存，显示文件与字节进度并支持取消；界面输入的访问令牌仅保留在当前会话，不会写入设置或磁盘，留空时使用 `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` 或 `hf auth login` 凭据。全程不使用 sudo。
 - 以结构化表格列出 macOS 用户级与系统级 launchd 后台服务：每项服务显示 **用户级 / 系统级**、**已注册 / 运行中 / 已退出** 状态、**所属程序**（从服务名推断，例如 Typora、opencode）、服务名、PID 与 **退出状态**（上次退出码）。系统级服务在需要时通过密码弹窗（或 macOS 原生管理员提示）读取。
 
+- **Monitor Self-Profile（位于「说明」页）：** 展示监控程序自身的 CPU、RSS、线程数、最近/平均/P95 扫描耗时、扫描进程数、SQLite 写入次数与耗时，以及采集、端口查询、Tracker 更新/采样、UI 渲染等模块耗时。耗时保存在有界内存环形缓冲中，约每 60 秒批量写入独立的 `self_profile_samples` 表（保留 7 天），不在每次扫描时落库。
+- **性能与轻量模式：** 每次扫描仅读取所有进程的基础字段，并按「PID + 启动时间」缓存命令行、可执行文件、工作目录等慢变化信息，按 UID 复用用户名解析；打开进程详情时按需刷新慢字段。Tracker 批量写入并跳过未变化的会话 / 空闲记录。窗口隐藏到菜单栏或最小化时，保留 15 秒间隔的基础进程与 Agent 会话追踪，但跳过摘要卡片 / 菜单重建、端口查询、图表与辅助页扫描，并合并重复扫描请求；已有 SQLite 数据表与历史数据保持不变。
+
 ### 指标说明
 
 | 指标 | 用途 |
@@ -187,8 +192,8 @@ macOS 桌面端 AI 相关进程、进程树、监听端口、资源占用、laun
 
 预构建安装包发布在 [GitHub Releases](https://github.com/ZhangDaniel942/ai_process_monitor/releases/latest) 页面：
 
-- `AI-Process-Monitor-v0.6.0-macOS-arm64.dmg`
-- `AI-Process-Monitor-v0.6.0-macOS-arm64.zip`
+- `AI-Process-Monitor-v0.7.0-macOS-arm64.dmg`
+- `AI-Process-Monitor-v0.7.0-macOS-arm64.zip`
 
 系统要求：macOS 12 及以上，Apple Silicon（arm64）。应用已内置 Python、PySide6、psutil 和 huggingface_hub，运行时不需要终端或虚拟环境。
 
@@ -216,7 +221,7 @@ uv run ai-monitor
 
 `~/Library/Application Support/AIProcessMonitor/history.sqlite3`
 
-v0.4.0 的数据库结构通过 `CREATE TABLE IF NOT EXISTS` 新增 `agent_sessions` 和 `process_idle` 表，不会删除或替换已有数据表。
+v0.4.0 的数据库结构通过 `CREATE TABLE IF NOT EXISTS` 新增 `agent_sessions` 和 `process_idle` 表，不会删除或替换已有数据表。v0.7.0 以相同方式新增独立的 `self_profile_samples` 表，不修改已有表结构、索引或历史数据。
 
 ### 构建独立 macOS 应用
 
