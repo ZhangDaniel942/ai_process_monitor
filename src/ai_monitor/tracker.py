@@ -17,6 +17,14 @@ class LifecycleTracker:
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(DB_PATH)
         self.db.row_factory = sqlite3.Row
+        # WAL + NORMAL avoids an fsync on every 2.5s lifecycle write while
+        # remaining crash-safe; this measurably lowers background disk wakeups.
+        try:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=NORMAL")
+            self.db.execute("PRAGMA busy_timeout=3000")
+        except sqlite3.Error:
+            pass
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS process_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -119,6 +127,16 @@ class LifecycleTracker:
         """
         now_ts = time.time()
         seen: list[tuple[int, str]] = []
+        try:
+            existing = {
+                (int(row[0]), str(row[1])): float(row[2])
+                for row in self.db.execute(
+                    "SELECT pid, started, last_active_at FROM process_idle"
+                )
+            }
+        except sqlite3.Error:
+            existing = {}
+        upserts: list[tuple[int, str, float, float]] = []
         for row in rows:
             if not row.ai_related:
                 continue
@@ -128,21 +146,19 @@ class LifecycleTracker:
             if active:
                 last_active = now_ts
             else:
-                existing = self.db.execute(
-                    "SELECT last_active_at FROM process_idle WHERE pid=? AND started=?",
-                    key,
-                ).fetchone()
-                last_active = float(existing[0]) if existing else now_ts
+                last_active = existing.get(key, now_ts)
                 if last_active > now_ts:
                     last_active = now_ts
             row.idle_seconds = 0.0 if active else max(0.0, now_ts - last_active)
-            self.db.execute("""
+            upserts.append((key[0], key[1], last_active, now_ts))
+        if upserts:
+            self.db.executemany("""
                 INSERT INTO process_idle(pid, started, last_active_at, last_seen_at)
                 VALUES(?,?,?,?)
                 ON CONFLICT(pid, started) DO UPDATE SET
                     last_active_at=excluded.last_active_at,
                     last_seen_at=excluded.last_seen_at
-            """, (key[0], key[1], last_active, now_ts))
+            """, upserts)
         if seen:
             placeholders = ",".join("(?,?)" for _ in seen)
             params: list = []

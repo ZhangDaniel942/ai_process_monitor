@@ -101,7 +101,7 @@ class PortMonitorUITests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(widget.process_ports.rowCount(), 2)
         self.assertIn("node", widget.detail_title.text())
-        self.assertEqual(widget.meta_labels["PID"].text(), "100")
+        self.assertIn("PID 100", widget.detail_subtitle.text())
 
         widget.search.setText("9999")
         self.app.processEvents()
@@ -125,6 +125,18 @@ class PortMonitorUITests(unittest.TestCase):
         widget._request_locate_process()
         self.assertEqual(captured, [200])
         self.assertEqual(located, [200])
+        widget.close()
+
+    def test_auto_timer_only_runs_while_visible(self) -> None:
+        widget = PortMonitorWidget(settings=self.settings, autostart=False)
+        widget.apply_snapshot(self.snapshot)
+        self.assertFalse(widget._timer.isActive())
+        widget.show()
+        self.app.processEvents()
+        self.assertTrue(widget._timer.isActive())
+        widget.hide()
+        self.app.processEvents()
+        self.assertFalse(widget._timer.isActive())
         widget.close()
 
     def test_process_ports_table_updates_selection(self) -> None:

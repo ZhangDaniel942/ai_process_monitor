@@ -115,6 +115,22 @@ class EnvironmentCenterUITests(unittest.TestCase):
 
         widget.close()
 
+    def test_auto_timer_only_runs_while_visible(self) -> None:
+        with mock.patch.object(ui_module, "collect_environment", return_value=self.snapshot):
+            widget = EnvironmentCenterWidget(
+                settings=self.settings,
+                project_dirs=[],
+                home=Path(self.tmp.name),
+            )
+        self.assertFalse(widget._timer.isActive())
+        widget.show()
+        self.app.processEvents()
+        self.assertTrue(widget._timer.isActive())
+        widget.hide()
+        self.app.processEvents()
+        self.assertFalse(widget._timer.isActive())
+        widget.close()
+
     def test_conflict_filter_and_project_menu(self) -> None:
         widget = self._widget()
         with mock.patch.object(ui_module, "collect_environment", return_value=self.snapshot):

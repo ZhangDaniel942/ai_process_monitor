@@ -1,0 +1,12 @@
+# package
+zip -r daniel_ai_process_monitor.zip . \
+  -x ".venv/*" \
+     "*/__pycache__/*" \
+     "*.pyc" \
+     "*.egg-info/*" \
+     ".git/*" \
+     ".idea/*" \
+     "dist/*" \
+     "build/*" \
+     ".DS_Store" \
+     "*.zip"

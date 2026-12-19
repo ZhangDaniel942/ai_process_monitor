@@ -29,6 +29,31 @@ SORT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 DOT_COLOR_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 LOGO_KEY_ROLE = int(Qt.ItemDataRole.UserRole) + 3
 
+# Wide enough to grab comfortably while still looking like a slim divider.
+SPLITTER_HANDLE_WIDTH = 10
+
+
+def configure_splitter(splitter, *, handle_width: int = SPLITTER_HANDLE_WIDTH):
+    """Make a splitter reliably draggable (wide invisible hit area + feedback).
+
+    The visible divider is painted thin by the stylesheet, but the handle's
+    hit target stays ``handle_width`` pixels wide and shows a resize cursor and
+    tooltip so users do not have to hunt for a 4px line.
+    """
+    splitter.setChildrenCollapsible(False)
+    splitter.setHandleWidth(handle_width)
+    horizontal = splitter.orientation() == Qt.Orientation.Horizontal
+    cursor = (
+        Qt.CursorShape.SplitHCursor if horizontal else Qt.CursorShape.SplitVCursor
+    )
+    tooltip = "拖动调整左右宽度" if horizontal else "拖动调整上下高度"
+    for index in range(1, splitter.count()):
+        handle = splitter.handle(index)
+        if handle is not None:
+            handle.setCursor(cursor)
+            handle.setToolTip(tooltip)
+    return splitter
+
 # Raw psutil status -> Chinese label
 PROCESS_STATUS_TEXT = {
     "running": "运行中",
@@ -67,6 +92,14 @@ PILL_STYLES = {
     # Port Monitor protocols
     "TCP": ("#1D4ED8", "#EFF6FF", "#BFDBFE"),
     "UDP": ("#6D28D9", "#F5F3FF", "#DDD6FE"),
+    # HuggingFace cache monitor repo types and states
+    "模型": ("#1D4ED8", "#EFF6FF", "#BFDBFE"),
+    "数据集": ("#6D28D9", "#F5F3FF", "#DDD6FE"),
+    "Space": ("#0D9488", "#F0FDFA", "#99F6E4"),
+    "已缓存": ("#047857", "#ECFDF5", "#A7F3D0"),
+    "未缓存": ("#475569", "#F1F5F9", "#E2E8F0"),
+    "受限": ("#B45309", "#FFFBEB", "#FDE68A"),
+    "私有": ("#B91C1C", "#FEF2F2", "#FECACA"),
     # process ownership markers
     "系统": ("#B45309", "#FFFBEB", "#FDE68A"),
     "用户": ("#475569", "#F1F5F9", "#E2E8F0"),

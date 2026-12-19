@@ -153,10 +153,15 @@ QPushButton#primaryButton {{ background: {ACCENT}; color: #FFFFFF; border: 1px s
 QPushButton#primaryButton:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; color: #FFFFFF; }}
 QPushButton#primaryButton:pressed {{ background: #1E40AF; border-color: #1E40AF; }}
 QPushButton#primaryButton:disabled {{ background: #93C5FD; border-color: #93C5FD; color: #FFFFFF; }}
+QPushButton#compactButton {{ padding: 8px 11px; font-size: 12px; }}
 QPushButton#dangerOutlineButton {{ color: #B91C1C; border: 1px solid #FCA5A5; background: {SURFACE}; }}
 QPushButton#dangerOutlineButton:hover {{ background: #FEF2F2; border-color: #F87171; color: #991B1B; }}
 QPushButton#dangerOutlineButton:pressed {{ background: #FEE2E2; }}
 QPushButton#dangerOutlineButton:disabled {{ color: #FCA5A5; border-color: #FECACA; background: {SURFACE_ALT}; }}
+QPushButton#compactDangerButton {{ color: #B91C1C; border: 1px solid #FCA5A5; background: {SURFACE}; padding: 5px 10px; font-size: 12px; }}
+QPushButton#compactDangerButton:hover {{ background: #FEF2F2; border-color: #F87171; color: #991B1B; }}
+QPushButton#compactDangerButton:pressed {{ background: #FEE2E2; }}
+QPushButton#compactDangerButton:disabled {{ color: #FCA5A5; border-color: #FECACA; background: {SURFACE_ALT}; }}
 QPushButton#dangerButton {{ background: #DC2626; color: #FFFFFF; border: 1px solid #DC2626; }}
 QPushButton#dangerButton:hover {{ background: #B91C1C; border-color: #B91C1C; color: #FFFFFF; }}
 QPushButton#dangerButton:pressed {{ background: #991B1B; border-color: #991B1B; }}
@@ -183,6 +188,18 @@ QTabBar::tab {{ background: transparent; color: {TEXT_SECONDARY}; border: 1px so
 QTabBar::tab:hover {{ color: {TEXT}; background: #E7ECF4; }}
 QTabBar::tab:selected {{ color: {ACCENT_HOVER}; background: {SURFACE}; border: 1px solid #DCE4F0; }}
 QTabBar::tab:focus {{ border-color: #B9C6D8; }}
+QTabWidget#subTabs QTabBar::tab {{ padding: 6px 15px; font-size: 12px; border-radius: 8px; }}
+QTabWidget#subTabs::pane {{ top: 5px; }}
+
+/* Splitters: 10px clickable hit area, only the center ~4px is painted.
+   (Avoid QSS margin here: Qt includes it in the handle layout size.) */
+QSplitter::handle {{ background: transparent; }}
+QSplitter::handle:horizontal {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(0,0,0,0), stop:0.29 rgba(0,0,0,0), stop:0.30 #DCE3EC, stop:0.70 #DCE3EC, stop:0.71 rgba(0,0,0,0), stop:1 rgba(0,0,0,0)); }}
+QSplitter::handle:horizontal:hover {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(0,0,0,0), stop:0.29 rgba(0,0,0,0), stop:0.30 #93C5FD, stop:0.70 #93C5FD, stop:0.71 rgba(0,0,0,0), stop:1 rgba(0,0,0,0)); }}
+QSplitter::handle:horizontal:pressed {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(0,0,0,0), stop:0.29 rgba(0,0,0,0), stop:0.30 {ACCENT}, stop:0.70 {ACCENT}, stop:0.71 rgba(0,0,0,0), stop:1 rgba(0,0,0,0)); }}
+QSplitter::handle:vertical {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(0,0,0,0), stop:0.29 rgba(0,0,0,0), stop:0.30 #DCE3EC, stop:0.70 #DCE3EC, stop:0.71 rgba(0,0,0,0), stop:1 rgba(0,0,0,0)); }}
+QSplitter::handle:vertical:hover {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(0,0,0,0), stop:0.29 rgba(0,0,0,0), stop:0.30 #93C5FD, stop:0.70 #93C5FD, stop:0.71 rgba(0,0,0,0), stop:1 rgba(0,0,0,0)); }}
+QSplitter::handle:vertical:pressed {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(0,0,0,0), stop:0.29 rgba(0,0,0,0), stop:0.30 {ACCENT}, stop:0.70 {ACCENT}, stop:0.71 rgba(0,0,0,0), stop:1 rgba(0,0,0,0)); }}
 
 /* Tables and trees */
 QTableWidget, QTreeWidget {{ background: transparent; border: none; outline: 0; alternate-background-color: #FAFBFD; color: #1E293B; font-size: 13px; selection-background-color: {ACCENT_SOFT}; selection-color: {ACCENT_HOVER}; }}
@@ -213,6 +230,10 @@ QComboBox QAbstractItemView {{ background: {SURFACE}; border: 1px solid #DCE3EC;
 QComboBox QAbstractItemView::item {{ min-height: 28px; padding: 4px 10px; border-radius: 6px; }}
 QComboBox QAbstractItemView::item:selected {{ background: {ACCENT_SOFT}; color: {ACCENT_HOVER}; }}
 QComboBox QAbstractItemView::item:hover {{ background: #F1F5F9; }}
+
+/* Progress bars */
+QProgressBar {{ background: #E2E8F0; border: none; border-radius: 4px; min-height: 8px; max-height: 8px; }}
+QProgressBar::chunk {{ background: {ACCENT}; border-radius: 4px; }}
 
 /* Text areas */
 QPlainTextEdit {{ background: #FBFCFE; border: 1px solid {BORDER}; border-radius: 10px; padding: 10px 12px; color: #1E293B; font-size: 12px; selection-background-color: #DBEAFE; selection-color: {ACCENT_HOVER}; }}

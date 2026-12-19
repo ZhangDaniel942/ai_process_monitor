@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import time
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -12,7 +13,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton,
-    QSplitter, QTableWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSplitter, QTableWidget, QVBoxLayout, QWidget,
 )
 
 from .menubar import create_settings
@@ -20,11 +21,13 @@ from .port_monitor import (
     PortEntry, PortSnapshot, collect_ports, empty_snapshot, group_by_process,
     lookup_port,
 )
-from .theme import AMBER, BLUE, GREEN, SLATE, TEXT_MUTED, VIOLET, mono_font
+from .theme import (
+    AMBER, BLUE, GREEN, SLATE, TEXT_MUTED, TEXT_SECONDARY, VIOLET, mono_font,
+)
 from .widgets import (
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, SORT_ROLE, EmptyOverlay, MetricCard,
-    PillDelegate, SortableTableItem, StyledComboBox, ToggleSwitch, make_item,
-    search_icon,
+    PillDelegate, SortableTableItem, StyledComboBox, ToggleSwitch,
+    configure_splitter, make_item, search_icon,
 )
 
 AUTO_REFRESH_KEY = "port_monitor/auto_refresh"
@@ -114,17 +117,19 @@ class PortMonitorWidget(QWidget):
         self._pending = False
         self._base_summary = ""
         self._tasks: dict[int, _PortScanTask] = {}
+        self._autostart = autostart
+        self._last_scan_at = 0.0
 
         self._build_ui()
         self._load_preferences()
         self._timer = QTimer(self)
         self._timer.setInterval(self._interval_ms)
         self._timer.timeout.connect(self._on_auto_timer)
-        self._timer.start()
-        if autostart:
-            # The tab is hidden at startup; the app explicitly refreshes when
-            # it becomes visible, so avoid spawning lsof until then.
-            QTimer.singleShot(350, self._maybe_initial_refresh)
+        # Never spawn lsof/scan while the tab is hidden or window minimized.
+        self._show_refresh_timer = QTimer(self)
+        self._show_refresh_timer.setSingleShot(True)
+        self._show_refresh_timer.setInterval(350)
+        self._show_refresh_timer.timeout.connect(self._maybe_initial_refresh)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -151,6 +156,9 @@ class PortMonitorWidget(QWidget):
             caption="UDP 本地套接字（可能包含已连接端口）",
         )
         for card in (self.card_rows, self.card_processes, self.card_tcp, self.card_udp):
+            card.setMinimumHeight(86)
+            card.layout().setContentsMargins(16, 10, 16, 9)
+            card.value.setStyleSheet("font-size: 24px;")
             cards.addWidget(card, 1)
         layout.addLayout(cards)
 
@@ -168,16 +176,26 @@ class PortMonitorWidget(QWidget):
         header.setSpacing(8)
         title = QLabel("端口与进程")
         title.setObjectName("panelTitle")
-        hint = QLabel("端口 → 进程 → 可执行文件 · 只读 · 不使用 sudo")
+        hint = QLabel("TCP LISTEN / UDP")
         hint.setObjectName("panelHint")
         header.addWidget(title)
         header.addSpacing(2)
         header.addWidget(hint)
         header.addStretch(1)
-        self.reset_btn = QPushButton("重置筛选")
-        self.reset_btn.setToolTip("清空搜索与协议筛选")
-        self.reset_btn.clicked.connect(self._reset_filters)
-        header.addWidget(self.reset_btn)
+
+        self.auto_toggle = ToggleSwitch("自动刷新")
+        self.auto_toggle.setToolTip("定时重新读取监听端口；仅在当前页面可见时执行")
+        self.auto_toggle.toggled.connect(self._on_auto_toggled)
+        header.addWidget(self.auto_toggle)
+
+        self.interval_combo = StyledComboBox()
+        for label, ms in INTERVAL_OPTIONS:
+            self.interval_combo.addItem(label, ms)
+        self.interval_combo.setMinimumWidth(78)
+        self.interval_combo.setToolTip("自动刷新间隔")
+        self.interval_combo.currentIndexChanged.connect(self._on_interval_changed)
+        header.addWidget(self.interval_combo)
+
         self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.setObjectName("primaryButton")
         self.refresh_btn.setToolTip("立即重新读取监听端口（不会使用 sudo）")
@@ -189,7 +207,7 @@ class PortMonitorWidget(QWidget):
         controls.setSpacing(8)
         self.search = QLineEdit()
         self.search.setObjectName("searchBox")
-        self.search.setPlaceholderText("输入端口号、进程名、PID 或路径…")
+        self.search.setPlaceholderText("搜索端口、进程名、PID 或路径…")
         self.search.setClearButtonEnabled(True)
         self.search.addAction(search_icon(), QLineEdit.ActionPosition.LeadingPosition)
         self.search.textChanged.connect(self._on_search_changed)
@@ -198,22 +216,15 @@ class PortMonitorWidget(QWidget):
         self.protocol_filter = StyledComboBox()
         self.protocol_filter.addItems([PROTOCOL_ALL, PROTOCOL_TCP, PROTOCOL_UDP])
         self.protocol_filter.setToolTip("按 TCP / UDP 筛选")
-        self.protocol_filter.setMinimumWidth(104)
+        self.protocol_filter.setMinimumWidth(108)
         self.protocol_filter.currentIndexChanged.connect(self._rebuild_table)
         controls.addWidget(self.protocol_filter)
 
-        self.auto_toggle = ToggleSwitch("自动刷新")
-        self.auto_toggle.setToolTip("定时重新读取监听端口；仅在当前页面可见时执行")
-        self.auto_toggle.toggled.connect(self._on_auto_toggled)
-        controls.addWidget(self.auto_toggle)
-
-        self.interval_combo = StyledComboBox()
-        for label, ms in INTERVAL_OPTIONS:
-            self.interval_combo.addItem(label, ms)
-        self.interval_combo.setMinimumWidth(84)
-        self.interval_combo.setToolTip("自动刷新间隔")
-        self.interval_combo.currentIndexChanged.connect(self._on_interval_changed)
-        controls.addWidget(self.interval_combo)
+        self.reset_btn = QPushButton("清空")
+        self.reset_btn.setObjectName("compactButton")
+        self.reset_btn.setToolTip("清空搜索与协议筛选")
+        self.reset_btn.clicked.connect(self._reset_filters)
+        controls.addWidget(self.reset_btn)
         left_layout.addLayout(controls)
 
         self.reverse_note = QLabel("")
@@ -235,7 +246,7 @@ class PortMonitorWidget(QWidget):
         self.table.setMouseTracking(True)
         self.table.setSortingEnabled(True)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(40)
+        self.table.verticalHeader().setDefaultSectionSize(38)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         header_view = self.table.horizontalHeader()
@@ -243,7 +254,7 @@ class PortMonitorWidget(QWidget):
         header_view.setSectionsClickable(True)
         header_view.setStretchLastSection(False)
         header_view.setMinimumSectionSize(48)
-        widths = {0: 66, 1: 68, 2: 146, 3: 200, 4: 70, 5: 132, 6: 160}
+        widths = {0: 76, 1: 58, 2: 108, 3: 145, 4: 58, 5: 124, 6: 140}
         for column, width in widths.items():
             header_view.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             self.table.setColumnWidth(column, width)
@@ -277,67 +288,128 @@ class PortMonitorWidget(QWidget):
         # ---- right: detail
         right = QFrame()
         right.setObjectName("panel")
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(16, 12, 16, 12)
-        right_layout.setSpacing(10)
+        right.setMinimumWidth(400)
+        right_outer = QVBoxLayout(right)
+        right_outer.setContentsMargins(0, 0, 0, 0)
+        right_outer.setSpacing(0)
 
-        title_row = QHBoxLayout()
-        title_row.setSpacing(8)
+        self.detail_scroll = QScrollArea()
+        self.detail_scroll.setWidgetResizable(True)
+        self.detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.detail_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.detail_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+        detail_content = QWidget()
+        detail_content.setObjectName("portDetailContent")
+        detail_content.setStyleSheet(
+            "QWidget#portDetailContent { background: transparent; }"
+        )
+        right_layout = QVBoxLayout(detail_content)
+        right_layout.setContentsMargins(18, 16, 18, 16)
+        right_layout.setSpacing(11)
+        self.detail_scroll.setWidget(detail_content)
+        self.detail_scroll.viewport().setAutoFillBackground(False)
+        right_outer.addWidget(self.detail_scroll)
+
+        identity = QHBoxLayout()
+        identity.setSpacing(10)
+        self.identity_avatar = QLabel("?")
+        self.identity_avatar.setFixedSize(38, 38)
+        self.identity_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.identity_avatar.setStyleSheet(
+            "background: #EFF6FF; color: #1D4ED8; border: 1px solid #DBEAFE;"
+            "border-radius: 11px; font-size: 16px; font-weight: 700;"
+        )
+        identity.addWidget(self.identity_avatar, 0, Qt.AlignmentFlag.AlignTop)
+
+        identity_text = QVBoxLayout()
+        identity_text.setSpacing(2)
         self.detail_title = QLabel("选择一个端口")
         self.detail_title.setObjectName("panelTitle")
         self.detail_title.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        self.detail_badges = QLabel("")
-        self.detail_badges.setTextFormat(Qt.TextFormat.RichText)
-        title_row.addWidget(self.detail_title)
-        title_row.addWidget(self.detail_badges)
-        title_row.addStretch(1)
-        right_layout.addLayout(title_row)
-
-        self.detail_path = QLabel("")
-        self.detail_path.setObjectName("panelHint")
-        self.detail_path.setWordWrap(True)
-        self.detail_path.setTextInteractionFlags(
+        self.detail_subtitle = QLabel("从左侧列表选择端口查看详情")
+        self.detail_subtitle.setObjectName("panelHint")
+        self.detail_subtitle.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        right_layout.addWidget(self.detail_path)
+        identity_text.addWidget(self.detail_title)
+        identity_text.addWidget(self.detail_subtitle)
+        identity.addLayout(identity_text, 1)
 
-        meta_frame = QFrame()
-        meta_frame.setObjectName("infoCard")
-        meta_grid = QGridLayout(meta_frame)
-        meta_grid.setContentsMargins(12, 9, 12, 9)
-        meta_grid.setHorizontalSpacing(12)
-        meta_grid.setVerticalSpacing(6)
+        self.detail_badges = QLabel("")
+        self.detail_badges.setTextFormat(Qt.TextFormat.RichText)
+        identity.addWidget(self.detail_badges, 0, Qt.AlignmentFlag.AlignTop)
+        right_layout.addLayout(identity)
+
+        endpoint = QFrame()
+        endpoint.setObjectName("infoCard")
+        endpoint_grid = QGridLayout(endpoint)
+        endpoint_grid.setContentsMargins(14, 10, 14, 11)
+        endpoint_grid.setHorizontalSpacing(22)
+        endpoint_grid.setVerticalSpacing(2)
         self.meta_labels: dict[str, QWidget] = {}
-        fields = ["端口 / 协议", "本地地址", "进程", "PID", "用户",
-                  "启动时间", "可执行文件"]
-        for row, name in enumerate(fields):
-            caption = QLabel(name)
-            caption.setObjectName("fieldLabel")
-            caption.setFixedWidth(82)
-            caption.setAlignment(
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+
+        def add_endpoint(column: int, row: int, key: str, caption: str,
+                         value_style: str = "") -> QWidget:
+            cap = QLabel(caption)
+            cap.setObjectName("fieldLabel")
+            value = QLabel("—")
+            value.setObjectName("fieldValue")
+            value.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
             )
-            if name == "可执行文件":
-                value: QWidget = QLineEdit()
-                value.setReadOnly(True)
-                value.setObjectName("valueBox")
-                value.setFont(mono_font(11))
-                value.setCursorPosition(0)
-            else:
-                label = QLabel("—")
-                label.setObjectName("fieldValue")
-                label.setWordWrap(True)
-                label.setTextInteractionFlags(
-                    Qt.TextInteractionFlag.TextSelectableByMouse
-                )
-                value = label
-            meta_grid.addWidget(caption, row, 0, Qt.AlignmentFlag.AlignTop)
-            meta_grid.addWidget(value, row, 1)
-            self.meta_labels[name] = value
-        meta_grid.setColumnStretch(1, 1)
-        right_layout.addWidget(meta_frame)
+            if value_style:
+                value.setStyleSheet(value_style)
+            endpoint_grid.addWidget(cap, row * 2, column)
+            endpoint_grid.addWidget(value, row * 2 + 1, column)
+            self.meta_labels[key] = value
+            return value
+
+        self.endpoint_port = add_endpoint(
+            0, 0, "端口", "端口", "font-size: 19px; font-weight: 700;"
+        )
+        self.endpoint_protocol = add_endpoint(1, 0, "协议", "协议")
+        self.endpoint_address = add_endpoint(
+            0, 1, "本地地址", "本地地址",
+            "font-family: Menlo; font-size: 11px; color: #475569;",
+        )
+        self.endpoint_started = add_endpoint(
+            1, 1, "启动时间", "启动时间",
+            "font-family: Menlo; font-size: 11px; color: #475569;",
+        )
+        endpoint_grid.setColumnStretch(0, 1)
+        endpoint_grid.setColumnStretch(1, 1)
+        right_layout.addWidget(endpoint)
+
+        path_head = QHBoxLayout()
+        path_head.setSpacing(8)
+        path_title = QLabel("可执行文件")
+        path_title.setObjectName("sectionLabel")
+        path_head.addWidget(path_title)
+        path_head.addStretch(1)
+        self.path_copy_btn = QPushButton("复制路径")
+        self.path_copy_btn.setObjectName("compactButton")
+        self.path_copy_btn.setToolTip("复制完整可执行文件路径")
+        self.path_copy_btn.clicked.connect(self._copy_path)
+        path_head.addWidget(self.path_copy_btn)
+        right_layout.addLayout(path_head)
+
+        self.path_box = QLineEdit()
+        self.path_box.setReadOnly(True)
+        self.path_box.setObjectName("valueBox")
+        self.path_box.setFont(mono_font(11))
+        self.path_box.setCursorPosition(0)
+        self.path_box.setStyleSheet(
+            "background: #F8FAFC; border: 1px solid #E8EDF5;"
+            "border-radius: 8px; padding: 7px 9px;"
+        )
+        self.meta_labels["可执行文件"] = self.path_box
+        right_layout.addWidget(self.path_box)
 
         command_title = QLabel("完整命令行")
         command_title.setObjectName("sectionLabel")
@@ -345,33 +417,51 @@ class PortMonitorWidget(QWidget):
         self.command_box = QPlainTextEdit("—")
         self.command_box.setReadOnly(True)
         self.command_box.setFont(mono_font(11))
-        self.command_box.setFixedHeight(58)
+        self.command_box.setFixedHeight(62)
         self.command_box.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         right_layout.addWidget(self.command_box)
 
         actions = QHBoxLayout()
-        actions.setSpacing(6)
+        actions.setSpacing(8)
         self.detail_btn = QPushButton("查看进程详情")
         self.detail_btn.setObjectName("primaryButton")
         self.detail_btn.setToolTip("打开现有进程监控的进程详情")
         self.detail_btn.clicked.connect(self._request_process_detail)
-        self.locate_btn = QPushButton("在进程监控中定位")
+        self.locate_btn = QPushButton("定位到进程监控")
         self.locate_btn.setToolTip("切换到进程监控并按 PID 搜索该进程")
         self.locate_btn.clicked.connect(self._request_locate_process)
-        self.folder_btn = QPushButton("打开程序目录")
+        self.folder_btn = QPushButton("打开目录")
+        self.folder_btn.setObjectName("compactButton")
         self.folder_btn.setToolTip("在 Finder 中打开可执行文件所在目录")
         self.folder_btn.clicked.connect(self._open_program_folder)
-        self.copy_btn = QPushButton("复制信息")
+        self.copy_btn = QPushButton("复制")
+        self.copy_btn.setObjectName("compactButton")
         self.copy_btn.setToolTip("复制端口、协议、进程与 PID")
         self.copy_btn.clicked.connect(self._copy_summary)
-        for button in (self.detail_btn, self.locate_btn, self.folder_btn, self.copy_btn):
-            actions.addWidget(button)
+        actions.addWidget(self.detail_btn)
+        actions.addWidget(self.locate_btn)
         actions.addStretch(1)
+        actions.addWidget(self.folder_btn)
+        actions.addWidget(self.copy_btn)
         right_layout.addLayout(actions)
 
-        ports_title = QLabel("该进程监听的其他端口")
+        ports_head = QHBoxLayout()
+        ports_head.setSpacing(8)
+        ports_title = QLabel("该进程的监听端口")
         ports_title.setObjectName("sectionLabel")
-        right_layout.addWidget(ports_title)
+        ports_head.addWidget(ports_title)
+        self.ports_count = QLabel("0")
+        self.ports_count.setStyleSheet(
+            "background: #EFF6FF; color: #1D4ED8; border: 1px solid #DBEAFE;"
+            "border-radius: 9px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
+        )
+        ports_head.addWidget(self.ports_count)
+        ports_head.addStretch(1)
+        ports_hint = QLabel("双击定位")
+        ports_hint.setObjectName("panelHint")
+        ports_head.addWidget(ports_hint)
+        right_layout.addLayout(ports_head)
+
         self.process_ports = QTableWidget(0, 3)
         self.process_ports.setHorizontalHeaderLabels(["端口", "协议", "本地地址"])
         self.process_ports.setSelectionBehavior(
@@ -396,19 +486,22 @@ class PortMonitorWidget(QWidget):
         self.process_ports.setColumnWidth(1, 76)
         self.process_ports.setItemDelegateForColumn(1, PillDelegate(self.process_ports))
         self.process_ports.cellDoubleClicked.connect(self._select_process_port)
-        right_layout.addWidget(self.process_ports, 1)
+        self.process_ports.hide()
+        right_layout.addWidget(self.process_ports)
 
         self.detail_note = QLabel("")
         self.detail_note.setObjectName("mutedNote")
         self.detail_note.setWordWrap(True)
         self.detail_note.hide()
         right_layout.addWidget(self.detail_note)
+        right_layout.addStretch(1)
 
         splitter.addWidget(left)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 0)
-        splitter.setSizes([1040, 520])
+        splitter.setSizes([1040, 460])
+        configure_splitter(splitter)
         layout.addWidget(splitter, 1)
 
     # ---------------------------------------------------------------- prefs
@@ -428,14 +521,44 @@ class PortMonitorWidget(QWidget):
         self.interval_combo.setCurrentIndex(max(0, index))
         self.interval_combo.blockSignals(False)
         self._interval_ms = int(self.interval_combo.currentData() or DEFAULT_INTERVAL_MS)
+        self.interval_combo.setEnabled(self.auto_toggle.isChecked())
+
+    def _is_active(self) -> bool:
+        return bool(self.isVisible() and not self.window().isMinimized())
+
+    def sync_activity(self) -> None:
+        if self._is_active() and self.auto_toggle.isChecked():
+            if not self._timer.isActive() or self._timer.interval() != self._interval_ms:
+                self._timer.start(self._interval_ms)
+        else:
+            self._timer.stop()
+        if self._is_active() and self._autostart:
+            if (
+                not self._show_refresh_timer.isActive()
+                and not self._in_flight
+                and (self._snapshot is None or time.monotonic() - self._last_scan_at >= 1.0)
+            ):
+                self._show_refresh_timer.start()
+        else:
+            self._show_refresh_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_activity()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.sync_activity()
 
     def _on_auto_toggled(self, checked: bool) -> None:
+        self.interval_combo.setEnabled(bool(checked))
         self._settings.setValue(AUTO_REFRESH_KEY, bool(checked))
         self._settings.sync()
         if checked:
-            self._timer.start(self._interval_ms)
-            if self.isVisible():
-                self.refresh_ports(manual=False)
+            if self._is_active():
+                self._timer.start(self._interval_ms)
+                if not self._in_flight:
+                    self.refresh_ports(manual=False)
         else:
             self._timer.stop()
 
@@ -443,15 +566,17 @@ class PortMonitorWidget(QWidget):
         self._interval_ms = int(self.interval_combo.currentData() or DEFAULT_INTERVAL_MS)
         self._settings.setValue(INTERVAL_KEY, self._interval_ms)
         self._settings.sync()
-        if self.auto_toggle.isChecked():
+        if self.auto_toggle.isChecked() and self._is_active():
             self._timer.start(self._interval_ms)
 
     def _maybe_initial_refresh(self) -> None:
-        if self.isVisible() and not self._snapshot:
+        if not self._is_active() or self._in_flight:
+            return
+        if self._snapshot is None or time.monotonic() - self._last_scan_at >= 1.0:
             self.refresh_ports(manual=False)
 
     def _on_auto_timer(self) -> None:
-        if self.isVisible() and self.auto_toggle.isChecked() and not self._in_flight:
+        if self._is_active() and self.auto_toggle.isChecked() and not self._in_flight:
             self.refresh_ports(manual=False)
 
     # ------------------------------------------------------------- scanning
@@ -460,6 +585,7 @@ class PortMonitorWidget(QWidget):
             self._pending = True
             return
         self._in_flight = True
+        self._last_scan_at = time.monotonic()
         self._request_id += 1
         request_id = self._request_id
         self.refresh_btn.setEnabled(False)
@@ -483,7 +609,8 @@ class PortMonitorWidget(QWidget):
             self.apply_snapshot(empty_snapshot("读取端口失败：返回了未知数据"))
         if self._pending:
             self._pending = False
-            self.refresh_ports(manual=False)
+            if self._is_active():
+                self.refresh_ports(manual=False)
 
     def apply_snapshot(self, snapshot: PortSnapshot) -> None:
         """Apply a scan result (also used by offscreen tests)."""
@@ -632,6 +759,7 @@ class PortMonitorWidget(QWidget):
         address_item = make_item(
             entry.address_display, sort_value=entry.address_display,
             align=ALIGN_LEFT, tooltip=entry.address_display,
+            color=TEXT_SECONDARY,
         )
         process_item = make_item(
             entry.process_name or "—", sort_value=entry.process_name.lower(),
@@ -643,16 +771,20 @@ class PortMonitorWidget(QWidget):
         process_item.setFont(process_font)
         pid_item = make_item(
             str(entry.pid) if entry.pid else "—", sort_value=entry.pid or 0,
-            align=ALIGN_RIGHT,
+            align=ALIGN_RIGHT, color=TEXT_SECONDARY,
         )
         started_item = make_item(
             _short_started(entry.started), sort_value=entry.started or "",
             align=ALIGN_LEFT, tooltip=entry.started or "启动时间不可用",
+            color=TEXT_SECONDARY,
         )
         exe_item = make_item(
             entry.exe or "—", sort_value=entry.exe or "",
             align=ALIGN_LEFT, tooltip=entry.exe or "权限不足或进程已退出",
+            color=TEXT_SECONDARY,
         )
+        for item in (address_item, pid_item, started_item, exe_item):
+            item.setFont(mono_font(11))
         exe_item.setData(Qt.ItemDataRole.UserRole, entry.key)
         self.table.setItem(row, 0, port_item)
         self.table.setItem(row, 1, protocol_item)
@@ -690,49 +822,67 @@ class PortMonitorWidget(QWidget):
 
     def _clear_detail(self) -> None:
         self.detail_title.setText("选择一个端口")
+        self.detail_subtitle.setText("从左侧列表选择端口查看详情")
+        self.identity_avatar.setText("?")
         self.detail_badges.setText("")
-        self.detail_path.setText("")
         for widget in self.meta_labels.values():
-            widget.setText("—")
+            if isinstance(widget, QLineEdit):
+                widget.clear()
+            else:
+                widget.setText("—")
         self.command_box.setPlainText("—")
         self.process_ports.setRowCount(0)
+        self.process_ports.hide()
+        self.ports_count.setText("0")
         self._process_entries = []
         self.detail_btn.setEnabled(False)
         self.locate_btn.setEnabled(False)
         self.folder_btn.setEnabled(False)
         self.copy_btn.setEnabled(False)
+        self.path_copy_btn.setEnabled(False)
         self.detail_note.hide()
+
+    def _resize_process_ports(self) -> None:
+        rows = self.process_ports.rowCount()
+        if rows <= 0:
+            self.process_ports.hide()
+            return
+        header_height = self.process_ports.horizontalHeader().sizeHint().height()
+        height = header_height + rows * 32 + 4
+        self.process_ports.setFixedHeight(min(max(height, 70), 188))
+        self.process_ports.show()
 
     # --------------------------------------------------------------- details
     def _render_detail(self, entry: PortEntry) -> None:
-        self.detail_title.setText(
-            f"{entry.process_name or '未知进程'} · 端口 {entry.port}"
-        )
-        badges = [
-            _badge(entry.protocol, PROTOCOL_COLORS.get(entry.protocol, SLATE)),
-            _badge(entry.address_display),
-        ]
+        name = entry.process_name or "未知进程"
+        self.detail_title.setText(name)
+        self.identity_avatar.setText((name[:1] or "?").upper())
+        subtitle: list[str] = []
         if entry.pid:
-            badges.append(_badge(f"PID {entry.pid}"))
-        self.detail_badges.setText(" ".join(badges))
-        self.detail_path.setText(
-            entry.exe or "未读取到可执行文件路径（可能因权限不足或进程已退出）"
-        )
+            subtitle.append(f"PID {entry.pid}")
+        if entry.username:
+            subtitle.append(entry.username)
+        self.detail_subtitle.setText(" · ".join(subtitle) or "进程信息不可用")
+
+        state = entry.state or ("本地绑定" if entry.protocol == "UDP" else "LISTEN")
+        self.detail_badges.setText(" ".join((
+            _badge(entry.protocol, PROTOCOL_COLORS.get(entry.protocol, SLATE)),
+            _badge(state),
+        )))
 
         values = {
-            "端口 / 协议": f"{entry.port} / {entry.protocol}",
+            "端口": str(entry.port),
+            "协议": entry.protocol,
             "本地地址": entry.address_display,
-            "进程": entry.process_name or "—",
-            "PID": str(entry.pid) if entry.pid else "—",
-            "用户": entry.username or "—",
             "启动时间": entry.started or "—",
-            "可执行文件": entry.exe or "—",
         }
-        for name, text in values.items():
-            widget = self.meta_labels[name]
-            _set_text(widget, text)
-            if isinstance(widget, QLineEdit):
-                widget.setCursorPosition(0)
+        for key, text in values.items():
+            _set_text(self.meta_labels[key], text)
+
+        path_text = entry.exe or "未读取到可执行文件路径（可能因权限不足或进程已退出）"
+        _set_text(self.path_box, path_text)
+        self.path_box.setCursorPosition(0)
+        self.path_copy_btn.setEnabled(bool(entry.exe))
         self.command_box.setPlainText(entry.command or "—")
 
         group = next(
@@ -747,6 +897,7 @@ class PortMonitorWidget(QWidget):
             port_cell = make_item(
                 str(item.port), sort_value=item.port, align=ALIGN_RIGHT,
             )
+            port_cell.setFont(mono_font(11))
             port_cell.setData(Qt.ItemDataRole.UserRole, item.key)
             self.process_ports.setItem(row, 0, port_cell)
             self.process_ports.setItem(
@@ -758,19 +909,19 @@ class PortMonitorWidget(QWidget):
                 row, 2,
                 make_item(item.address_display, align=ALIGN_LEFT),
             )
+        self.ports_count.setText(str(len(self._process_entries)))
+        self._resize_process_ports()
 
         notes: list[str] = []
-        if entry.pid:
-            notes.append(
-                f"该进程当前共有 {len(self._process_entries)} 个监听项；"
-                "双击下方端口可在列表中定位。"
-            )
         if not entry.exe:
             notes.append("可执行文件路径不可用：可能需要更高权限，或进程已退出。")
         if entry.protocol == "UDP":
             notes.append("UDP 没有 TCP 的 LISTEN 状态，这里展示本机绑定的 UDP 套接字。")
-        self.detail_note.setText(" ".join(notes))
-        self.detail_note.show()
+        if notes:
+            self.detail_note.setText(" ".join(notes))
+            self.detail_note.show()
+        else:
+            self.detail_note.hide()
         self.detail_btn.setEnabled(bool(entry.pid))
         self.locate_btn.setEnabled(bool(entry.pid))
         self.folder_btn.setEnabled(bool(entry.exe and Path(entry.exe).parent.is_dir()))
@@ -810,6 +961,12 @@ class PortMonitorWidget(QWidget):
         folder = Path(entry.exe).parent
         if folder.is_dir():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _copy_path(self) -> None:
+        entry = self._selected_entry()
+        if entry is None or not entry.exe:
+            return
+        QApplication.clipboard().setText(entry.exe)
 
     def _copy_summary(self) -> None:
         entry = self._selected_entry()

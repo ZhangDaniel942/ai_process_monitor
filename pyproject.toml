@@ -4,6 +4,7 @@ version = "0.6.0"
 description = "A macOS desktop monitor for AI-related processes and local services."
 requires-python = ">=3.12"
 dependencies = [
+  "huggingface_hub>=0.26.0",
   "psutil>=6.0.0",
   "PySide6>=6.7.0",
 ]

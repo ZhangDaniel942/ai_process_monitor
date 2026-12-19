@@ -21,8 +21,9 @@ import tomllib
 from dataclasses import dataclass, field
 from configparser import ConfigParser, Error as ConfigParserError
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 MAX_CONFIG_BYTES = 2 * 1024 * 1024  # read/parse limit; still listed above this
 STORE_DIR_NAME = "config_center"
@@ -291,6 +292,7 @@ class ConfigEntry:
     size: int = 0
     ctime: float = 0.0
     mtime: float = 0.0
+    mtime_ns: int = 0
     mode: int = 0
     sha256: str = ""
     binary: bool = False
@@ -540,7 +542,8 @@ def _entry_from_path(path: Path, category: str, *,
                      editable: bool = True, read_only: bool = False,
                      requires_admin: bool = False,
                      generated: bool = False, sensitive: bool = False,
-                     exists: bool = True) -> ConfigEntry:
+                     exists: bool = True,
+                     previous: ConfigEntry | None = None) -> ConfigEntry:
     sensitive = sensitive or is_sensitive_path(path)
     read_only = read_only or is_readonly_path(path)
     requires_admin = requires_admin or str(path).startswith("/etc/")
@@ -566,6 +569,7 @@ def _entry_from_path(path: Path, category: str, *,
         entry.size = st.st_size
         entry.ctime = st.st_ctime
         entry.mtime = st.st_mtime
+        entry.mtime_ns = st.st_mtime_ns
         entry.mode = stat.S_IMODE(st.st_mode)
         content, err = read_bytes_limited(path)
         if err:
@@ -575,12 +579,23 @@ def _entry_from_path(path: Path, category: str, *,
                 entry.binary = True
             else:
                 entry.content = content
-                entry.sha256 = hashlib.sha256(content).hexdigest()
+                sha = hashlib.sha256(content).hexdigest()
+                entry.sha256 = sha
                 if not entry.sensitive:
-                    # Content-level secret detection still marks files for masking
-                    hits = detect_sensitive_hits(_decode(content))
-                    if hits:
-                        entry.sensitive = True
+                    # Content-level secret detection still marks files for
+                    # masking. Reuse the previous answer when the exact bytes
+                    # are unchanged: the line-by-line regex scan was the
+                    # dominant cost of each 2s watcher tick.
+                    if (
+                        previous is not None
+                        and previous.sha256 == sha
+                        and previous.content is not None
+                    ):
+                        entry.sensitive = bool(previous.sensitive)
+                    else:
+                        hits = detect_sensitive_hits(_decode(content))
+                        if hits:
+                            entry.sensitive = True
     except OSError as exc:
         entry.error = str(exc)
         entry.exists = False
@@ -589,14 +604,15 @@ def _entry_from_path(path: Path, category: str, *,
 
 
 def _display_name(path: Path) -> str:
-    home = Path.home()
-    try:
-        rel = path.relative_to(home)
-        return str(rel)
-    except ValueError:
-        return str(path)
+    home = str(Path.home())
+    text = str(path)
+    prefix = home + os.sep
+    if text.startswith(prefix):
+        return text[len(prefix):]
+    return text
 
 
+@lru_cache(maxsize=8192)
 def _wanted_file(spec: DirSpec, name: str, rel_parts: tuple[str, ...]) -> bool:
     lower = name.lower()
     if is_swap_or_temp_file(Path(name)):
@@ -626,7 +642,11 @@ def _wanted_file(spec: DirSpec, name: str, rel_parts: tuple[str, ...]) -> bool:
     return False
 
 
-def _discover_dir(spec: DirSpec, home: Path) -> list[ConfigEntry]:
+def _discover_dir(
+    spec: DirSpec,
+    home: Path,
+    previous: Mapping[str, ConfigEntry] | None = None,
+) -> list[ConfigEntry]:
     root = home / spec.rel
     if not root.is_dir():
         return []
@@ -674,6 +694,7 @@ def _discover_dir(spec: DirSpec, home: Path) -> list[ConfigEntry]:
                     editable=spec.editable,
                     read_only=spec.read_only or root_is_sensitive,
                     generated=name.startswith(".zcompdump"),
+                    previous=previous.get(str(child)) if previous else None,
                 )
                 entries.append(entry)
             except OSError:
@@ -683,9 +704,17 @@ def _discover_dir(spec: DirSpec, home: Path) -> list[ConfigEntry]:
     return entries
 
 
-def discover_configs(home: Path | None = None) -> list[ConfigEntry]:
-    """Discover managed/read-only config files under the user's home."""
+def discover_configs(
+    home: Path | None = None,
+    previous: Mapping[str, ConfigEntry] | None = None,
+) -> list[ConfigEntry]:
+    """Discover managed/read-only config files under the user's home.
+
+    ``previous`` (optional) lets unchanged files reuse their previously
+    computed content-level sensitive classification across watcher ticks.
+    """
     home = home or Path.home()
+    previous = previous or {}
     entries: list[ConfigEntry] = []
     seen: set[str] = set()
 
@@ -704,13 +733,14 @@ def discover_configs(home: Path | None = None) -> list[ConfigEntry]:
                 read_only=spec.read_only,
                 generated=spec.generated,
                 sensitive=spec.sensitive,
+                previous=previous.get(str(path)),
             )
             if entry.path not in seen:
                 seen.add(entry.path)
                 entries.append(entry)
 
     for spec in DIR_SPECS:
-        for entry in _discover_dir(spec, home):
+        for entry in _discover_dir(spec, home, previous):
             if entry.path not in seen:
                 seen.add(entry.path)
                 entries.append(entry)
@@ -719,7 +749,10 @@ def discover_configs(home: Path | None = None) -> list[ConfigEntry]:
         p = Path(abs_path)
         if not p.exists() or not p.is_file():
             continue
-        entry = _entry_from_path(p, category, editable=True, requires_admin=True)
+        entry = _entry_from_path(
+            p, category, editable=True, requires_admin=True,
+            previous=previous.get(str(p)),
+        )
         if entry.path not in seen:
             seen.add(entry.path)
             entries.append(entry)

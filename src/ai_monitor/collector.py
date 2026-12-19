@@ -243,11 +243,6 @@ def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
                 cpu = float(proc.cpu_percent(interval=None))
             except (psutil.AccessDenied, psutil.NoSuchProcess):
                 cpu = 0.0
-            try:
-                parent = proc.parent()
-                parent_name = parent.name() if parent else ""
-            except (psutil.AccessDenied, psutil.NoSuchProcess):
-                parent_name = ""
 
             category = _classify(name, command)
             exe = info.get("exe") or ""
@@ -257,7 +252,7 @@ def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
                 command=command, cpu=cpu,
                 memory_mb=rss_mb,
                 started=started, status=str(info.get("status") or "—"),
-                ai_related=category is not None, parent_name=parent_name,
+                ai_related=category is not None, parent_name="",
                 category=category or "", exe=exe,
                 cwd=info.get("cwd") or "", username=username,
                 create_time=float(created or 0.0), vsz_mb=vsz_mb,
@@ -265,6 +260,14 @@ def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
             )
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, KeyError, ValueError):
             continue
+
+    # Resolve parent names from the snapshot we just collected. Calling
+    # ``proc.parent()`` for every process added ~40 ms per scan because it
+    # re-opens each parent process; the ppid -> name map is already here.
+    for row in all_rows.values():
+        parent = all_rows.get(row.ppid)
+        if parent is not None:
+            row.parent_name = parent.name
 
     # Build parent -> children map and find recognized roots.
     children: dict[int, list[int]] = {}
@@ -616,8 +619,13 @@ def load_system_launch_services_native() -> tuple[list[dict], str]:
     return _parse_launchctl_list(completed.stdout), ""
 
 
-def enrich_ports(rows: list[ProcessRow]) -> None:
-    ports = collect_listening_ports()
+def enrich_ports(
+    rows: list[ProcessRow],
+    ports: dict[int, list[str]] | None = None,
+) -> None:
+    """Attach listening ports to rows, optionally reusing a cached port map."""
+    if ports is None:
+        ports = collect_listening_ports()
     for row in rows:
         row.ports = ", ".join(ports.get(row.pid, []))
 

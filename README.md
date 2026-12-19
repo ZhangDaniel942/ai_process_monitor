@@ -38,6 +38,7 @@ macOS desktop monitor for AI-related processes, process trees, listening ports, 
 - **Configuration Center (macOS):** discovers important user configs (AI tools, shell, dev environment, Python, proxy and app configs) and monitors additions / modifications / deletions; supports syntax-highlighted viewing, sensitive-file redaction, in-app editing with automatic pre-save backup, version history with Diff and restore (including deleted files), backup pruning, syntax/health checks, sensitive secret detection, config relation analysis, and duplicate-config detection. Backups are stored under `~/Library/Application Support/AIProcessMonitor/config_center`.
 - **Environment Configuration Center:** reads the current Monitor process environment and scans common user-level sources (`~/.zshenv`, `~/.zprofile`, `~/.zshrc`, pip, uv, npm, Git, Conda, Docker) plus explicitly selected project `.env` files. It groups proxies, package mirrors and developer settings, shows the effective value, source and file path, and flags duplicates / conflicts. All values are masked by default when they contain API keys, tokens, passwords or URL credentials; the scan never uses sudo, reads SSH private keys, scans the whole disk, or modifies files.
 - **Port monitor:** lists the TCP LISTEN and local UDP sockets visible to the current user, with port, protocol, bind address, process name, PID, executable path and start time. Search by port / process / PID, filter TCP / UDP, sort by port, refresh manually or with a timer, reverse-lookup a port to find the owning process, and jump from a port to its process details or to the Process Monitor. Uses the native `lsof` with a psutil fallback, never sudo; sockets hidden by macOS permissions are reported in a note.
+- **HuggingFace Cache Monitor:** inspects the local HuggingFace Hub cache (default `~/.cache/huggingface/hub`, respecting `HF_HUB_CACHE` / `HUGGINGFACE_HUB_CACHE` / `HF_HOME`) with repository, revision, path, file list, size and incomplete-download details; supports search and type filtering and can delete a whole cached repository, a single cached file, or incomplete `.incomplete` files after explicit confirmation. Also searches public models and datasets on the HuggingFace Hub, downloads or updates a repository into the local cache with revision / allow-pattern filters, an optional session-only token, live progress and cancellation. Deletions and downloads use the standard `huggingface_hub` cache layout and never use sudo.
 - launchd user/system service listing in a structured table: each service shows **user/system level**, **已注册 / 运行中 / 已退出** state, **所属程序** (program name inferred from the service label, e.g. Typora or opencode), service name, PID, and **退出状态** (last exit status). System-level services are read with a password prompt (or the native macOS admin prompt) when needed.
 
 ### Metric reference
@@ -57,7 +58,7 @@ Prebuilt packages are available on the [GitHub Releases](https://github.com/Zhan
 - `AI-Process-Monitor-v0.6.0-macOS-arm64.dmg`
 - `AI-Process-Monitor-v0.6.0-macOS-arm64.zip`
 
-Requirements: macOS 12 or later on Apple Silicon (arm64). The prebuilt app bundles Python, PySide6, and psutil, so no terminal or virtualenv is needed at runtime.
+Requirements: macOS 12 or later on Apple Silicon (arm64). The prebuilt app bundles Python, PySide6, psutil and huggingface_hub, so no terminal or virtualenv is needed at runtime.
 
 1. Open the DMG and drag **AI Process Monitor.app** into **Applications** (or unzip the ZIP and move the app to Applications).
 2. Launch the app from Applications.
@@ -128,7 +129,7 @@ The app also lives in the macOS menu bar as a template status icon that adapts t
 - Idle duration starts at the first observation as idle; after a monitor restart, persisted last-active timestamps are restored for processes with the same PID + start time.
 - macOS privacy controls may prevent reading executable paths, working directories, usernames, or listening ports for some processes.
 - The chart independently scales CPU and memory to show their trends; it is not a shared physical axis.
-- The app only reads system information unless you explicitly confirm **结束进程** / **强制结束**; it never modifies launchd services and never sends network requests. Termination signals are only sent to the selected PIDs (or its process tree when chosen).
+- The app only reads system information unless you explicitly confirm **结束进程** / **强制结束**; it never modifies launchd services. Network requests are only made when you click search / download in **HuggingFace 缓存**; HuggingFace cache deletion and termination signals only happen after explicit confirmation. HuggingFace tokens entered in the UI are kept in memory for the current session only and are never persisted to settings; if left blank, `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` or `hf auth login` credentials are used.
 
 ### Development
 
@@ -169,6 +170,7 @@ macOS 桌面端 AI 相关进程、进程树、监听端口、资源占用、laun
 - **配置中心（macOS Configuration Center）：** 自动发现用户目录下重要配置（AI 工具、Shell、开发环境、Python、代理、应用程序配置）及常用系统配置（如 `/etc/hosts`、`/etc/paths`、`/etc/shells`、`/etc/ssh/ssh_config`、`/etc/zshrc`、`/etc/pf.conf`、`/etc/resolv.conf` 等），自动监控新增 / 修改 / 删除；列表按目录层级折叠展示，显示配置名称、所属工具 Logo、所属工具、类型、目录、状态、问题数、备份与最近修改，支持搜索、统一风格的下拉筛选（分类 / 工具 / 类型 / 状态）、多选与复选框批量备份、文件夹级全选、打开所在文件夹；支持语法高亮查看、脱敏敏感文件、内置编辑并保存前自动备份、系统配置文件（`/etc` 等）输入管理员密码后写入与恢复（支持直接密码框或 macOS 系统密码提示）、历史版本 Diff 与单文件 / 已删除文件恢复、备份清理、配置语法与健康检查、敏感信息识别、配置关联关系与重复配置识别。备份默认存放在 `~/Library/Application Support/AIProcessMonitor/config_center`。
 - **环境配置中心（Environment Configuration Center）：** 读取当前 Monitor 进程的环境变量，并扫描 `~/.zshenv`、`~/.zprofile`、`~/.zshrc`、pip、uv、npm、Git、Conda、Docker 等常见用户级配置，以及你明确添加的项目 `.env` / `.env.local`。按代理、镜像源、开发工具、其他分类展示配置项，给出当前生效值、来源、配置文件路径、用途以及重复 / 冲突提示；支持单独筛选、搜索，点击查看来源明细，并可直接打开配置文件或所在目录。API Key、Token、密码及含凭据的地址默认脱敏，可在详情中确认后临时显示。全程只读：不使用 sudo、不读取 SSH 私钥、不扫描整个磁盘、不修改任何文件。
 - **端口监控（Port Monitor）：** 列出当前用户可见的 TCP LISTEN 与 UDP 本地套接字，展示端口号、协议、监听地址、进程名、PID、完整可执行文件路径和启动时间；支持按端口 / 进程 / PID 搜索、TCP / UDP 筛选、按端口排序、手动或定时刷新，可输入端口反向查询占用进程，并可从端口直接打开进程详情或跳转到进程监控。优先使用系统原生 `lsof`，不可用时回退 psutil，全程不使用 sudo；因权限被 macOS 隐藏的系统 / 其他用户端口会给出明确提示。
+- **HuggingFace 缓存监控：** 查看本地 HuggingFace Hub 缓存（默认 `~/.cache/huggingface/hub`，支持 `HF_HUB_CACHE` / `HUGGINGFACE_HUB_CACHE` / `HF_HOME`），展示缓存仓库、修订、路径、文件列表、占用空间、最近修改与未完成下载文件；支持搜索、仓库类型筛选，并可在明确确认后删除整个缓存仓库、单个缓存文件或 `.incomplete` 未完成下载文件。支持在线搜索 HuggingFace Hub 上的公共模型与数据集（按下载量排序），按修订版本与文件过滤规则下载 / 更新到本地缓存，显示文件与字节进度并支持取消；界面输入的访问令牌仅保留在当前会话，不会写入设置或磁盘，留空时使用 `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` 或 `hf auth login` 凭据。全程不使用 sudo。
 - 以结构化表格列出 macOS 用户级与系统级 launchd 后台服务：每项服务显示 **用户级 / 系统级**、**已注册 / 运行中 / 已退出** 状态、**所属程序**（从服务名推断，例如 Typora、opencode）、服务名、PID 与 **退出状态**（上次退出码）。系统级服务在需要时通过密码弹窗（或 macOS 原生管理员提示）读取。
 
 ### 指标说明
@@ -188,7 +190,7 @@ macOS 桌面端 AI 相关进程、进程树、监听端口、资源占用、laun
 - `AI-Process-Monitor-v0.6.0-macOS-arm64.dmg`
 - `AI-Process-Monitor-v0.6.0-macOS-arm64.zip`
 
-系统要求：macOS 12 及以上，Apple Silicon（arm64）。应用已内置 Python、PySide6 和 psutil，运行时不需要终端或虚拟环境。
+系统要求：macOS 12 及以上，Apple Silicon（arm64）。应用已内置 Python、PySide6、psutil 和 huggingface_hub，运行时不需要终端或虚拟环境。
 
 1. 打开 DMG，将 **AI Process Monitor.app** 拖入 **Applications**（或解压 ZIP 后把应用移到 Applications）。
 2. 从 Applications 启动应用。
@@ -259,7 +261,7 @@ cp -R "dist/AI Process Monitor.app" /Applications/
 - 空闲时长从首次观察到空闲开始累计；监控程序重启后，相同「PID + 启动时间」的进程会恢复已持久化的最后活跃时间。
 - macOS 隐私权限可能限制读取部分进程的可执行文件路径、工作目录、用户名或监听端口。
 - 图表中 CPU 与内存各自独立缩放以展示趋势，并非共享同一物理纵轴。
-- 除明确确认 **结束进程** / **强制结束** 外，应用只读取系统信息，不会修改 launchd 服务，也不会发起任何网络请求；结束信号仅发送给所选 PID（或选择结束进程树时包含其子进程）。
+- 除明确确认 **结束进程** / **强制结束** 外，应用只读取本机信息，不会修改 launchd 服务；仅在「HuggingFace 缓存」页点击搜索 / 下载时才会访问网络。删除 HuggingFace 本地缓存与发送结束信号均只在明确确认后执行。界面中输入的 HuggingFace 访问令牌仅保留在当前会话内存中，不会写入设置或磁盘；留空时使用 `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` 或 `hf auth login` 凭据。
 
 ### 开发
 

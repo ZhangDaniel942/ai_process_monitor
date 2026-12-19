@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import sys
+import time
 from datetime import datetime
 
 from PySide6.QtCore import (
-    QObject, QRunnable, QSize, Qt, QThread, QThreadPool, QTimer, Signal, Slot,
+    QEvent, QObject, QRunnable, QSize, Qt, QThread, QThreadPool, QTimer, Signal,
+    Slot,
 )
 from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -17,12 +19,13 @@ from PySide6.QtWidgets import (
 from .accessibility import install_safe_item_view_accessibility
 from .chart import HistoryChart
 from .collector import (
-    collect_launch_services, collect_process_row, collect_processes, enrich_ports,
-    load_system_launch_services, load_system_launch_services_native,
-    terminate_process,
+    collect_launch_services, collect_listening_ports, collect_process_row,
+    collect_processes, enrich_ports, load_system_launch_services,
+    load_system_launch_services_native, terminate_process,
 )
 from .config_center_ui import ConfigCenterWidget
 from .environment_center_ui import EnvironmentCenterWidget
+from .hf_cache_ui import HFCacheMonitorWidget
 from .port_monitor_ui import PortMonitorWidget
 from .dialogs import (
     KillBatchConfirmDialog, KillConfirmDialog, PasswordDialog,
@@ -46,6 +49,9 @@ from .widgets import (
 
 REFRESH_INTERVAL_KEY = "monitor/refresh_interval_ms"
 DEFAULT_REFRESH_INTERVAL_MS = 2500
+# While hidden to the menu bar / minimized, scan far less often so the app
+# does not keep waking the CPU for a window nobody is looking at.
+BACKGROUND_REFRESH_INTERVAL_MS = 15000
 SEARCH_DEBOUNCE_MS = 200
 PROCESS_ROW_HEIGHT = 40
 REFRESH_INTERVAL_OPTIONS = (
@@ -68,11 +74,31 @@ class ScanWorker(QObject):
     finished = Signal(int, object)
     failed = Signal(int, str)
 
-    @Slot(int)
-    def scan(self, scan_id: int) -> None:
+    # Reuse the lsof port map briefly between process scans; listening ports
+    # change far less often than CPU/memory and lsof is the expensive part.
+    PORT_CACHE_TTL_SECONDS = 10.0
+
+    def __init__(self):
+        super().__init__()
+        self._port_cache: dict[int, list[str]] | None = None
+        self._port_cache_at = 0.0
+
+    def _cached_ports(self) -> dict[int, list[str]]:
+        now = time.monotonic()
+        if (
+            self._port_cache is None
+            or now - self._port_cache_at >= self.PORT_CACHE_TTL_SECONDS
+        ):
+            self._port_cache = collect_listening_ports()
+            self._port_cache_at = now
+        return self._port_cache
+
+    @Slot(int, bool)
+    def scan(self, scan_id: int, include_ports: bool = True) -> None:
         try:
             rows = collect_processes(ai_only=False)
-            enrich_ports(rows)
+            if include_ports:
+                enrich_ports(rows, self._cached_ports())
         except Exception as exc:  # keep the UI alive if a scan fails
             self.failed.emit(scan_id, f"{type(exc).__name__}: {exc}")
             return
@@ -125,7 +151,7 @@ class SystemLaunchTask(QRunnable):
 
 
 class MainWindow(QMainWindow):
-    scan_requested = Signal(int)
+    scan_requested = Signal(int, bool)
 
     def __init__(self):
         super().__init__()
@@ -154,6 +180,8 @@ class MainWindow(QMainWindow):
         self._last_error: str | None = None
         self._cleaned_up = False
         self._checked_pids: set[int] = set()
+        self._shown_once = False
+        self._was_minimized = False
 
         central = QWidget()
         central.setObjectName("centralRoot")
@@ -162,7 +190,6 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(12)
         root.addLayout(self._build_header())
-        root.addLayout(self._build_toolbar())
 
         # Debounced search: rebuilding a full process tree on every keystroke
         # (especially with "AI only" off) blocks the UI thread, so coalesce
@@ -177,6 +204,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.tabs, 1)
         self._build_overview_tab()
         self._build_process_tab()
+        self._build_hf_cache_tab()
         self._build_port_tab()
         self._build_session_tab()
         self._build_launch_tab()
@@ -218,7 +246,10 @@ class MainWindow(QMainWindow):
         self.tabs.setFocus()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start(self._refresh_interval_ms)
+        self._update_refresh_timer()
+        # The window is still hidden here, so this initial scan stays cheap
+        # (no lsof pass / no UI rebuilds). Opening the process tab triggers a
+        # scan with port enrichment through _on_tab_changed.
         self.refresh()
         self.refresh_launchctl()
 
@@ -234,7 +265,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ layout
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
-        header.setSpacing(12)
+        header.setSpacing(10)
         header.addWidget(BrandMark(40))
         titles = QVBoxLayout()
         titles.setSpacing(1)
@@ -246,6 +277,16 @@ class MainWindow(QMainWindow):
         titles.addWidget(subtitle)
         header.addLayout(titles)
         header.addStretch(1)
+
+        # The header is reserved for window-wide actions only.  Data and
+        # refresh controls belong to the tab that owns them, so switching
+        # tabs never moves the tab bar itself.
+        self.hide_btn = QPushButton("隐藏到菜单栏")
+        self.hide_btn.setObjectName("compactButton")
+        self.hide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide_btn.setToolTip("隐藏主窗口并驻留菜单栏，监控继续在后台运行（⌘W）")
+        self.hide_btn.clicked.connect(self._hide_to_menubar)
+        header.addWidget(self.hide_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         pill = QFrame()
         pill.setObjectName("statusPill")
@@ -261,62 +302,6 @@ class MainWindow(QMainWindow):
         pill_layout.addWidget(self.status_label)
         header.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
         return header
-
-    def _build_toolbar(self) -> QHBoxLayout:
-        bar = QHBoxLayout()
-        bar.setSpacing(12)
-        self.ai_only = ToggleSwitch("仅显示 AI 相关进程")
-        self.ai_only.setChecked(True)
-        self.ai_only.setToolTip("关闭后会在进程树中显示系统内所有进程")
-        self.ai_only.toggled.connect(self._on_ai_only_toggled)
-        bar.addWidget(self.ai_only)
-        bar.addStretch(1)
-
-        interval_label = QLabel("刷新间隔")
-        interval_label.setObjectName("toolbarLabel")
-        bar.addWidget(interval_label)
-        self.refresh_interval = StyledComboBox()
-        for label, ms in REFRESH_INTERVAL_OPTIONS:
-            self.refresh_interval.addItem(label, ms)
-        current_index = self.refresh_interval.findData(self._refresh_interval_ms)
-        if current_index >= 0:
-            self.refresh_interval.setCurrentIndex(current_index)
-        self.refresh_interval.setMinimumWidth(92)
-        self.refresh_interval.setToolTip("设置自动刷新间隔，选择后立即生效并自动保存")
-        self.refresh_interval.currentIndexChanged.connect(self._on_refresh_interval_changed)
-        bar.addWidget(self.refresh_interval)
-
-        self.clear_check_btn = QPushButton("清除勾选")
-        self.clear_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.clear_check_btn.setEnabled(False)
-        self.clear_check_btn.setToolTip("取消所有已勾选（准备结束）的进程")
-        self.clear_check_btn.clicked.connect(self._clear_checked)
-        bar.addWidget(self.clear_check_btn)
-
-        self.kill_btn = QPushButton("结束勾选进程")
-        self.kill_btn.setObjectName("dangerOutlineButton")
-        self.kill_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.kill_btn.setEnabled(False)
-        self.kill_btn.setToolTip(
-            "结束「进程监控」中已勾选的进程（勾选多行可批量结束，发送 SIGTERM，Delete 快捷键）；"
-            "未勾选时会结束当前选中的进程；右键可选择强制结束或结束进程树"
-        )
-        self.kill_btn.clicked.connect(self._kill_selected_process)
-        bar.addWidget(self.kill_btn)
-
-        self.hide_btn = QPushButton("隐藏到菜单栏")
-        self.hide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.hide_btn.setToolTip("隐藏主窗口并驻留菜单栏，监控继续在后台运行（⌘W）")
-        self.hide_btn.clicked.connect(self._hide_to_menubar)
-        bar.addWidget(self.hide_btn)
-
-        self.refresh_btn = QPushButton("立即刷新")
-        self.refresh_btn.setObjectName("primaryButton")
-        self.refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.refresh_btn.setToolTip("立即重新采集进程信息（⌘R 或 F5）")
-        self.refresh_btn.clicked.connect(self.refresh)
-        bar.addWidget(self.refresh_btn)
-        return bar
 
     def _build_overview_tab(self):
         tab = QWidget()
@@ -412,6 +397,7 @@ class MainWindow(QMainWindow):
         self.history_note.setObjectName("mutedNote")
         cp_layout.addWidget(self.history_note)
         layout.addWidget(chart_panel, 1)
+        self.overview_tab = tab
         self.tabs.addTab(tab, "AI 总览")
 
     @staticmethod
@@ -463,12 +449,44 @@ class MainWindow(QMainWindow):
         bar.setSpacing(8)
         title = QLabel("进程列表")
         title.setObjectName("panelTitle")
-        hint = QLabel("搜索仅作用于进程监控 · 支持进程名、命令、PID、端口、分类")
+        hint = QLabel("支持名称、命令、PID、端口、分类")
         hint.setObjectName("panelHint")
         bar.addWidget(title)
         bar.addSpacing(4)
         bar.addWidget(hint)
         bar.addStretch(1)
+
+        self.refresh_interval_label = QLabel("刷新间隔")
+        self.refresh_interval_label.setObjectName("toolbarLabel")
+        bar.addWidget(self.refresh_interval_label)
+        self.refresh_interval = StyledComboBox()
+        for label, ms in REFRESH_INTERVAL_OPTIONS:
+            self.refresh_interval.addItem(label, ms)
+        current_index = self.refresh_interval.findData(self._refresh_interval_ms)
+        if current_index >= 0:
+            self.refresh_interval.setCurrentIndex(current_index)
+        self.refresh_interval.setMinimumWidth(92)
+        self.refresh_interval.setToolTip("设置自动刷新间隔，选择后立即生效并自动保存")
+        self.refresh_interval.currentIndexChanged.connect(self._on_refresh_interval_changed)
+        bar.addWidget(self.refresh_interval)
+
+        self.refresh_btn = QPushButton("立即刷新")
+        self.refresh_btn.setObjectName("primaryButton")
+        self.refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.refresh_btn.setToolTip("立即重新采集进程信息（⌘R 或 F5）")
+        self.refresh_btn.clicked.connect(self.refresh)
+        bar.addWidget(self.refresh_btn)
+        panel_layout.addLayout(bar)
+
+        filters = QHBoxLayout()
+        filters.setSpacing(8)
+        self.ai_only = ToggleSwitch("仅显示 AI 相关进程")
+        self.ai_only.setChecked(True)
+        self.ai_only.setToolTip("关闭后会在进程树中显示系统内所有进程")
+        self.ai_only.toggled.connect(self._on_ai_only_toggled)
+        filters.addWidget(self.ai_only)
+        filters.addSpacing(8)
+
         self.search = QLineEdit()
         self.search.setObjectName("searchBox")
         self.search.setPlaceholderText("搜索进程名、命令、PID、端口、分类…")
@@ -477,8 +495,27 @@ class MainWindow(QMainWindow):
         self.search.setMinimumWidth(240)
         self.search.setMaximumWidth(340)
         self.search.textChanged.connect(self._on_search_changed)
-        bar.addWidget(self.search)
-        panel_layout.addLayout(bar)
+        filters.addWidget(self.search)
+        filters.addStretch(1)
+
+        self.clear_check_btn = QPushButton("清除勾选")
+        self.clear_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_check_btn.setEnabled(False)
+        self.clear_check_btn.setToolTip("取消所有已勾选（准备结束）的进程")
+        self.clear_check_btn.clicked.connect(self._clear_checked)
+        filters.addWidget(self.clear_check_btn)
+
+        self.kill_btn = QPushButton("结束勾选进程")
+        self.kill_btn.setObjectName("dangerOutlineButton")
+        self.kill_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.kill_btn.setEnabled(False)
+        self.kill_btn.setToolTip(
+            "结束「进程监控」中已勾选的进程（勾选多行可批量结束，发送 SIGTERM，Delete 快捷键）；"
+            "未勾选时会结束当前选中的进程；右键可选择强制结束或结束进程树"
+        )
+        self.kill_btn.clicked.connect(self._kill_selected_process)
+        filters.addWidget(self.kill_btn)
+        panel_layout.addLayout(filters)
 
         self.tree = QTreeWidget()
         self.tree.setColumnCount(15)
@@ -538,6 +575,7 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(self.tree)
         self.process_empty = EmptyOverlay(self.tree.viewport(), "没有符合条件的进程")
         layout.addWidget(panel, 1)
+        self.process_tab = tab
         self.tabs.addTab(tab, "进程监控")
 
     def _build_port_tab(self):
@@ -618,6 +656,7 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(self.session_note)
         layout.addWidget(panel, 1)
         self.session_empty = EmptyOverlay(self.session_table.viewport(), "当前筛选条件下没有会话记录")
+        self.session_tab = tab
         self.tabs.addTab(tab, "Agent 会话")
 
     def _build_launch_tab(self):
@@ -699,6 +738,10 @@ class MainWindow(QMainWindow):
         self.environment_center = EnvironmentCenterWidget()
         self.tabs.addTab(self.environment_center, "环境配置")
 
+    def _build_hf_cache_tab(self):
+        self.hf_cache = HFCacheMonitorWidget()
+        self.tabs.addTab(self.hf_cache, "HuggingFace 缓存")
+
     def _build_about_tab(self):
         tab = QWidget()
         outer = QVBoxLayout(tab)
@@ -742,6 +785,7 @@ class MainWindow(QMainWindow):
             ("结束进程", "支持对多个勾选进程批量结束（一次确认）；支持发送 SIGTERM 或 SIGKILL 结束进程，操作前会再次确认，系统进程会额外警示；受 macOS 权限限制，部分系统进程无法结束。"),
             ("配置中心", "自动发现并监控用户目录下的重要配置文件，支持查看、语法高亮、内置编辑、修改前自动备份、历史版本恢复、敏感信息脱敏、配置关联与异常 / 失效 / 重复配置分析。"),
             ("环境配置中心", "集中查看当前进程环境变量、代理、包镜像源与开发工具配置；扫描 Shell、pip、uv、npm、Git、Conda、Docker 等常见配置文件，标注生效状态、来源、重复与冲突，敏感信息默认脱敏，并支持打开配置文件 / 所在目录。"),
+            ("HuggingFace 缓存", "查看本地 HuggingFace Hub 缓存仓库、修订、文件与占用空间，支持搜索、按仓库 / 文件删除缓存及清理未完成下载；可在线搜索模型与数据集并下载 / 更新到本地缓存，显示进度并支持取消，不会自动使用 sudo。"),
         ]
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -780,8 +824,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(code)
 
         safety = QLabel(
-            "默认只读取系统信息，不会修改 launchd 服务或发送任何网络请求；"
-            "仅当你明确确认「结束进程」时，才会向所选进程发送 SIGTERM / SIGKILL 信号。"
+            "默认只读取本机信息，不会修改 launchd 服务；仅在点击 HuggingFace "
+            "搜索 / 下载时访问网络。只有在你明确确认后，才会删除 HuggingFace "
+            "本地缓存，或向所选进程发送 SIGTERM / SIGKILL 信号。"
         )
         safety.setObjectName("infoText")
         safety.setWordWrap(True)
@@ -792,8 +837,8 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- refreshing
     def _focus_search(self) -> None:
-        if self.tabs.currentIndex() != 1:
-            self.tabs.setCurrentIndex(1)
+        if self.tabs.currentWidget() is not self.process_tab:
+            self.tabs.setCurrentWidget(self.process_tab)
         self.search.setFocus()
         self.search.selectAll()
 
@@ -806,10 +851,10 @@ class MainWindow(QMainWindow):
     def _apply_search(self) -> None:
         if not hasattr(self, "tree"):
             return
-        if self.tabs.currentIndex() == 1:
+        if self.tabs.currentWidget() is self.process_tab:
             self.render_processes()
 
-    def refresh(self, *_):
+    def refresh(self, *_args):
         """Request a fresh background scan (timer, button and shortcuts)."""
         if self._closing:
             return
@@ -819,7 +864,13 @@ class MainWindow(QMainWindow):
         self._scan_in_flight = True
         self._rescan_pending = False
         self._scan_id += 1
-        self.scan_requested.emit(self._scan_id)
+        # Ports are only shown on the process tab; skip the lsof pass when
+        # another tab is visible (and always while hidden/minimized).
+        include_ports = bool(
+            not self._is_background_mode()
+            and self.tabs.currentWidget() is getattr(self, "process_tab", None)
+        )
+        self.scan_requested.emit(self._scan_id, include_ports)
 
     def _on_scan_finished(self, scan_id: int, rows) -> None:
         if scan_id != self._scan_id or self._closing:
@@ -832,7 +883,11 @@ class MainWindow(QMainWindow):
             checked = self.ai_only.isChecked()
             self.last_rows = [r for r in self.all_rows if r.ai_related] if checked else list(self.all_rows)
             self._update_summary_and_status(stamp=True)
-            self._refresh_visible()
+            # Do not rebuild hidden tabs while the window is in the menu bar.
+            # Visible tabs that own an independent timer/cache (ports, config,
+            # environment, HF cache) are not rescanned on every process tick.
+            if not self._is_background_mode():
+                self._refresh_visible(periodic=True)
         except Exception as exc:
             self._show_status_error(f"刷新失败：{type(exc).__name__}: {exc}")
         finally:
@@ -892,8 +947,7 @@ class MainWindow(QMainWindow):
         self._refresh_interval_ms = ms
         self._settings.setValue(REFRESH_INTERVAL_KEY, ms)
         self._settings.sync()
-        if self.timer.isActive():
-            self.timer.start(ms)
+        self._update_refresh_timer()
         self._update_summary_and_status()
 
     def _on_ai_only_toggled(self, checked: bool) -> None:
@@ -901,29 +955,43 @@ class MainWindow(QMainWindow):
             return
         self.last_rows = [r for r in self.all_rows if r.ai_related] if checked else list(self.all_rows)
         self._update_summary_and_status()
-        if self.tabs.currentIndex() == 1:
+        if self.tabs.currentWidget() is self.process_tab:
             self.render_processes()
 
     def _on_tab_changed(self, *_args) -> None:
-        if self._closing:
+        if self._closing or self._is_background_mode():
             return
         self._refresh_visible()
+        if self.tabs.currentWidget() is getattr(self, "process_tab", None):
+            # Trigger a scan so the newly visible process tab gets fresh rows
+            # with listening-port enrichment.
+            self.refresh()
 
-    def _refresh_visible(self) -> None:
-        index = self.tabs.currentIndex()
-        if index == 0:
+    def _refresh_visible(self, *, periodic: bool = False) -> None:
+        # Compare widgets rather than hard-coded tab indices so reordering
+        # tabs can never refresh the wrong page.
+        current = self.tabs.currentWidget()
+        if current is getattr(self, "overview_tab", None):
             self.update_overview()
             self.refresh_history_chart()
-        elif index == 1:
+        elif current is getattr(self, "process_tab", None):
             self.render_processes()
-        elif index == 2 and hasattr(self, "port_monitor"):
-            self.port_monitor.refresh_ports(manual=False)
-        elif index == 3:
+        elif current is getattr(self, "session_tab", None):
             self.refresh_sessions()
-        elif index == 5 and hasattr(self, "config_center"):
+        elif periodic:
+            # Data-driven tabs above are cheap to re-render from the scan we
+            # just received. The remaining tabs do their own I/O and already
+            # run visibility-gated timers, so a process tick must not trigger
+            # another lsof / config / env / HF-cache scan.
+            return
+        elif current is getattr(self, "port_monitor", None):
+            self.port_monitor.refresh_ports(manual=False)
+        elif current is getattr(self, "config_center", None):
             self.config_center.refresh_scan(manual=False)
-        elif index == 6 and hasattr(self, "environment_center"):
+        elif current is getattr(self, "environment_center", None):
             self.environment_center.refresh_scan(manual=False)
+        elif current is getattr(self, "hf_cache", None):
+            self.hf_cache.refresh_cache(manual=False)
 
     # ----------------------------------------------------------------- overview
     def update_overview(self):
@@ -1567,7 +1635,7 @@ class MainWindow(QMainWindow):
         if self.ai_only.isChecked():
             self.ai_only.setChecked(False)
         self.search.setText(str(pid))
-        self.tabs.setCurrentIndex(1)
+        self.tabs.setCurrentWidget(self.process_tab)
         self.refresh()
 
     def open_tool_in_process_tab(self, row, column):
@@ -1576,7 +1644,7 @@ class MainWindow(QMainWindow):
             return
         name = name_item.text()
         self.search.setText(name)
-        self.tabs.setCurrentIndex(1)
+        self.tabs.setCurrentWidget(self.process_tab)
 
     # ------------------------------------------------------------------ launchd
     @staticmethod
@@ -1715,6 +1783,70 @@ class MainWindow(QMainWindow):
         self._render_launch_table()
 
     # ------------------------------------------------------------ window / tray
+    def _is_background_mode(self) -> bool:
+        """True when the window is hidden to the menu bar or minimized."""
+        return self.isMinimized() or not self.isVisible()
+
+    def _effective_refresh_interval(self) -> int:
+        if self._is_background_mode():
+            return max(self._refresh_interval_ms, BACKGROUND_REFRESH_INTERVAL_MS)
+        return self._refresh_interval_ms
+
+    def _update_refresh_timer(self) -> None:
+        timer = getattr(self, "timer", None)
+        if timer is None:
+            return
+        if self._closing or self._paused:
+            timer.stop()
+            return
+        interval = self._effective_refresh_interval()
+        if not timer.isActive() or timer.interval() != interval:
+            timer.start(interval)
+
+    def _sync_child_activity(self) -> None:
+        for attr in ("port_monitor", "config_center", "environment_center", "hf_cache"):
+            widget = getattr(self, attr, None)
+            sync = getattr(widget, "sync_activity", None)
+            if callable(sync):
+                sync()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        first = not self._shown_once
+        self._shown_once = True
+        self._was_minimized = self.isMinimized()
+        self._update_refresh_timer()
+        self._sync_child_activity()
+        if not first:
+            self.refresh()
+        self._refresh_visible()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._was_minimized = self.isMinimized()
+        self._update_refresh_timer()
+        self._sync_child_activity()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() != QEvent.Type.WindowStateChange:
+            return
+        if not hasattr(self, "timer"):
+            return
+        minimized = self.isMinimized()
+        was_minimized = getattr(self, "_was_minimized", False)
+        self._was_minimized = minimized
+        self._update_refresh_timer()
+        self._sync_child_activity()
+        if (
+            was_minimized
+            and not minimized
+            and self.isVisible()
+            and not self._closing
+        ):
+            self.refresh()
+            self._refresh_visible()
+
     def _hide_to_menubar(self) -> None:
         menubar = getattr(self, "menubar", None)
         if menubar is not None and menubar.is_tray_available():
@@ -1737,8 +1869,7 @@ class MainWindow(QMainWindow):
         self._paused = not enabled
         if not self._closing:
             if enabled:
-                if not self.timer.isActive():
-                    self.timer.start(self._refresh_interval_ms)
+                self._update_refresh_timer()
             else:
                 self.timer.stop()
         self._update_summary_and_status()
@@ -1758,6 +1889,12 @@ class MainWindow(QMainWindow):
         self._closing = True
         if hasattr(self, "timer"):
             self.timer.stop()
+        hf_cache = getattr(self, "hf_cache", None)
+        if hf_cache is not None:
+            try:
+                hf_cache.shutdown()
+            except Exception:
+                pass
         menubar = getattr(self, "menubar", None)
         if menubar is not None:
             menubar.hide()

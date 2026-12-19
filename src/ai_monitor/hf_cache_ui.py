@@ -1,0 +1,2772 @@
+"""HuggingFace Cache tab: inspect/delete local cache, search and download repos."""
+
+from __future__ import annotations
+
+import html
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+from PySide6.QtCore import (
+    QObject, QRunnable, QSettings, QThreadPool, QTimer, QUrl, Qt, Signal, Slot,
+)
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar,
+    QPushButton, QScrollArea, QSplitter, QStyle, QTableWidget, QTabWidget,
+    QVBoxLayout, QWidget,
+)
+
+from .hf_cache_monitor import (
+    CachedFile, CachedRepo, CachedRevision, DeleteOutcome, DownloadCancelled,
+    DownloadProgress, DownloadResult, HFCacheSnapshot, OnlineRepo,
+    delete_cached_file, delete_cached_repo, delete_incomplete_cache,
+    describe_hf_error, download_hf_repo, format_bytes, format_timestamp,
+    hf_cache_dir, hf_repo_url, repo_matches_task, repo_tag_summary,
+    scan_hf_cache, search_hf_online, split_card_size,
+)
+from .menubar import create_settings
+from .theme import (
+    ACCENT, AMBER, BLUE, BORDER, GREEN, RED, SLATE, TEAL, TEXT, TEXT_MUTED,
+    TEXT_SECONDARY, VIOLET, mono_font,
+)
+from .widgets import (
+    ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, EmptyOverlay, MetricCard,
+    PillDelegate, SortableTableItem, StyledComboBox, configure_splitter,
+    make_item, search_icon,
+)
+
+ONLINE_QUERY_KEY = "hf_cache/online_query"
+ONLINE_KIND_KEY = "hf_cache/online_kind"
+ONLINE_TASK_KEY = "hf_cache/online_task"
+DOWNLOAD_REVISION_KEY = "hf_cache/download_revision"
+DOWNLOAD_PATTERNS_KEY = "hf_cache/download_patterns"
+ONLINE_PAGE_SIZE = 20
+# Upper bound fetched per repo kind (models / datasets) for local paging.
+ONLINE_FETCH_LIMIT = 60
+KIND_OPTIONS = (("全部", "all"), ("模型", "model"), ("数据集", "dataset"))
+TASK_FILTER_OPTIONS = (
+    ("全部任务", ""),
+    ("文本生成", "text-generation"),
+    ("文本分类", "text-classification"),
+    ("Token 分类", "token-classification"),
+    ("问答", "question-answering"),
+    ("摘要", "summarization"),
+    ("翻译", "translation"),
+    ("文本到文本生成", "text2text-generation"),
+    ("特征提取", "feature-extraction"),
+    ("句向量", "sentence-similarity"),
+    ("完形填空", "fill-mask"),
+    ("对话", "conversational"),
+    ("零样本分类", "zero-shot-classification"),
+    ("语音识别", "automatic-speech-recognition"),
+    ("语音合成", "text-to-speech"),
+    ("音频分类", "audio-classification"),
+    ("文生图", "text-to-image"),
+    ("图像描述", "image-to-text"),
+    ("图像分类", "image-classification"),
+    ("图像分割", "image-segmentation"),
+    ("目标检测", "object-detection"),
+    ("深度估计", "depth-estimation"),
+    ("视频分类", "video-classification"),
+    ("视觉问答", "visual-question-answering"),
+    ("文档问答", "document-question-answering"),
+    ("表格分类", "tabular-classification"),
+    ("强化学习", "reinforcement-learning"),
+    ("机器人", "robotics"),
+    ("时间序列预测", "time-series-forecasting"),
+)
+TASK_LABELS = dict((tag, label) for label, tag in TASK_FILTER_OPTIONS)
+TYPE_FILTER_OPTIONS = (
+    ("全部类型", "all"),
+    ("模型", "model"),
+    ("数据集", "dataset"),
+    ("Space", "space"),
+)
+REPO_TYPE_COLORS = {
+    "model": (BLUE, "#EFF6FF", "#BFDBFE"),
+    "dataset": (VIOLET, "#F5F3FF", "#DDD6FE"),
+    "space": (TEAL, "#F0FDFA", "#99F6E4"),
+}
+AVATAR_STYLE = (
+    "background: {bg}; color: {fg}; border: 1px solid {border};"
+    "border-radius: 11px; font-size: 16px; font-weight: 700;"
+)
+PATH_BOX_STYLE = (
+    "background: #F8FAFC; border: 1px solid #E8EDF5;"
+    "border-radius: 8px; padding: 7px 9px;"
+)
+COUNT_PILL_STYLE = (
+    "background: #EFF6FF; color: #1D4ED8; border: 1px solid #DBEAFE;"
+    "border-radius: 9px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
+)
+
+CACHE_HELP = "仅读取本机 HuggingFace 缓存；删除操作需要明确确认，不会修改线上仓库。"
+ONLINE_HELP = (
+    "搜索 HuggingFace 公共模型与数据集（按下载量排序），可按类型与任务标签筛选并翻页；"
+    "下载会写入本地 HuggingFace Hub 缓存，已存在的文件会自动复用。"
+)
+
+
+def _badge(text: str, fg: str = SLATE) -> str:
+    return (
+        f"<span style='color:{fg};background:#F8FAFC;border:1px solid #E2E8F0;"
+        "border-radius:9px;padding:2px 8px;font-size:11px;font-weight:600;'>"
+        f"{html.escape(text)}</span>"
+    )
+
+
+def _type_badge(text: str, repo_type: str) -> str:
+    fg, bg, border = REPO_TYPE_COLORS.get(repo_type, (SLATE, "#F1F5F9", "#E2E8F0"))
+    return (
+        f"<span style='color:{fg};background:{bg};border:1px solid {border};"
+        "border-radius:9px;padding:2px 8px;font-size:11px;font-weight:600;'>"
+        f"{html.escape(text)}</span>"
+    )
+
+
+def _avatar_style(repo_type: str) -> str:
+    fg, bg, border = REPO_TYPE_COLORS.get(repo_type, (SLATE, "#F1F5F9", "#E2E8F0"))
+    return AVATAR_STYLE.format(bg=bg, fg=fg, border=border)
+
+
+def _set_text(widget: QWidget, text: str) -> None:
+    widget.setText(text)
+    widget.setToolTip(text)
+
+
+def _short_path(path: str | Path) -> str:
+    text = str(path)
+    try:
+        home = str(Path.home())
+    except RuntimeError:
+        return text
+    if text == home:
+        return "~"
+    if text.startswith(home + "/"):
+        return "~" + text[len(home):]
+    return text
+
+
+def _time_text(timestamp: float | None) -> str:
+    if timestamp is None:
+        return "--:--:--"
+    from datetime import datetime
+
+    try:
+        return datetime.fromtimestamp(float(timestamp)).strftime("%H:%M:%S")
+    except (OverflowError, OSError, TypeError, ValueError):
+        return "--:--:--"
+
+
+class _CacheTableHeader(QHeaderView):
+    """Interactive column header with a responsive first column.
+
+    All columns stay in ``Interactive`` mode so every column divider can be
+    dragged (``Stretch`` sections silently disable their divider and make
+    neighbours absorb the resize, which feels like the handle doesn't move).
+    Dragging a divider resizes the two adjacent columns together so the table
+    keeps filling its viewport; the flexible column absorbs window resizes.
+    """
+
+    def __init__(self, parent: QWidget | None = None, flex_column: int = 0):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self._flex_column = flex_column
+        self._drag: tuple[int, float, int, int] | None = None
+        self.setSectionsClickable(True)
+        self.setHighlightSections(False)
+        self.setStretchLastSection(False)
+        self.setMinimumSectionSize(48)
+        self.setMouseTracking(True)
+
+    def _min_section_size(self) -> int:
+        return max(1, self.minimumSectionSize())
+
+    def _boundary_at(self, x: float) -> int | None:
+        """Return the column immediately left of a draggable divider."""
+        grip = max(
+            4,
+            self.style().pixelMetric(
+                QStyle.PixelMetric.PM_HeaderGripMargin, None, self
+            ),
+        )
+        for column in range(self.count() - 1):
+            if self.isSectionHidden(column) or self.isSectionHidden(column + 1):
+                continue
+            if (
+                self.sectionResizeMode(column)
+                != QHeaderView.ResizeMode.Interactive
+                or self.sectionResizeMode(column + 1)
+                != QHeaderView.ResizeMode.Interactive
+            ):
+                continue
+            boundary = (
+                self.sectionViewportPosition(column)
+                + self.sectionSize(column)
+            )
+            if abs(x - boundary) <= grip:
+                return column
+        return None
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            column = self._boundary_at(event.position().x())
+            if column is not None:
+                self._drag = (
+                    column,
+                    event.position().x(),
+                    self.sectionSize(column),
+                    self.sectionSize(column + 1),
+                )
+                self.setCursor(Qt.CursorShape.SplitHCursor)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag is not None:
+            column, start_x, left_start, right_start = self._drag
+            total = left_start + right_start
+            minimum = self._min_section_size()
+            left = max(
+                minimum,
+                min(total - minimum, left_start + round(event.position().x() - start_x)),
+            )
+            right = total - left
+            if (
+                self.sectionSize(column) != left
+                or self.sectionSize(column + 1) != right
+            ):
+                self.resizeSection(column, left)
+                self.resizeSection(column + 1, right)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag is not None:
+            self._drag = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._rebalance_flex_column()
+
+    def _rebalance_flex_column(self) -> None:
+        column = self._flex_column
+        if column < 0 or column >= self.count():
+            return
+        available = self.viewport().width()
+        if available <= 0:
+            return
+        others = sum(
+            self.sectionSize(index)
+            for index in range(self.count())
+            if index != column
+        )
+        target = max(self._min_section_size(), available - others)
+        if self.sectionSize(column) != target:
+            self.resizeSection(column, target)
+
+
+@dataclass(frozen=True)
+class _TaskError:
+    message: str
+    cancelled: bool = False
+
+
+def _delete_error_text(exc: BaseException) -> str:
+    if isinstance(exc, ValueError):
+        return str(exc) or "删除缓存失败"
+    if isinstance(exc, PermissionError):
+        return f"权限不足，无法删除缓存：{exc}"
+    return describe_hf_error(exc)
+
+
+# --------------------------------------------------------------------- tasks
+class _HFCacheScanSignals(QObject):
+    done = Signal(int, object)
+
+
+class _HFCacheScanTask(QRunnable):
+    """Runs ``scan_cache_dir`` off the UI thread."""
+
+    def __init__(self, request_id: int, cache_dir: Path):
+        super().__init__()
+        self.request_id = request_id
+        self.cache_dir = cache_dir
+        self.signals = _HFCacheScanSignals()
+
+    def run(self) -> None:
+        try:
+            snapshot = scan_hf_cache(self.cache_dir)
+        except Exception as exc:
+            snapshot = _TaskError(describe_hf_error(exc))
+        self.signals.done.emit(self.request_id, snapshot)
+
+
+class _HFDeleteSignals(QObject):
+    done = Signal(int, object)
+
+
+class _HFDeleteTask(QRunnable):
+    """Deletes cached repos / files / incomplete files off the UI thread."""
+
+    def __init__(
+        self,
+        request_id: int,
+        action: str,
+        payload: tuple,
+        cache_dir: Path,
+    ):
+        super().__init__()
+        self.request_id = request_id
+        self.action = action
+        self.payload = payload
+        self.cache_dir = cache_dir
+        self.signals = _HFDeleteSignals()
+
+    def run(self) -> None:
+        try:
+            if self.action == "repo":
+                repo_id, repo_type = self.payload
+                outcome = delete_cached_repo(repo_id, repo_type, self.cache_dir)
+            elif self.action == "file":
+                repo_id, repo_type, commit_hash, relative_path = self.payload
+                outcome = delete_cached_file(
+                    repo_id, repo_type, commit_hash, relative_path, self.cache_dir
+                )
+            elif self.action == "incomplete":
+                outcome = delete_incomplete_cache(self.cache_dir)
+            else:
+                raise ValueError(f"未知的删除操作：{self.action}")
+        except Exception as exc:
+            outcome = _TaskError(_delete_error_text(exc))
+        self.signals.done.emit(self.request_id, outcome)
+
+
+class _HFSearchSignals(QObject):
+    done = Signal(int, object)
+
+
+class _HFSearchTask(QRunnable):
+    """Searches HuggingFace Hub from a worker thread."""
+
+    def __init__(
+        self,
+        request_id: int,
+        query: str,
+        kind: str,
+        token: str | None,
+        task: str = "",
+    ):
+        super().__init__()
+        self.request_id = request_id
+        self.query = query
+        self.kind = kind
+        self.token = token
+        self.task = task
+        self.signals = _HFSearchSignals()
+
+    def run(self) -> None:
+        try:
+            results = search_hf_online(
+                self.query,
+                self.kind,
+                task=self.task,
+                limit=ONLINE_FETCH_LIMIT,
+                token=self.token,
+            )
+        except Exception as exc:
+            results = _TaskError(describe_hf_error(exc))
+        self.signals.done.emit(self.request_id, results)
+
+
+class _HFDownloadSignals(QObject):
+    progress = Signal(int, object)
+    done = Signal(int, object)
+
+
+class _HFDownloadTask(QRunnable):
+    """Downloads/updates a repo snapshot with progress and cancellation."""
+
+    def __init__(
+        self,
+        request_id: int,
+        *,
+        repo_id: str,
+        repo_type: str,
+        cache_dir: Path,
+        revision: str,
+        allow_patterns: str | None,
+        token: str | None,
+        cancel_event: threading.Event,
+    ):
+        super().__init__()
+        self.request_id = request_id
+        self.kwargs = {
+            "repo_id": repo_id,
+            "repo_type": repo_type,
+            "cache_dir": cache_dir,
+            "revision": revision,
+            "allow_patterns": allow_patterns,
+            "token": token,
+        }
+        self.cancel_event = cancel_event
+        self.signals = _HFDownloadSignals()
+
+    def _on_progress(self, progress: DownloadProgress) -> None:
+        self.signals.progress.emit(self.request_id, progress)
+
+    def run(self) -> None:
+        try:
+            result = download_hf_repo(
+                progress_cb=self._on_progress,
+                cancel_event=self.cancel_event,
+                **self.kwargs,
+            )
+        except DownloadCancelled:
+            result = _TaskError("已取消下载", cancelled=True)
+        except Exception as exc:
+            if self.cancel_event.is_set():
+                result = _TaskError("已取消下载", cancelled=True)
+            elif isinstance(exc, ValueError):
+                result = _TaskError(str(exc) or "下载失败")
+            else:
+                result = _TaskError(describe_hf_error(exc))
+        self.signals.done.emit(self.request_id, result)
+
+
+# -------------------------------------------------------------------- widget
+class HFCacheMonitorWidget(QWidget):
+    """HuggingFace Hub cache monitor: local cache, deletion, search & download."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        settings: QSettings | None = None,
+        cache_dir: str | Path | None = None,
+        autostart: bool = True,
+    ):
+        super().__init__(parent)
+        self.setObjectName("hfCacheMonitor")
+        self._settings = settings or create_settings()
+        self._cache_dir = (
+            Path(cache_dir).expanduser() if cache_dir is not None else hf_cache_dir()
+        )
+        self._snapshot: HFCacheSnapshot | None = None
+        self._repos: list[CachedRepo] = []
+        self._selected_repo_key: tuple[str, str] | None = None
+        self._selected_revision_hash: str | None = None
+        self._request_id = 0
+        self._scan_in_flight = False
+        self._scan_pending = False
+        self._scan_tasks: dict[int, _HFCacheScanTask] = {}
+        self._base_summary = ""
+        self._autostart = autostart
+        self._deleting = False
+        self._delete_request_id = 0
+        self._delete_tasks: dict[int, _HFDeleteTask] = {}
+        self._online_results: list[OnlineRepo] = []
+        self._selected_online_key: tuple[str, str] | None = None
+        self._online_request_id = 0
+        self._online_searching = False
+        self._online_pending = False
+        self._online_tasks: dict[int, _HFSearchTask] = {}
+        self._online_searched = False
+        self._online_page = 0
+        self._online_truncated = False
+        self._online_request_meta: dict[int, tuple[str, str, str]] = {}
+        self._downloading = False
+        self._download_request_id = 0
+        self._download_repo_id = ""
+        self._download_cancel: threading.Event | None = None
+        self._download_task: _HFDownloadTask | None = None
+
+        self._build_ui()
+        self._load_preferences()
+        self._update_online_controls()
+        # Initial load only while this tab is actually on screen; never scan
+        # the cache directory while the tab (or window) is hidden.
+        self._show_refresh_timer = QTimer(self)
+        self._show_refresh_timer.setSingleShot(True)
+        self._show_refresh_timer.setInterval(350)
+        self._show_refresh_timer.timeout.connect(self._maybe_initial_refresh)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(12)
+
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
+        self.card_repos = MetricCard(
+            "缓存仓库", accent=BLUE, unit="个", caption="本地已缓存仓库",
+        )
+        self.card_size = MetricCard(
+            "占用空间", accent=VIOLET, unit="", caption="缓存目录磁盘占用",
+        )
+        self.card_models = MetricCard(
+            "模型", accent=GREEN, unit="个", caption="已缓存的模型仓库",
+        )
+        self.card_datasets = MetricCard(
+            "数据集", accent=AMBER, unit="个", caption="已缓存的数据集仓库",
+        )
+        for card in (
+            self.card_repos, self.card_size, self.card_models, self.card_datasets
+        ):
+            card.setMinimumHeight(86)
+            card.layout().setContentsMargins(16, 10, 16, 9)
+            card.value.setStyleSheet("font-size: 24px;")
+            cards.addWidget(card, 1)
+        layout.addLayout(cards)
+
+        self.sub_tabs = QTabWidget()
+        self.sub_tabs.setObjectName("subTabs")
+        self.sub_tabs.addTab(self._build_local_tab(), "本地缓存")
+        self.sub_tabs.addTab(self._build_online_tab(), "在线搜索与下载")
+        layout.addWidget(self.sub_tabs, 1)
+
+    @staticmethod
+    def _configure_table(
+        table: QTableWidget,
+        headers: list[str],
+        widths: dict[int, int],
+        aligns: dict[int, int],
+        *,
+        row_height: int = 38,
+        flex_column: int | None = 0,
+        pill_column: int | None = 1,
+        default_height: int | None = None,
+    ) -> None:
+        header = _CacheTableHeader(
+            table, flex_column=-1 if flex_column is None else flex_column
+        )
+        table.setHorizontalHeader(header)
+        table.setHorizontalHeaderLabels(headers)
+        table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.setShowGrid(False)
+        table.setWordWrap(False)
+        table.setMouseTracking(True)
+        if default_height is not None:
+            table.verticalHeader().setDefaultSectionSize(default_height)
+        else:
+            table.verticalHeader().setVisible(False)
+            table.verticalHeader().setDefaultSectionSize(row_height)
+        for column in range(table.columnCount()):
+            header.setSectionResizeMode(
+                column, QHeaderView.ResizeMode.Interactive
+            )
+        for column, width in widths.items():
+            table.setColumnWidth(column, width)
+        if flex_column is not None:
+            table.setColumnWidth(
+                flex_column, max(header.minimumSectionSize(), 220)
+            )
+        for column, align in aligns.items():
+            item = table.horizontalHeaderItem(column)
+            if item is not None:
+                item.setTextAlignment(align)
+        if pill_column is not None:
+            table.setItemDelegateForColumn(
+                pill_column, PillDelegate(table)
+            )
+
+    def _build_local_tab(self) -> QWidget:
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 4, 0, 0)
+        page_layout.setSpacing(0)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        # ---- left: cached repos
+        left = QFrame()
+        left.setObjectName("panel")
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(14, 12, 14, 12)
+        left_layout.setSpacing(9)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        title = QLabel("本地缓存仓库")
+        title.setObjectName("panelTitle")
+        hint = QLabel("HuggingFace Hub")
+        hint.setObjectName("panelHint")
+        header.addWidget(title)
+        header.addSpacing(2)
+        header.addWidget(hint)
+        header.addStretch(1)
+        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn.setObjectName("primaryButton")
+        self.refresh_btn.setToolTip("重新扫描本地 HuggingFace 缓存目录")
+        self.refresh_btn.clicked.connect(
+            lambda: self.refresh_cache(manual=True)
+        )
+        header.addWidget(self.refresh_btn)
+        left_layout.addLayout(header)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+        self.search = QLineEdit()
+        self.search.setObjectName("searchBox")
+        self.search.setPlaceholderText("搜索仓库、类型、修订或文件…")
+        self.search.setClearButtonEnabled(True)
+        self.search.addAction(
+            search_icon(), QLineEdit.ActionPosition.LeadingPosition
+        )
+        self.search.textChanged.connect(self._on_cache_search_changed)
+        controls.addWidget(self.search, 1)
+
+        self.kind_filter = StyledComboBox()
+        for label, key in TYPE_FILTER_OPTIONS:
+            self.kind_filter.addItem(label, key)
+        self.kind_filter.setMinimumWidth(108)
+        self.kind_filter.setToolTip("按模型 / 数据集 / Space 筛选本地缓存")
+        self.kind_filter.currentIndexChanged.connect(
+            self._on_cache_filter_changed
+        )
+        controls.addWidget(self.kind_filter)
+
+        self.reset_btn = QPushButton("清空")
+        self.reset_btn.setObjectName("compactButton")
+        self.reset_btn.setToolTip("清空搜索与类型筛选")
+        self.reset_btn.clicked.connect(self._reset_cache_filters)
+        controls.addWidget(self.reset_btn)
+        left_layout.addLayout(controls)
+
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(8)
+        dir_label = QLabel("缓存目录")
+        dir_label.setObjectName("fieldLabel")
+        dir_row.addWidget(dir_label)
+        self.cache_dir_box = QLineEdit()
+        self.cache_dir_box.setReadOnly(True)
+        self.cache_dir_box.setObjectName("valueBox")
+        self.cache_dir_box.setFont(mono_font(10))
+        self.cache_dir_box.setStyleSheet(
+            "background: #F8FAFC; border: 1px solid #E8EDF5;"
+            "border-radius: 8px; padding: 5px 8px;"
+        )
+        self.cache_dir_box.setToolTip(str(self._cache_dir))
+        self.cache_dir_box.setText(_short_path(self._cache_dir))
+        self.cache_dir_box.setCursorPosition(0)
+        dir_row.addWidget(self.cache_dir_box, 1)
+        self.dir_copy_btn = QPushButton("复制")
+        self.dir_copy_btn.setObjectName("compactButton")
+        self.dir_copy_btn.setToolTip("复制完整缓存目录路径")
+        self.dir_copy_btn.clicked.connect(self._copy_cache_dir)
+        dir_row.addWidget(self.dir_copy_btn)
+        self.dir_open_btn = QPushButton("打开")
+        self.dir_open_btn.setObjectName("compactButton")
+        self.dir_open_btn.setToolTip("在 Finder 中打开缓存目录")
+        self.dir_open_btn.clicked.connect(self._open_cache_dir)
+        dir_row.addWidget(self.dir_open_btn)
+        left_layout.addLayout(dir_row)
+
+        self.table = QTableWidget(0, 6)
+        self._configure_table(
+            self.table,
+            ["仓库", "类型", "大小", "文件", "修订", "最近修改"],
+            {1: 70, 2: 86, 3: 56, 4: 56, 5: 138},
+            {
+                0: ALIGN_LEFT, 1: ALIGN_CENTER, 2: ALIGN_RIGHT,
+                3: ALIGN_RIGHT, 4: ALIGN_RIGHT, 5: ALIGN_LEFT,
+            },
+            flex_column=0,
+        )
+        self.table.setSortingEnabled(True)
+        self.table.horizontalHeader().setSortIndicator(
+            2, Qt.SortOrder.DescendingOrder
+        )
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(
+            self._show_cache_context_menu
+        )
+        self.table.itemSelectionChanged.connect(
+            self._on_cache_selection_changed
+        )
+        left_layout.addWidget(self.table, 1)
+        self.table_empty = EmptyOverlay(
+            self.table.viewport(), "正在读取 HuggingFace 缓存…"
+        )
+
+        self.incomplete_frame = QFrame()
+        self.incomplete_frame.setObjectName("infoCard")
+        incomplete_layout = QHBoxLayout(self.incomplete_frame)
+        incomplete_layout.setContentsMargins(12, 7, 8, 7)
+        incomplete_layout.setSpacing(8)
+        self.incomplete_label = QLabel("")
+        self.incomplete_label.setObjectName("mutedNote")
+        self.incomplete_label.setWordWrap(True)
+        incomplete_layout.addWidget(self.incomplete_label, 1)
+        self.clean_incomplete_btn = QPushButton("清理未完成文件")
+        self.clean_incomplete_btn.setObjectName("compactDangerButton")
+        self.clean_incomplete_btn.setToolTip(
+            "删除缓存 blobs 下以 .incomplete 结尾的未完成下载文件"
+        )
+        self.clean_incomplete_btn.clicked.connect(
+            self._confirm_clean_incomplete
+        )
+        incomplete_layout.addWidget(self.clean_incomplete_btn)
+        self.incomplete_frame.hide()
+        left_layout.addWidget(self.incomplete_frame)
+
+        self.list_note = QLabel("正在读取 HuggingFace 缓存…")
+        self.list_note.setObjectName("mutedNote")
+        self.list_note.setWordWrap(True)
+        left_layout.addWidget(self.list_note)
+
+        self.action_note = QLabel("")
+        self.action_note.setObjectName("mutedNote")
+        self.action_note.setWordWrap(True)
+        self.action_note.hide()
+        left_layout.addWidget(self.action_note)
+
+        self.scan_note = QLabel("")
+        self.scan_note.setObjectName("mutedNote")
+        self.scan_note.setWordWrap(True)
+        self.scan_note.hide()
+        left_layout.addWidget(self.scan_note)
+
+        # ---- right: cached repo detail
+        right = QFrame()
+        right.setObjectName("panel")
+        right.setMinimumWidth(380)
+        right_outer = QVBoxLayout(right)
+        right_outer.setContentsMargins(0, 0, 0, 0)
+        right_outer.setSpacing(0)
+
+        self.detail_scroll = QScrollArea()
+        self.detail_scroll.setWidgetResizable(True)
+        self.detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.detail_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.detail_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+        detail_content = QWidget()
+        detail_content.setObjectName("hfCacheDetailContent")
+        detail_content.setStyleSheet(
+            "QWidget#hfCacheDetailContent { background: transparent; }"
+        )
+        right_layout = QVBoxLayout(detail_content)
+        right_layout.setContentsMargins(18, 16, 18, 16)
+        right_layout.setSpacing(11)
+        self.detail_scroll.setWidget(detail_content)
+        self.detail_scroll.viewport().setAutoFillBackground(False)
+        right_outer.addWidget(self.detail_scroll)
+
+        identity = QHBoxLayout()
+        identity.setSpacing(10)
+        self.identity_avatar = QLabel("H")
+        self.identity_avatar.setFixedSize(38, 38)
+        self.identity_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.identity_avatar.setStyleSheet(
+            _avatar_style("unknown")
+        )
+        identity.addWidget(
+            self.identity_avatar, 0, Qt.AlignmentFlag.AlignTop
+        )
+
+        identity_text = QVBoxLayout()
+        identity_text.setSpacing(2)
+        self.detail_title = QLabel("选择一个缓存仓库")
+        self.detail_title.setObjectName("panelTitle")
+        self.detail_title.setWordWrap(True)
+        self.detail_title.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.detail_subtitle = QLabel("从左侧列表选择仓库查看详情")
+        self.detail_subtitle.setObjectName("panelHint")
+        self.detail_subtitle.setWordWrap(True)
+        self.detail_subtitle.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        identity_text.addWidget(self.detail_title)
+        identity_text.addWidget(self.detail_subtitle)
+        identity.addLayout(identity_text, 1)
+        self.detail_badges = QLabel("")
+        self.detail_badges.setTextFormat(Qt.TextFormat.RichText)
+        identity.addWidget(
+            self.detail_badges, 0, Qt.AlignmentFlag.AlignTop
+        )
+        right_layout.addLayout(identity)
+
+        endpoint = QFrame()
+        endpoint.setObjectName("infoCard")
+        endpoint_grid = QGridLayout(endpoint)
+        endpoint_grid.setContentsMargins(14, 10, 14, 11)
+        endpoint_grid.setHorizontalSpacing(22)
+        endpoint_grid.setVerticalSpacing(2)
+        self.meta_labels: dict[str, QWidget] = {}
+
+        def add_meta(
+            column: int, row: int, key: str, caption: str,
+            value_style: str = "",
+        ) -> QLabel:
+            cap = QLabel(caption)
+            cap.setObjectName("fieldLabel")
+            value = QLabel("—")
+            value.setObjectName("fieldValue")
+            value.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            if value_style:
+                value.setStyleSheet(value_style)
+            endpoint_grid.addWidget(cap, row * 2, column)
+            endpoint_grid.addWidget(value, row * 2 + 1, column)
+            self.meta_labels[key] = value
+            return value
+
+        add_meta(
+            0, 0, "类型", "仓库类型",
+            "font-size: 15px; font-weight: 700;",
+        )
+        add_meta(
+            1, 0, "占用空间", "占用空间",
+            "font-size: 15px; font-weight: 700;",
+        )
+        add_meta(
+            0, 1, "文件数", "文件数",
+            "font-family: Menlo; font-size: 11px; color: #475569;",
+        )
+        add_meta(
+            1, 1, "最近修改", "最近修改",
+            "font-family: Menlo; font-size: 11px; color: #475569;",
+        )
+        endpoint_grid.setColumnStretch(0, 1)
+        endpoint_grid.setColumnStretch(1, 1)
+        right_layout.addWidget(endpoint)
+
+        path_head = QHBoxLayout()
+        path_head.setSpacing(8)
+        path_title = QLabel("缓存路径")
+        path_title.setObjectName("sectionLabel")
+        path_head.addWidget(path_title)
+        path_head.addStretch(1)
+        self.path_copy_btn = QPushButton("复制路径")
+        self.path_copy_btn.setObjectName("compactButton")
+        self.path_copy_btn.setToolTip("复制完整缓存仓库路径")
+        self.path_copy_btn.clicked.connect(self._copy_repo_path)
+        path_head.addWidget(self.path_copy_btn)
+        self.folder_btn = QPushButton("打开目录")
+        self.folder_btn.setObjectName("compactButton")
+        self.folder_btn.setToolTip("在 Finder 中打开该仓库的缓存目录")
+        self.folder_btn.clicked.connect(self._open_repo_folder)
+        path_head.addWidget(self.folder_btn)
+        right_layout.addLayout(path_head)
+
+        self.path_box = QLineEdit()
+        self.path_box.setReadOnly(True)
+        self.path_box.setObjectName("valueBox")
+        self.path_box.setFont(mono_font(11))
+        self.path_box.setCursorPosition(0)
+        self.path_box.setStyleSheet(PATH_BOX_STYLE)
+        self.meta_labels["缓存路径"] = self.path_box
+        right_layout.addWidget(self.path_box)
+
+        rev_head = QHBoxLayout()
+        rev_head.setSpacing(8)
+        rev_title = QLabel("缓存修订")
+        rev_title.setObjectName("sectionLabel")
+        rev_head.addWidget(rev_title)
+        self.revision_count = QLabel("0")
+        self.revision_count.setStyleSheet(COUNT_PILL_STYLE)
+        rev_head.addWidget(self.revision_count)
+        rev_head.addStretch(1)
+        self.revision_combo = StyledComboBox()
+        self.revision_combo.setMinimumWidth(230)
+        self.revision_combo.setToolTip("切换要查看的已缓存修订")
+        self.revision_combo.currentIndexChanged.connect(
+            self._on_revision_changed
+        )
+        rev_head.addWidget(self.revision_combo)
+        right_layout.addLayout(rev_head)
+
+        self.revision_info = QLabel("—")
+        self.revision_info.setObjectName("mutedNote")
+        self.revision_info.setWordWrap(True)
+        self.revision_info.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        right_layout.addWidget(self.revision_info)
+
+        files_head = QHBoxLayout()
+        files_head.setSpacing(8)
+        files_title = QLabel("文件列表")
+        files_title.setObjectName("sectionLabel")
+        files_head.addWidget(files_title)
+        self.files_count = QLabel("0")
+        self.files_count.setStyleSheet(COUNT_PILL_STYLE)
+        files_head.addWidget(self.files_count)
+        files_head.addStretch(1)
+        self.delete_file_btn = QPushButton("删除所选文件")
+        self.delete_file_btn.setObjectName("compactDangerButton")
+        self.delete_file_btn.setToolTip(
+            "删除所选修订中的单个缓存文件（不可恢复）"
+        )
+        self.delete_file_btn.clicked.connect(self._confirm_delete_file)
+        files_head.addWidget(self.delete_file_btn)
+        right_layout.addLayout(files_head)
+
+        self.files_table = QTableWidget(0, 2)
+        self._configure_table(
+            self.files_table,
+            ["文件", "大小"],
+            {1: 92},
+            {0: ALIGN_LEFT, 1: ALIGN_RIGHT},
+            row_height=32,
+            flex_column=0,
+            pill_column=None,
+        )
+        self.files_table.itemSelectionChanged.connect(
+            self._on_file_selection_changed
+        )
+        self.files_table.hide()
+        right_layout.addWidget(self.files_table)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.delete_repo_btn = QPushButton("删除整个仓库")
+        self.delete_repo_btn.setObjectName("dangerOutlineButton")
+        self.delete_repo_btn.setToolTip(
+            "删除该仓库的全部本地缓存修订（不可恢复）"
+        )
+        self.delete_repo_btn.clicked.connect(self._confirm_delete_repo)
+        actions.addWidget(self.delete_repo_btn)
+        actions.addStretch(1)
+        self.copy_repo_btn = QPushButton("复制仓库 ID")
+        self.copy_repo_btn.setObjectName("compactButton")
+        self.copy_repo_btn.clicked.connect(self._copy_repo_id)
+        actions.addWidget(self.copy_repo_btn)
+        right_layout.addLayout(actions)
+
+        self.detail_note = QLabel(
+            "删除会移除该仓库在本地缓存中的修订与不再被共享的 blob 文件，"
+            "且不可恢复。"
+        )
+        self.detail_note.setObjectName("mutedNote")
+        self.detail_note.setWordWrap(True)
+        right_layout.addWidget(self.detail_note)
+        right_layout.addStretch(1)
+
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([760, 420])
+        configure_splitter(splitter)
+        page_layout.addWidget(splitter, 1)
+        self._clear_cache_detail()
+        return page
+
+    def _build_online_tab(self) -> QWidget:
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 4, 0, 0)
+        page_layout.setSpacing(0)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        # ---- left: online search results
+        left = QFrame()
+        left.setObjectName("panel")
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(14, 12, 14, 12)
+        left_layout.setSpacing(9)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        title = QLabel("在线模型与数据集")
+        title.setObjectName("panelTitle")
+        hint = QLabel("按下载量排序")
+        hint.setObjectName("panelHint")
+        header.addWidget(title)
+        header.addSpacing(2)
+        header.addWidget(hint)
+        header.addStretch(1)
+        left_layout.addLayout(header)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+        self.online_search = QLineEdit()
+        self.online_search.setObjectName("searchBox")
+        self.online_search.setPlaceholderText(
+            "搜索模型或数据集，例如 Qwen、llama、dataset…"
+        )
+        self.online_search.setClearButtonEnabled(True)
+        self.online_search.addAction(
+            search_icon(), QLineEdit.ActionPosition.LeadingPosition
+        )
+        self.online_search.returnPressed.connect(
+            self._on_online_search_requested
+        )
+        controls.addWidget(self.online_search, 1)
+
+        self.kind_combo = StyledComboBox()
+        for label, key in KIND_OPTIONS:
+            self.kind_combo.addItem(label, key)
+        self.kind_combo.setMinimumWidth(92)
+        self.kind_combo.setToolTip("搜索全部 / 仅模型 / 仅数据集")
+        self.kind_combo.currentIndexChanged.connect(
+            self._on_online_filter_changed
+        )
+        controls.addWidget(self.kind_combo)
+
+        self.task_combo = StyledComboBox()
+        for label, key in TASK_FILTER_OPTIONS:
+            self.task_combo.addItem(label, key)
+            if key:
+                self.task_combo.setItemData(
+                    self.task_combo.count() - 1,
+                    f"任务标签：{key}",
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+        self.task_combo.setMinimumWidth(122)
+        self.task_combo.setMaxVisibleItems(16)
+        self.task_combo.setToolTip(
+            "按 HuggingFace 任务标签筛选搜索结果（如 text-generation）"
+        )
+        self.task_combo.currentIndexChanged.connect(
+            self._on_online_filter_changed
+        )
+        controls.addWidget(self.task_combo)
+
+        self.search_btn = QPushButton("搜索")
+        self.search_btn.setObjectName("primaryButton")
+        self.search_btn.setToolTip("搜索 HuggingFace Hub 上的公共仓库")
+        self.search_btn.clicked.connect(self._on_online_search_requested)
+        controls.addWidget(self.search_btn)
+        left_layout.addLayout(controls)
+
+        self.online_note = QLabel(ONLINE_HELP)
+        self.online_note.setObjectName("mutedNote")
+        self.online_note.setWordWrap(True)
+        left_layout.addWidget(self.online_note)
+
+        self.online_table = QTableWidget(0, 7)
+        self._configure_table(
+            self.online_table,
+            ["仓库", "类型", "大小", "下载量", "喜欢", "任务 / 标签", "更新时间"],
+            {1: 70, 2: 112, 3: 106, 4: 76, 5: 150, 6: 138},
+            {
+                0: ALIGN_LEFT, 1: ALIGN_CENTER, 2: ALIGN_RIGHT,
+                3: ALIGN_RIGHT, 4: ALIGN_RIGHT, 5: ALIGN_LEFT,
+                6: ALIGN_LEFT,
+            },
+            flex_column=0,
+        )
+        self.online_table.setSortingEnabled(True)
+        self.online_table.horizontalHeader().setSortIndicator(
+            3, Qt.SortOrder.DescendingOrder
+        )
+        self.online_table.itemSelectionChanged.connect(
+            self._on_online_selection_changed
+        )
+        left_layout.addWidget(self.online_table, 1)
+        self.online_empty = EmptyOverlay(
+            self.online_table.viewport(), "搜索以查找在线模型与数据集"
+        )
+        self.online_empty.set_shown(True)
+
+        pager = QHBoxLayout()
+        pager.setSpacing(8)
+        self.online_page_label = QLabel("")
+        self.online_page_label.setObjectName("mutedNote")
+        self.online_page_label.setToolTip(
+            f"每页显示 {ONLINE_PAGE_SIZE} 个结果；最多加载前 "
+            f"{ONLINE_FETCH_LIMIT} 个模型与 {ONLINE_FETCH_LIMIT} 个数据集"
+        )
+        pager.addWidget(self.online_page_label)
+        pager.addStretch(1)
+        self.online_prev_btn = QPushButton("上一页")
+        self.online_prev_btn.setObjectName("compactButton")
+        self.online_prev_btn.setToolTip("查看上一页搜索结果")
+        self.online_prev_btn.clicked.connect(self._show_prev_online_page)
+        pager.addWidget(self.online_prev_btn)
+        self.online_next_btn = QPushButton("下一页")
+        self.online_next_btn.setObjectName("compactButton")
+        self.online_next_btn.setToolTip("查看下一页搜索结果")
+        self.online_next_btn.clicked.connect(self._show_next_online_page)
+        pager.addWidget(self.online_next_btn)
+        left_layout.addLayout(pager)
+        self._update_online_pager()
+
+        # ---- right: online repo download form
+        right = QFrame()
+        right.setObjectName("panel")
+        right.setMinimumWidth(380)
+        right_outer = QVBoxLayout(right)
+        right_outer.setContentsMargins(0, 0, 0, 0)
+        right_outer.setSpacing(0)
+
+        self.online_scroll = QScrollArea()
+        self.online_scroll.setWidgetResizable(True)
+        self.online_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.online_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.online_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+        online_content = QWidget()
+        online_content.setObjectName("hfOnlineDetailContent")
+        online_content.setStyleSheet(
+            "QWidget#hfOnlineDetailContent { background: transparent; }"
+        )
+        right_layout = QVBoxLayout(online_content)
+        right_layout.setContentsMargins(18, 16, 18, 16)
+        right_layout.setSpacing(11)
+        self.online_scroll.setWidget(online_content)
+        self.online_scroll.viewport().setAutoFillBackground(False)
+        right_outer.addWidget(self.online_scroll)
+
+        identity = QHBoxLayout()
+        identity.setSpacing(10)
+        self.online_avatar = QLabel("H")
+        self.online_avatar.setFixedSize(38, 38)
+        self.online_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.online_avatar.setStyleSheet(_avatar_style("unknown"))
+        identity.addWidget(
+            self.online_avatar, 0, Qt.AlignmentFlag.AlignTop
+        )
+        identity_text = QVBoxLayout()
+        identity_text.setSpacing(2)
+        self.online_title = QLabel("选择一个在线仓库")
+        self.online_title.setObjectName("panelTitle")
+        self.online_title.setWordWrap(True)
+        self.online_title.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.online_subtitle = QLabel("从左侧搜索结果选择仓库以下载")
+        self.online_subtitle.setObjectName("panelHint")
+        self.online_subtitle.setWordWrap(True)
+        self.online_subtitle.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        identity_text.addWidget(self.online_title)
+        identity_text.addWidget(self.online_subtitle)
+        identity.addLayout(identity_text, 1)
+        self.online_badges = QLabel("")
+        self.online_badges.setTextFormat(Qt.TextFormat.RichText)
+        identity.addWidget(
+            self.online_badges, 0, Qt.AlignmentFlag.AlignTop
+        )
+        right_layout.addLayout(identity)
+
+        endpoint = QFrame()
+        endpoint.setObjectName("infoCard")
+        endpoint_grid = QGridLayout(endpoint)
+        endpoint_grid.setContentsMargins(14, 10, 14, 11)
+        endpoint_grid.setHorizontalSpacing(22)
+        endpoint_grid.setVerticalSpacing(2)
+        self.online_meta_labels: dict[str, QWidget] = {}
+
+        def add_online_meta(
+            column: int, row: int, key: str, caption: str,
+            value_style: str = "", col_span: int = 1,
+        ) -> QLabel:
+            cap = QLabel(caption)
+            cap.setObjectName("fieldLabel")
+            value = QLabel("—")
+            value.setObjectName("fieldValue")
+            value.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            if value_style:
+                value.setStyleSheet(value_style)
+            endpoint_grid.addWidget(cap, row * 2, column, 1, col_span)
+            endpoint_grid.addWidget(
+                value, row * 2 + 1, column, 1, col_span
+            )
+            self.online_meta_labels[key] = value
+            return value
+
+        add_online_meta(0, 0, "作者", "作者")
+        add_online_meta(
+            1, 0, "最近修改", "最近修改",
+            "font-family: Menlo; font-size: 11px; color: #475569;",
+        )
+        add_online_meta(
+            0, 1, "下载量", "下载量",
+            "font-family: Menlo; font-size: 15px; font-weight: 700;",
+        )
+        add_online_meta(
+            1, 1, "喜欢", "喜欢",
+            "font-family: Menlo; font-size: 15px; font-weight: 700;",
+        )
+        add_online_meta(
+            0, 2, "大小", "大小（Hub 仓库 / 权重估算）",
+            "font-family: Menlo; font-size: 14px; font-weight: 700;",
+            col_span=2,
+        )
+        endpoint_grid.setColumnStretch(0, 1)
+        endpoint_grid.setColumnStretch(1, 1)
+        right_layout.addWidget(endpoint)
+
+        tags_title = QLabel("任务 / 标签")
+        tags_title.setObjectName("sectionLabel")
+        right_layout.addWidget(tags_title)
+        self.online_tags = QLabel("—")
+        self.online_tags.setWordWrap(True)
+        self.online_tags.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.online_tags.setStyleSheet(
+            f"color: {TEXT_SECONDARY}; font-size: 12px;"
+        )
+        right_layout.addWidget(self.online_tags)
+
+        link_head = QHBoxLayout()
+        link_head.setSpacing(8)
+        link_title = QLabel("原链接")
+        link_title.setObjectName("sectionLabel")
+        link_head.addWidget(link_title)
+        link_head.addStretch(1)
+        self.online_link_copy_btn = QPushButton("复制链接")
+        self.online_link_copy_btn.setObjectName("compactButton")
+        self.online_link_copy_btn.setToolTip("复制所选仓库的 HuggingFace 原链接")
+        self.online_link_copy_btn.setEnabled(False)
+        self.online_link_copy_btn.clicked.connect(self._copy_online_link)
+        link_head.addWidget(self.online_link_copy_btn)
+        self.online_link_open_btn = QPushButton("打开原链接")
+        self.online_link_open_btn.setObjectName("compactButton")
+        self.online_link_open_btn.setToolTip(
+            "在浏览器中打开所选仓库的 HuggingFace 页面"
+        )
+        self.online_link_open_btn.setEnabled(False)
+        self.online_link_open_btn.clicked.connect(self._open_online_link)
+        link_head.addWidget(self.online_link_open_btn)
+        right_layout.addLayout(link_head)
+
+        self.online_link_box = QLineEdit()
+        self.online_link_box.setReadOnly(True)
+        self.online_link_box.setObjectName("valueBox")
+        self.online_link_box.setFont(mono_font(11))
+        self.online_link_box.setStyleSheet(PATH_BOX_STYLE)
+        self.online_link_box.setMinimumWidth(0)
+        self.online_link_box.setPlaceholderText(
+            "选择仓库后显示 HuggingFace Hub 原链接"
+        )
+        right_layout.addWidget(self.online_link_box)
+
+        form_card = QFrame()
+        form_card.setObjectName("infoCard")
+        form_layout = QVBoxLayout(form_card)
+        form_layout.setContentsMargins(14, 10, 14, 12)
+        form_layout.setSpacing(8)
+        download_title = QLabel("下载到本地缓存")
+        download_title.setObjectName("sectionLabel")
+        form_layout.addWidget(download_title)
+
+        form_grid = QGridLayout()
+        form_grid.setHorizontalSpacing(10)
+        form_grid.setVerticalSpacing(7)
+        form_grid.setColumnStretch(1, 1)
+
+        rev_label = QLabel("修订版本")
+        rev_label.setObjectName("fieldLabel")
+        self.revision_edit = QLineEdit()
+        self.revision_edit.setPlaceholderText("main（分支 / 标签 / commit）")
+        self.revision_edit.setToolTip("分支、标签或 commit hash，默认 main")
+        form_grid.addWidget(rev_label, 0, 0)
+        form_grid.addWidget(self.revision_edit, 0, 1)
+
+        pat_label = QLabel("文件过滤")
+        pat_label.setObjectName("fieldLabel")
+        self.patterns_edit = QLineEdit()
+        self.patterns_edit.setPlaceholderText(
+            "留空下载全部，如 *.safetensors, *.json"
+        )
+        self.patterns_edit.setToolTip(
+            "可选 allow_patterns：用逗号或空格分隔，留空下载全部文件"
+        )
+        form_grid.addWidget(pat_label, 1, 0)
+        form_grid.addWidget(self.patterns_edit, 1, 1)
+
+        token_label = QLabel("访问令牌")
+        token_label.setObjectName("fieldLabel")
+        self.token_edit = QLineEdit()
+        self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token_edit.setPlaceholderText(
+            "可选；默认使用 HF_TOKEN 或 hf auth login"
+        )
+        self.token_edit.setToolTip(
+            "受限 / 私有仓库需要 Token；仅用于本次下载，不会保存"
+        )
+        form_grid.addWidget(token_label, 2, 0)
+        form_grid.addWidget(self.token_edit, 2, 1)
+        form_layout.addLayout(form_grid)
+
+        token_hint = QLabel(
+            "令牌仅保留在当前会话，不会写入设置或磁盘。"
+            "留空时使用 HF_TOKEN / HUGGING_FACE_HUB_TOKEN 或 hf auth login 凭据。"
+        )
+        token_hint.setObjectName("mutedNote")
+        token_hint.setWordWrap(True)
+        form_layout.addWidget(token_hint)
+        right_layout.addWidget(form_card)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.download_btn = QPushButton("下载 / 更新")
+        self.download_btn.setObjectName("primaryButton")
+        self.download_btn.setToolTip(
+            "下载所选仓库到本地 HuggingFace 缓存；已缓存文件自动跳过"
+        )
+        self.download_btn.clicked.connect(self._start_download)
+        actions.addWidget(self.download_btn)
+        self.cancel_download_btn = QPushButton("取消下载")
+        self.cancel_download_btn.setObjectName("compactButton")
+        self.cancel_download_btn.setToolTip("取消正在进行的下载")
+        self.cancel_download_btn.clicked.connect(self._cancel_download)
+        actions.addWidget(self.cancel_download_btn)
+        actions.addStretch(1)
+        self.open_cache_btn = QPushButton("打开缓存目录")
+        self.open_cache_btn.setObjectName("compactButton")
+        self.open_cache_btn.clicked.connect(self._open_cache_dir)
+        actions.addWidget(self.open_cache_btn)
+        right_layout.addLayout(actions)
+
+        progress_card = QFrame()
+        progress_card.setObjectName("infoCard")
+        progress_layout = QVBoxLayout(progress_card)
+        progress_layout.setContentsMargins(14, 10, 14, 12)
+        progress_layout.setSpacing(6)
+        progress_title = QLabel("下载进度")
+        progress_title.setObjectName("sectionLabel")
+        progress_layout.addWidget(progress_title)
+        self.download_progress = QProgressBar()
+        self.download_progress.setRange(0, 100)
+        self.download_progress.setValue(0)
+        self.download_progress.setTextVisible(False)
+        progress_layout.addWidget(self.download_progress)
+        self.download_status = QLabel(
+            "选择仓库并点击下载；已缓存的文件会自动跳过。"
+        )
+        self.download_status.setObjectName("mutedNote")
+        self.download_status.setWordWrap(True)
+        progress_layout.addWidget(self.download_status)
+        self.download_path_label = QLabel("")
+        self.download_path_label.setObjectName("mutedNote")
+        self.download_path_label.setWordWrap(True)
+        self.download_path_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.download_path_label.hide()
+        progress_layout.addWidget(self.download_path_label)
+        right_layout.addWidget(progress_card)
+
+        self.online_detail_note = QLabel(
+            "下载使用标准 HuggingFace Hub 缓存目录，不会自动使用 sudo；"
+            "受限仓库需要先在网页接受许可并提供有权限的 Token。"
+        )
+        self.online_detail_note.setObjectName("mutedNote")
+        self.online_detail_note.setWordWrap(True)
+        right_layout.addWidget(self.online_detail_note)
+        right_layout.addStretch(1)
+
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([760, 420])
+        configure_splitter(splitter)
+        page_layout.addWidget(splitter, 1)
+        self._clear_online_detail()
+        return page
+
+
+    # ------------------------------------------------------------- prefs
+    def _load_preferences(self) -> None:
+        query = str(self._settings.value(ONLINE_QUERY_KEY, "") or "")
+        kind = str(self._settings.value(ONLINE_KIND_KEY, "all") or "all").lower()
+        task = str(self._settings.value(ONLINE_TASK_KEY, "") or "").strip()
+        self.online_search.blockSignals(True)
+        self.online_search.setText(query)
+        self.online_search.blockSignals(False)
+        for combo, value in ((self.kind_combo, kind), (self.task_combo, task)):
+            index = combo.findData(value)
+            if index < 0:
+                index = 0
+            combo.blockSignals(True)
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+        revision = str(self._settings.value(DOWNLOAD_REVISION_KEY, "main") or "main")
+        patterns = str(self._settings.value(DOWNLOAD_PATTERNS_KEY, "") or "")
+        self.revision_edit.setText(revision)
+        self.patterns_edit.setText(patterns)
+        # Tokens are intentionally never loaded from or written to QSettings.
+
+    def _save_preferences(self) -> None:
+        self._settings.setValue(ONLINE_QUERY_KEY, self.online_search.text().strip())
+        self._settings.setValue(
+            ONLINE_KIND_KEY, str(self.kind_combo.currentData() or "all")
+        )
+        self._settings.setValue(
+            ONLINE_TASK_KEY, str(self.task_combo.currentData() or "")
+        )
+        self._settings.setValue(
+            DOWNLOAD_REVISION_KEY,
+            self.revision_edit.text().strip() or "main",
+        )
+        self._settings.setValue(
+            DOWNLOAD_PATTERNS_KEY, self.patterns_edit.text().strip()
+        )
+        self._settings.sync()
+
+    @staticmethod
+    def _token_for(repo_type: str, repo_id: str) -> str:
+        return f"{repo_type}:{repo_id.lower()}"
+
+    def _set_note_style(self, label: QLabel, color: str) -> None:
+        label.setStyleSheet(f"color: {color}; font-size: 11px;")
+
+    # ------------------------------------------------------------- scanning
+    def _is_active(self) -> bool:
+        return bool(self.isVisible() and not self.window().isMinimized())
+
+    def sync_activity(self) -> None:
+        """Arm the first-load timer only while visible and not loaded yet."""
+        if (
+            self._is_active()
+            and self._autostart
+            and self._snapshot is None
+            and not self._scan_in_flight
+        ):
+            if not self._show_refresh_timer.isActive():
+                self._show_refresh_timer.start()
+        else:
+            self._show_refresh_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_activity()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.sync_activity()
+
+    def _maybe_initial_refresh(self) -> None:
+        if (
+            self._is_active()
+            and self._snapshot is None
+            and not self._scan_in_flight
+            and not self._deleting
+        ):
+            self.refresh_cache(manual=False)
+
+    def refresh_cache(self, manual: bool = False) -> None:
+        if self._deleting:
+            return
+        if self._scan_in_flight:
+            self._scan_pending = True
+            return
+        self._scan_in_flight = True
+        self._request_id += 1
+        request_id = self._request_id
+        self.refresh_btn.setEnabled(False)
+        self.refresh_btn.setText("扫描中…")
+        task = _HFCacheScanTask(request_id, self._cache_dir)
+        task.signals.done.connect(self._on_scan_done)
+        self._scan_tasks[request_id] = task
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(int, object)
+    def _on_scan_done(self, request_id: int, payload: object) -> None:
+        self._scan_tasks.pop(request_id, None)
+        if request_id != self._request_id:
+            return
+        self._scan_in_flight = False
+        self.refresh_btn.setText("刷新")
+        if isinstance(payload, HFCacheSnapshot):
+            self.apply_cache_snapshot(payload)
+        elif isinstance(payload, _TaskError):
+            self.refresh_btn.setEnabled(True)
+            self._show_scan_error(payload.message)
+        else:
+            self.refresh_btn.setEnabled(True)
+            self._show_scan_error("扫描 HuggingFace 缓存失败：返回了未知数据")
+        if self._scan_pending:
+            self._scan_pending = False
+            self.refresh_cache(manual=False)
+        else:
+            self._update_delete_buttons()
+
+    def _show_scan_error(self, message: str) -> None:
+        self._set_note_style(self.scan_note, AMBER)
+        self.scan_note.setText(message)
+        self.scan_note.setToolTip(message)
+        self.scan_note.show()
+        if self._snapshot is None:
+            self.list_note.setText("尚未读取到缓存信息")
+            self.table_empty.setText("无法读取 HuggingFace 缓存")
+            self.table_empty.set_shown(True)
+            self.dir_open_btn.setEnabled(self._cache_dir.is_dir())
+
+    def apply_cache_snapshot(self, snapshot: HFCacheSnapshot) -> None:
+        """Apply a scan result (also used by offscreen tests)."""
+        self._snapshot = snapshot
+        self._repos = list(snapshot.repos)
+        self.card_repos.set_value(str(snapshot.repo_count))
+        value, unit = split_card_size(snapshot.total_bytes)
+        self.card_size.set_value(value, unit)
+        self.card_models.set_value(str(snapshot.model_count))
+        self.card_datasets.set_value(str(snapshot.dataset_count))
+
+        if snapshot.exists:
+            self._base_summary = (
+                f"共 {snapshot.repo_count} 个仓库 · "
+                f"模型 {snapshot.model_count} / 数据集 {snapshot.dataset_count} · "
+                f"占用 {format_bytes(snapshot.total_bytes)} · "
+                f"扫描于 {_time_text(snapshot.scanned_at)}"
+            )
+        else:
+            self._base_summary = (
+                "缓存目录尚不存在；下载仓库后会自动创建。"
+            )
+        self.dir_open_btn.setEnabled(self._cache_dir.is_dir())
+
+        warnings = [warning for warning in snapshot.warnings if warning]
+        if warnings:
+            shown = "；".join(warnings[:3])
+            self._set_note_style(self.scan_note, AMBER)
+            self.scan_note.setText(f"提示：{shown}")
+            self.scan_note.setToolTip("；".join(warnings))
+            self.scan_note.show()
+        else:
+            self.scan_note.hide()
+
+        if snapshot.incomplete_files:
+            self.incomplete_label.setText(
+                f"发现 {len(snapshot.incomplete_files)} 个未完成下载文件，"
+                f"占用约 {format_bytes(snapshot.incomplete_bytes)}"
+            )
+            self.incomplete_frame.show()
+        else:
+            self.incomplete_label.setText("")
+            self.incomplete_frame.hide()
+
+        self._rebuild_cache_table(preferred_key=self._selected_repo_key)
+        online_repo = self._selected_online_repo()
+        if online_repo is not None:
+            self._render_online_detail(online_repo)
+        self._update_delete_buttons()
+
+    # ----------------------------------------------------------- local cache
+    def _visible_repos(self) -> list[CachedRepo]:
+        kind = str(self.kind_filter.currentData() or "all")
+        query = self.search.text().strip().lower()
+        visible: list[CachedRepo] = []
+        for repo in self._repos:
+            if kind != "all" and repo.repo_type != kind:
+                continue
+            if query:
+                pieces = [repo.repo_id, repo.repo_type, repo.type_label]
+                for revision in repo.revisions:
+                    pieces.extend((revision.commit_hash, revision.short_hash))
+                    pieces.extend(revision.refs)
+                    pieces.extend(file.relative_path for file in revision.files)
+                if query not in " ".join(pieces).lower():
+                    continue
+            visible.append(repo)
+        return visible
+
+    def _on_cache_search_changed(self, *_args) -> None:
+        self._rebuild_cache_table()
+
+    def _on_cache_filter_changed(self, *_args) -> None:
+        self._rebuild_cache_table()
+
+    def _reset_cache_filters(self) -> None:
+        widgets = (self.search, self.kind_filter)
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.search.clear()
+        self.kind_filter.setCurrentIndex(0)
+        for widget in widgets:
+            widget.blockSignals(False)
+        self._rebuild_cache_table(preferred_key=self._selected_repo_key)
+
+    def _rebuild_cache_table(
+        self, *_args, preferred_key: tuple[str, str] | None = None
+    ) -> None:
+        if preferred_key is None:
+            preferred_key = self._selected_repo_key
+        visible = self._visible_repos()
+        table = self.table
+        header = table.horizontalHeader()
+        sort_column = header.sortIndicatorSection()
+        sort_order = header.sortIndicatorOrder()
+        table.blockSignals(True)
+        try:
+            table.setSortingEnabled(False)
+            table.setRowCount(0)
+            table.setRowCount(len(visible))
+            for row, repo in enumerate(visible):
+                self._fill_cache_row(row, repo)
+            table.setSortingEnabled(True)
+            if sort_column >= 0:
+                table.sortItems(sort_column, sort_order)
+        finally:
+            table.blockSignals(False)
+
+        if self._snapshot is None:
+            empty_text = "正在读取 HuggingFace 缓存…"
+        elif not self._snapshot.exists:
+            empty_text = "缓存目录尚不存在"
+        elif not self._repos:
+            empty_text = "尚未缓存任何 HuggingFace 仓库"
+        else:
+            empty_text = "没有匹配的缓存仓库"
+        self.table_empty.setText(empty_text)
+        self.table_empty.set_shown(not visible and self._snapshot is not None)
+
+        visible_keys = {repo.key for repo in visible}
+        target = preferred_key if preferred_key in visible_keys else None
+        if target is None and visible:
+            target = visible[0].key
+        if target is not None:
+            self._select_repo_key(target)
+        else:
+            self._selected_repo_key = None
+            self._selected_revision_hash = None
+            table.clearSelection()
+            self._clear_cache_detail()
+
+        if self._base_summary:
+            if len(visible) == len(self._repos):
+                self.list_note.setText(self._base_summary)
+            else:
+                self.list_note.setText(
+                    f"当前显示 {len(visible)} 个 · {self._base_summary}"
+                )
+
+    def _fill_cache_row(self, row: int, repo: CachedRepo) -> None:
+        token = self._token_for(repo.repo_type, repo.repo_id)
+        repo_item = make_item(
+            repo.repo_id,
+            sort_value=repo.repo_id.lower(),
+            align=ALIGN_LEFT,
+            tooltip=f"{repo.repo_id}\n{_short_path(repo.repo_path)}",
+        )
+        font = repo_item.font()
+        font.setBold(True)
+        repo_item.setFont(font)
+        repo_item.setData(Qt.ItemDataRole.UserRole, token)
+
+        type_item = make_item(
+            repo.type_label,
+            sort_value=repo.type_label,
+            align=ALIGN_CENTER,
+            tooltip=f"{repo.type_label}（{repo.repo_type}）",
+        )
+        size_item = make_item(
+            format_bytes(repo.size_bytes),
+            sort_value=repo.size_bytes,
+            align=ALIGN_RIGHT,
+            color=TEXT_SECONDARY,
+            tooltip=f"{repo.size_bytes:,} 字节",
+        )
+        files_item = make_item(
+            str(repo.file_count),
+            sort_value=repo.file_count,
+            align=ALIGN_RIGHT,
+            color=TEXT_SECONDARY,
+            tooltip=f"{repo.file_count} 个文件",
+        )
+        rev_tip = "最新修订：\n" + "\n".join(
+            f"{rev.short_hash} · {rev.refs_text} · {format_bytes(rev.size_bytes)}"
+            for rev in repo.revisions[:6]
+        )
+        revs_item = make_item(
+            str(len(repo.revisions)),
+            sort_value=len(repo.revisions),
+            align=ALIGN_RIGHT,
+            color=TEXT_SECONDARY,
+            tooltip=rev_tip,
+        )
+        full_modified = format_timestamp(repo.last_modified)
+        modified_item = make_item(
+            full_modified,
+            sort_value=repo.last_modified,
+            align=ALIGN_LEFT,
+            color=TEXT_SECONDARY,
+            tooltip=f"最近修改：{full_modified}",
+        )
+        for item in (size_item, files_item, revs_item, modified_item):
+            item.setFont(mono_font(11))
+        self.table.setItem(row, 0, repo_item)
+        self.table.setItem(row, 1, type_item)
+        self.table.setItem(row, 2, size_item)
+        self.table.setItem(row, 3, files_item)
+        self.table.setItem(row, 4, revs_item)
+        self.table.setItem(row, 5, modified_item)
+
+    def _select_repo_key(self, key: tuple[str, str]) -> None:
+        token = self._token_for(key[0], key[1])
+        for row in range(self.table.rowCount()):
+            cell = self.table.item(row, 0)
+            if cell is not None and cell.data(Qt.ItemDataRole.UserRole) == token:
+                self.table.selectRow(row)
+                return
+
+    def _selected_repo(self) -> CachedRepo | None:
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        cell = self.table.item(row, 0)
+        if cell is None:
+            return None
+        token = cell.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(token, str):
+            return None
+        return next(
+            (
+                repo for repo in self._repos
+                if self._token_for(repo.repo_type, repo.repo_id) == token
+            ),
+            None,
+        )
+
+    def _on_cache_selection_changed(self) -> None:
+        repo = self._selected_repo()
+        if repo is None:
+            self._selected_repo_key = None
+            self._selected_revision_hash = None
+            self._clear_cache_detail()
+            return
+        same_repo = self._selected_repo_key == repo.key
+        hashes = {rev.commit_hash for rev in repo.revisions}
+        if not same_repo or self._selected_revision_hash not in hashes:
+            self._selected_revision_hash = (
+                repo.latest_revision.commit_hash
+                if repo.latest_revision is not None else None
+            )
+        self._selected_repo_key = repo.key
+        self._render_cache_detail(repo)
+
+    def _selected_revision(
+        self, repo: CachedRepo | None = None
+    ) -> CachedRevision | None:
+        if repo is None:
+            repo = self._selected_repo()
+        if repo is None:
+            return None
+        commit_hash = self.revision_combo.currentData()
+        return next(
+            (rev for rev in repo.revisions if rev.commit_hash == commit_hash),
+            None,
+        )
+
+    def _selected_file(self) -> CachedFile | None:
+        repo = self._selected_repo()
+        revision = self._selected_revision(repo)
+        if repo is None or revision is None:
+            return None
+        row = self.files_table.currentRow()
+        if row < 0:
+            return None
+        cell = self.files_table.item(row, 0)
+        if cell is None:
+            return None
+        relative = cell.data(Qt.ItemDataRole.UserRole)
+        return next(
+            (
+                file for file in revision.files
+                if file.relative_path == relative
+            ),
+            None,
+        )
+
+    def _clear_cache_detail(self) -> None:
+        self.detail_title.setText("选择一个缓存仓库")
+        self.detail_subtitle.setText("从左侧列表选择仓库查看详情")
+        self.identity_avatar.setText("H")
+        self.identity_avatar.setStyleSheet(_avatar_style("unknown"))
+        self.detail_badges.setText("")
+        for key, widget in self.meta_labels.items():
+            if widget is self.path_box:
+                widget.clear()
+            else:
+                widget.setText("—")
+        self.path_box.setToolTip("")
+        combo = self.revision_combo
+        combo.blockSignals(True)
+        combo.clear()
+        combo.setEnabled(False)
+        combo.blockSignals(False)
+        self.revision_count.setText("0")
+        self.revision_info.setText("—")
+        self.revision_info.setToolTip("")
+        self.files_table.blockSignals(True)
+        self.files_table.setRowCount(0)
+        self.files_table.blockSignals(False)
+        self.files_table.hide()
+        self.files_count.setText("0")
+        self._selected_revision_hash = None
+        self.delete_repo_btn.setEnabled(False)
+        self.delete_file_btn.setEnabled(False)
+        self.path_copy_btn.setEnabled(False)
+        self.folder_btn.setEnabled(False)
+        self.copy_repo_btn.setEnabled(False)
+
+    def _update_delete_buttons(self) -> None:
+        snapshot = self._snapshot
+        has_repo = self._selected_repo() is not None
+        self.delete_repo_btn.setEnabled(not self._deleting and has_repo)
+        self.delete_file_btn.setEnabled(
+            not self._deleting and self._selected_file() is not None
+        )
+        self.clean_incomplete_btn.setEnabled(
+            not self._deleting
+            and snapshot is not None
+            and bool(snapshot.incomplete_files)
+        )
+        self.refresh_btn.setEnabled(not self._scan_in_flight and not self._deleting)
+
+    def _render_cache_detail(self, repo: CachedRepo) -> None:
+        self.detail_title.setText(repo.repo_id)
+        self.detail_subtitle.setText(
+            f"{repo.type_label}仓库 · 最近修改 {format_timestamp(repo.last_modified)}"
+        )
+        self.identity_avatar.setText(repo.avatar)
+        self.identity_avatar.setStyleSheet(_avatar_style(repo.repo_type))
+        self.detail_badges.setText(" ".join((
+            _type_badge(repo.type_label, repo.repo_type),
+            _badge(f"{len(repo.revisions)} 个修订"),
+            _badge("已缓存", GREEN),
+        )))
+        values = {
+            "类型": repo.type_label,
+            "占用空间": format_bytes(repo.size_bytes),
+            "文件数": str(repo.file_count),
+            "最近修改": format_timestamp(repo.last_modified),
+        }
+        for key, text in values.items():
+            _set_text(self.meta_labels[key], text)
+
+        path_text = str(repo.repo_path)
+        self.path_box.setText(path_text)
+        self.path_box.setToolTip(path_text)
+        self.path_box.setCursorPosition(0)
+        self.path_copy_btn.setEnabled(True)
+        self.folder_btn.setEnabled(repo.repo_path.is_dir())
+        self.copy_repo_btn.setEnabled(True)
+
+        combo = self.revision_combo
+        combo.blockSignals(True)
+        combo.clear()
+        target_index = 0
+        for index, revision in enumerate(repo.revisions):
+            combo.addItem(
+                f"{revision.short_hash} · {revision.refs_text}",
+                revision.commit_hash,
+            )
+            combo.setItemData(
+                index,
+                f"提交 {revision.commit_hash}\n{revision.refs_text}\n"
+                f"{format_bytes(revision.size_bytes)} · "
+                f"修改于 {format_timestamp(revision.last_modified)}",
+                Qt.ItemDataRole.ToolTipRole,
+            )
+            if revision.commit_hash == self._selected_revision_hash:
+                target_index = index
+        if combo.count():
+            combo.setCurrentIndex(target_index)
+        combo.setEnabled(combo.count() > 0)
+        combo.blockSignals(False)
+
+        self.revision_count.setText(str(len(repo.revisions)))
+        revision = self._selected_revision(repo)
+        if revision is not None:
+            self._selected_revision_hash = revision.commit_hash
+            self._render_revision_files(repo, revision)
+        else:
+            self._selected_revision_hash = None
+            self.files_table.setRowCount(0)
+            self.files_table.hide()
+            self.files_count.setText("0")
+            self.revision_info.setText("—")
+            self.revision_info.setToolTip("")
+        self._update_delete_buttons()
+
+    def _on_revision_changed(self, *_args) -> None:
+        repo = self._selected_repo()
+        revision = self._selected_revision(repo)
+        if repo is None or revision is None:
+            return
+        self._selected_revision_hash = revision.commit_hash
+        self._render_revision_files(repo, revision)
+        self._update_delete_buttons()
+
+    def _render_revision_files(
+        self, repo: CachedRepo, revision: CachedRevision
+    ) -> None:
+        table = self.files_table
+        table.blockSignals(True)
+        try:
+            table.setRowCount(0)
+            table.setRowCount(len(revision.files))
+            for row, file in enumerate(revision.files):
+                path_item = make_item(
+                    file.relative_path,
+                    sort_value=file.relative_path.lower(),
+                    align=ALIGN_LEFT,
+                    tooltip=file.relative_path,
+                    color=TEXT_SECONDARY,
+                )
+                path_item.setFont(mono_font(11))
+                path_item.setData(
+                    Qt.ItemDataRole.UserRole, file.relative_path
+                )
+                size_item = make_item(
+                    format_bytes(file.size_bytes),
+                    sort_value=file.size_bytes,
+                    align=ALIGN_RIGHT,
+                    tooltip=f"{file.size_bytes:,} 字节",
+                    color=TEXT_SECONDARY,
+                )
+                size_item.setFont(mono_font(11))
+                table.setItem(row, 0, path_item)
+                table.setItem(row, 1, size_item)
+        finally:
+            table.blockSignals(False)
+        table.clearSelection()
+        self.files_count.setText(str(len(revision.files)))
+        info = (
+            f"提交 {revision.commit_hash} · {revision.refs_text} · "
+            f"{len(revision.files)} 个文件 · "
+            f"{format_bytes(revision.size_bytes)} · "
+            f"修改于 {format_timestamp(revision.last_modified)}"
+        )
+        self.revision_info.setText(info)
+        self.revision_info.setToolTip(info)
+        self._resize_files_table()
+        self.delete_file_btn.setEnabled(False)
+
+    def _resize_files_table(self) -> None:
+        rows = self.files_table.rowCount()
+        if rows <= 0:
+            self.files_table.hide()
+            return
+        header_height = self.files_table.horizontalHeader().sizeHint().height()
+        height = header_height + rows * 32 + 4
+        self.files_table.setFixedHeight(min(max(height, 70), 252))
+        self.files_table.show()
+
+    def _on_file_selection_changed(self) -> None:
+        self.delete_file_btn.setEnabled(
+            not self._deleting and self._selected_file() is not None
+        )
+
+    # -------------------------------------------------------------- actions
+    def _copy_cache_dir(self) -> None:
+        QApplication.clipboard().setText(str(self._cache_dir))
+
+    def _open_cache_dir(self) -> None:
+        folder = self._cache_dir
+        if not folder.is_dir():
+            folder = folder.parent
+        if folder.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _copy_repo_id(self) -> None:
+        repo = self._selected_repo()
+        if repo is not None:
+            QApplication.clipboard().setText(repo.repo_id)
+
+    def _copy_repo_path(self) -> None:
+        repo = self._selected_repo()
+        if repo is not None:
+            QApplication.clipboard().setText(str(repo.repo_path))
+
+    def _open_repo_folder(self) -> None:
+        repo = self._selected_repo()
+        if repo is not None and repo.repo_path.is_dir():
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(repo.repo_path))
+            )
+
+    def _show_cache_context_menu(self, position) -> None:
+        row = self.table.rowAt(position.y())
+        if row >= 0:
+            self.table.selectRow(row)
+        repo = self._selected_repo()
+        if repo is None:
+            return
+        menu = QMenu(self)
+        copy_id = menu.addAction("复制仓库 ID")
+        copy_id.triggered.connect(self._copy_repo_id)
+        copy_path = menu.addAction("复制缓存路径")
+        copy_path.triggered.connect(self._copy_repo_path)
+        open_folder = menu.addAction("打开缓存目录")
+        open_folder.setEnabled(repo.repo_path.is_dir())
+        open_folder.triggered.connect(self._open_repo_folder)
+        menu.addSeparator()
+        delete_repo = menu.addAction("删除整个仓库…")
+        delete_repo.setEnabled(not self._deleting)
+        delete_repo.triggered.connect(self._confirm_delete_repo)
+        menu.exec(self.table.viewport().mapToGlobal(position))
+
+    def _show_action_note(self, text: str, *, error: bool = False) -> None:
+        self.action_note.setText(text)
+        self.action_note.setToolTip(text)
+        self._set_note_style(self.action_note, RED if error else GREEN)
+        self.action_note.show()
+
+    # ------------------------------------------------------------- deleting
+    def _confirm_delete_repo(self) -> None:
+        repo = self._selected_repo()
+        if repo is None or self._deleting:
+            return
+        message = (
+            "确定删除整个本地缓存仓库吗？\n\n"
+            f"{repo.repo_id}（{repo.type_label}）\n"
+            f"将移除 {len(repo.revisions)} 个修订、{repo.file_count} 个文件，"
+            f"释放约 {format_bytes(repo.size_bytes)}。\n\n此操作不可恢复。"
+        )
+        answer = QMessageBox.question(
+            self,
+            "删除缓存仓库",
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_delete("repo", (repo.repo_id, repo.repo_type))
+
+    def _confirm_delete_file(self) -> None:
+        repo = self._selected_repo()
+        revision = self._selected_revision(repo)
+        file = self._selected_file()
+        if (
+            repo is None or revision is None or file is None
+            or self._deleting
+        ):
+            return
+        message = (
+            "确定删除这个缓存文件吗？\n\n"
+            f"{file.relative_path}\n"
+            f"大小：{format_bytes(file.size_bytes)} · 仓库：{repo.repo_id} · "
+            f"修订：{revision.short_hash}\n\n"
+            "如果该文件仍被其他修订或仓库引用，对应的共享 blob 会继续保留。"
+            "此操作不可恢复。"
+        )
+        answer = QMessageBox.question(
+            self,
+            "删除缓存文件",
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_delete(
+            "file",
+            (
+                repo.repo_id, repo.repo_type,
+                revision.commit_hash, file.relative_path,
+            ),
+        )
+
+    def _confirm_clean_incomplete(self) -> None:
+        snapshot = self._snapshot
+        if (
+            snapshot is None or not snapshot.incomplete_files
+            or self._deleting
+        ):
+            return
+        message = (
+            "确定清理未完成下载文件吗？\n\n"
+            f"将删除 {len(snapshot.incomplete_files)} 个 .incomplete 残留文件，"
+            f"释放约 {format_bytes(snapshot.incomplete_bytes)}。\n"
+            "不会影响已完成的缓存仓库。此操作不可恢复。"
+        )
+        answer = QMessageBox.question(
+            self,
+            "清理未完成下载文件",
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_delete("incomplete", ())
+
+    def _start_delete(self, action: str, payload: tuple) -> None:
+        if self._deleting:
+            return
+        self._deleting = True
+        self._delete_request_id += 1
+        request_id = self._delete_request_id
+        self.action_note.hide()
+        self._update_delete_buttons()
+        task = _HFDeleteTask(request_id, action, payload, self._cache_dir)
+        task.signals.done.connect(self._on_delete_done)
+        self._delete_tasks[request_id] = task
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(int, object)
+    def _on_delete_done(self, request_id: int, payload: object) -> None:
+        self._delete_tasks.pop(request_id, None)
+        if request_id != self._delete_request_id:
+            return
+        self._deleting = False
+        if isinstance(payload, _TaskError):
+            self._show_action_note(
+                f"删除失败：{payload.message}", error=True
+            )
+            self._update_delete_buttons()
+            return
+        if isinstance(payload, DeleteOutcome):
+            self._show_action_note(payload.message, error=False)
+        else:
+            self._show_action_note("删除完成，但返回了未知结果", error=True)
+            self._update_delete_buttons()
+            return
+        self._update_delete_buttons()
+        self.refresh_cache(manual=False)
+
+
+    # --------------------------------------------------------- online search
+    def _on_online_search_requested(self) -> None:
+        self.search_online(manual=True)
+
+    def _on_online_filter_changed(self, *_args) -> None:
+        """Re-run the search immediately when kind / task filters change."""
+        self.search_online(manual=True)
+
+    def search_online(self, manual: bool = True) -> None:
+        if self._online_searching:
+            self._online_pending = True
+            return
+        self._save_preferences()
+        query = self.online_search.text().strip()
+        kind = str(self.kind_combo.currentData() or "all")
+        task_filter = str(self.task_combo.currentData() or "")
+        token = self.token_edit.text().strip() or None
+        self._online_searching = True
+        self._online_request_id += 1
+        request_id = self._online_request_id
+        self._online_request_meta[request_id] = (query, kind, task_filter)
+        self._update_online_controls()
+        self._set_note_style(self.online_note, TEXT_MUTED)
+        if query:
+            text = f"正在搜索「{query}」"
+        else:
+            text = "正在获取下载量最高的公共仓库"
+        if task_filter:
+            text += f" · 任务 {task_filter}"
+        text += "…"
+        self.online_note.setText(text)
+        self.online_note.setToolTip(text)
+        worker = _HFSearchTask(
+            request_id, query, kind, token, task=task_filter
+        )
+        worker.signals.done.connect(self._on_online_search_done)
+        self._online_tasks[request_id] = worker
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(int, object)
+    def _on_online_search_done(self, request_id: int, payload: object) -> None:
+        self._online_tasks.pop(request_id, None)
+        query, kind, task_filter = self._online_request_meta.pop(
+            request_id, ("", "all", "")
+        )
+        if request_id != self._online_request_id:
+            return
+        self._online_searching = False
+        if isinstance(payload, _TaskError):
+            self._set_note_style(self.online_note, AMBER)
+            message = f"搜索失败：{payload.message}"
+            self.online_note.setText(message)
+            self.online_note.setToolTip(message)
+            if not self._online_results:
+                self.online_empty.setText("搜索失败，请检查网络或代理后重试")
+                self.online_empty.set_shown(True)
+        elif isinstance(payload, (list, tuple)):
+            results = [
+                item for item in payload if isinstance(item, OnlineRepo)
+            ]
+            self._online_searched = True
+            self._apply_online_results(
+                results, query, kind, task_filter
+            )
+        else:
+            self._set_note_style(self.online_note, AMBER)
+            message = "搜索失败：返回了未知数据"
+            self.online_note.setText(message)
+            self.online_note.setToolTip(message)
+        self._update_online_controls()
+        if self._online_pending:
+            self._online_pending = False
+            self.search_online(manual=False)
+
+    def _apply_online_results(
+        self,
+        results: list[OnlineRepo],
+        query: str,
+        kind: str,
+        task: str = "",
+    ) -> None:
+        """Apply search results (also used by offscreen tests)."""
+        raw_models = sum(1 for repo in results if repo.repo_type == "model")
+        raw_datasets = sum(
+            1 for repo in results if repo.repo_type == "dataset"
+        )
+        self._online_truncated = (
+            (kind in ("all", "model") and raw_models >= ONLINE_FETCH_LIMIT)
+            or (
+                kind in ("all", "dataset")
+                and raw_datasets >= ONLINE_FETCH_LIMIT
+            )
+        )
+        if task:
+            results = [
+                repo for repo in results if repo_matches_task(repo, task)
+            ]
+        self._online_results = list(results)
+        self._online_page = 0
+        models = sum(1 for repo in results if repo.repo_type == "model")
+        datasets = sum(1 for repo in results if repo.repo_type == "dataset")
+        prefix_parts: list[str] = []
+        if query:
+            prefix_parts.append(f"关键词「{query}」")
+        if task:
+            prefix_parts.append(f"任务 {task}")
+        prefix = " · ".join(prefix_parts)
+        if results:
+            lead = (
+                f"已加载前 {len(results)} 个结果"
+                if self._online_truncated
+                else f"找到 {len(results)} 个结果"
+            )
+            summary = (
+                f"{prefix} · {lead} · 模型 {models} / 数据集 {datasets}"
+                " · 按下载量排序"
+                if prefix
+                else f"{lead} · 模型 {models} / 数据集 {datasets}"
+                " · 按下载量排序"
+            )
+        elif query and task:
+            summary = (
+                f"没有找到同时匹配「{query}」与任务 {task} 的在线仓库。"
+            )
+        elif query:
+            summary = f"没有找到匹配「{query}」的在线仓库。"
+        elif task:
+            summary = f"没有找到任务为 {task} 的在线仓库。"
+        else:
+            summary = "没有找到在线仓库。"
+        self._set_note_style(self.online_note, TEXT_MUTED)
+        self.online_note.setText(summary)
+        self.online_note.setToolTip(summary)
+        self._online_searched = True
+        self._rebuild_online_table(preferred_key=self._selected_online_key)
+        if not results:
+            self.online_empty.setText(
+                "没有找到匹配的在线仓库"
+                if (query or task)
+                else "没有找到在线仓库"
+            )
+            self.online_empty.set_shown(True)
+        self._update_online_controls()
+
+    def _online_page_count(self) -> int:
+        return max(
+            1,
+            (len(self._online_results) + ONLINE_PAGE_SIZE - 1)
+            // ONLINE_PAGE_SIZE,
+        )
+
+    def _update_online_pager(self) -> None:
+        pages = self._online_page_count()
+        page = min(max(0, self._online_page), pages - 1)
+        total = len(self._online_results)
+        text = f"第 {page + 1} / {pages} 页 · 每页 {ONLINE_PAGE_SIZE} 条"
+        if total:
+            text += f" · 共 {total} 个结果"
+        if self._online_truncated:
+            text += " · 可缩小搜索范围查看更多"
+        self.online_page_label.setText(text)
+        self.online_prev_btn.setEnabled(page > 0)
+        self.online_next_btn.setEnabled(page + 1 < pages)
+
+    def _show_prev_online_page(self) -> None:
+        if self._online_page > 0:
+            self._online_page -= 1
+            self._rebuild_online_table(preferred_key=None)
+
+    def _show_next_online_page(self) -> None:
+        if self._online_page + 1 < self._online_page_count():
+            self._online_page += 1
+            self._rebuild_online_table(preferred_key=None)
+
+    def _rebuild_online_table(
+        self,
+        *_args,
+        preferred_key: tuple[str, str] | None = None,
+    ) -> None:
+        if preferred_key is None:
+            preferred_key = self._selected_online_key
+        results = self._online_results
+        pages = self._online_page_count()
+        self._online_page = min(max(0, self._online_page), pages - 1)
+        start = self._online_page * ONLINE_PAGE_SIZE
+        page_results = results[start:start + ONLINE_PAGE_SIZE]
+        table = self.online_table
+        header = table.horizontalHeader()
+        sort_column = header.sortIndicatorSection()
+        sort_order = header.sortIndicatorOrder()
+        table.blockSignals(True)
+        try:
+            table.setSortingEnabled(False)
+            table.setRowCount(0)
+            table.setRowCount(len(page_results))
+            for row, repo in enumerate(page_results):
+                self._fill_online_row(row, repo)
+            table.setSortingEnabled(True)
+            if sort_column >= 0:
+                table.sortItems(sort_column, sort_order)
+        finally:
+            table.blockSignals(False)
+
+        if results:
+            self.online_empty.set_shown(False)
+        else:
+            self.online_empty.setText(
+                "没有找到匹配的在线仓库"
+                if self._online_searched
+                else "搜索以查找在线模型与数据集"
+            )
+            self.online_empty.set_shown(True)
+
+        keys = {repo.key for repo in page_results}
+        target = preferred_key if preferred_key in keys else None
+        if target is None and page_results:
+            target = page_results[0].key
+        if target is not None:
+            self._select_online_key(target)
+        else:
+            self._selected_online_key = None
+            table.clearSelection()
+            self._clear_online_detail()
+        self._update_online_pager()
+
+    def _fill_online_row(self, row: int, repo: OnlineRepo) -> None:
+        token = self._token_for(repo.repo_type, repo.repo_id)
+        repo_url = hf_repo_url(repo.repo_id, repo.repo_type)
+        repo_item = make_item(
+            repo.repo_id,
+            sort_value=repo.repo_id.lower(),
+            align=ALIGN_LEFT,
+            tooltip=(
+                f"{repo.repo_id}\n{repo.author or '未知作者'}\n"
+                f"原链接：{repo_url}\n"
+                f"大小：{format_bytes(repo.size_bytes) if repo.size_bytes is not None else '未知'}"
+            ),
+        )
+        font = repo_item.font()
+        font.setBold(True)
+        repo_item.setFont(font)
+        repo_item.setData(Qt.ItemDataRole.UserRole, token)
+
+        type_item = make_item(
+            repo.type_label,
+            sort_value=repo.type_label,
+            align=ALIGN_CENTER,
+            tooltip=f"{repo.type_label}（{repo.repo_type}）",
+        )
+        size_text = "—"
+        size_tip = "Hub 未返回仓库大小"
+        if repo.size_bytes is not None:
+            size_text = f"{'≈ ' if repo.size_estimated else ''}{format_bytes(repo.size_bytes)}"
+            if repo.size_estimated:
+                size_tip = (
+                    f"约 {repo.size_bytes:,} 字节：根据 Hub 返回的权重文件信息"
+                    "估算，实际下载可能包含更多文件"
+                )
+            elif repo.repo_type == "dataset":
+                size_tip = (
+                    f"{repo.size_bytes:,} 字节（Hub 返回的数据集主文件大小）"
+                )
+            else:
+                size_tip = (
+                    f"{repo.size_bytes:,} 字节（HuggingFace Hub 仓库大小）"
+                )
+        size_item = make_item(
+            size_text,
+            sort_value=(
+                repo.size_bytes if repo.size_bytes is not None else -1
+            ),
+            align=ALIGN_RIGHT,
+            color=TEXT_SECONDARY,
+            tooltip=size_tip,
+        )
+        downloads_item = make_item(
+            f"{repo.downloads:,}",
+            sort_value=repo.downloads,
+            align=ALIGN_RIGHT,
+            color=TEXT_SECONDARY,
+            tooltip=f"{repo.downloads:,} 次下载",
+        )
+        likes_item = make_item(
+            f"{repo.likes:,}",
+            sort_value=repo.likes,
+            align=ALIGN_RIGHT,
+            color=TEXT_SECONDARY,
+            tooltip=f"{repo.likes:,} 个喜欢",
+        )
+        tags_text = repo_tag_summary(repo) or "—"
+        tags_tip = " · ".join(repo.tags) if repo.tags else tags_text
+        tags_item = make_item(
+            tags_text,
+            sort_value=tags_text.lower(),
+            align=ALIGN_LEFT,
+            color=TEXT_SECONDARY,
+            tooltip=tags_tip,
+        )
+        full_updated = format_timestamp(repo.last_modified)
+        updated_item = make_item(
+            full_updated,
+            sort_value=repo.last_modified or 0.0,
+            align=ALIGN_LEFT,
+            color=TEXT_SECONDARY,
+            tooltip=f"最近修改：{full_updated}",
+        )
+        for item in (size_item, downloads_item, likes_item, updated_item):
+            item.setFont(mono_font(11))
+        self.online_table.setItem(row, 0, repo_item)
+        self.online_table.setItem(row, 1, type_item)
+        self.online_table.setItem(row, 2, size_item)
+        self.online_table.setItem(row, 3, downloads_item)
+        self.online_table.setItem(row, 4, likes_item)
+        self.online_table.setItem(row, 5, tags_item)
+        self.online_table.setItem(row, 6, updated_item)
+
+    def _select_online_key(self, key: tuple[str, str]) -> None:
+        token = self._token_for(key[0], key[1])
+        for row in range(self.online_table.rowCount()):
+            cell = self.online_table.item(row, 0)
+            if cell is not None and cell.data(Qt.ItemDataRole.UserRole) == token:
+                self.online_table.selectRow(row)
+                return
+
+    def _selected_online_repo(self) -> OnlineRepo | None:
+        row = self.online_table.currentRow()
+        if row < 0:
+            return None
+        cell = self.online_table.item(row, 0)
+        if cell is None:
+            return None
+        token = cell.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(token, str):
+            return None
+        return next(
+            (
+                repo for repo in self._online_results
+                if self._token_for(repo.repo_type, repo.repo_id) == token
+            ),
+            None,
+        )
+
+    def _on_online_selection_changed(self) -> None:
+        repo = self._selected_online_repo()
+        if repo is None:
+            self._selected_online_key = None
+            self._clear_online_detail()
+            return
+        self._selected_online_key = repo.key
+        self._render_online_detail(repo)
+
+    def _copy_online_link(self) -> None:
+        repo = self._selected_online_repo()
+        if repo is not None:
+            url = hf_repo_url(repo.repo_id, repo.repo_type)
+            if url:
+                QApplication.clipboard().setText(url)
+
+    def _open_online_link(self) -> None:
+        repo = self._selected_online_repo()
+        if repo is not None:
+            url = hf_repo_url(repo.repo_id, repo.repo_type)
+            if url:
+                QDesktopServices.openUrl(QUrl(url))
+
+    def _clear_online_detail(self) -> None:
+        self.online_title.setText("选择一个在线仓库")
+        self.online_subtitle.setText("从左侧搜索结果选择仓库以下载")
+        self.online_avatar.setText("H")
+        self.online_avatar.setStyleSheet(_avatar_style("unknown"))
+        self.online_badges.setText("")
+        for widget in self.online_meta_labels.values():
+            widget.setText("—")
+            widget.setToolTip("")
+        self.online_tags.setText("—")
+        self.online_tags.setToolTip("")
+        self.online_link_box.clear()
+        self.online_link_box.setToolTip("")
+        self.online_link_copy_btn.setEnabled(False)
+        self.online_link_open_btn.setEnabled(False)
+        self._update_online_controls()
+
+    def _render_online_detail(self, repo: OnlineRepo) -> None:
+        self.online_title.setText(repo.repo_id)
+        self.online_subtitle.setText(
+            f"{repo.type_label} · {repo.author or '未知作者'}"
+        )
+        self.online_avatar.setText(repo.avatar)
+        self.online_avatar.setStyleSheet(_avatar_style(repo.repo_type))
+
+        snapshot = self._snapshot
+        cached = snapshot is not None and repo.key in snapshot.cached_keys()
+        badges = [
+            _type_badge(repo.type_label, repo.repo_type),
+            _badge("已缓存" if cached else "未缓存", GREEN if cached else SLATE),
+        ]
+        if repo.gated:
+            badges.append(_badge("受限", AMBER))
+        if repo.private:
+            badges.append(_badge("私有", RED))
+        self.online_badges.setText(" ".join(badges))
+
+        values = {
+            "作者": repo.author or "—",
+            "最近修改": format_timestamp(repo.last_modified),
+            "下载量": f"{repo.downloads:,}",
+            "喜欢": f"{repo.likes:,}",
+            "大小": (
+                f"{'≈ ' if repo.size_estimated else ''}"
+                f"{format_bytes(repo.size_bytes)}"
+                if repo.size_bytes is not None
+                else "—"
+            ),
+        }
+        for key, text in values.items():
+            _set_text(self.online_meta_labels[key], text)
+        size_tip = ""
+        if repo.size_bytes is not None:
+            if repo.size_estimated:
+                size_tip = (
+                    "根据 Hub 返回的权重文件信息估算，"
+                    "实际下载可能包含更多文件。"
+                )
+            elif repo.repo_type == "dataset":
+                size_tip = "Hub 返回的数据集主文件大小。"
+            else:
+                size_tip = "HuggingFace Hub 返回的仓库大小。"
+        self.online_meta_labels["大小"].setToolTip(size_tip)
+
+        tags = repo_tag_summary(repo, max_tags=8) or "—"
+        self.online_tags.setText(tags)
+        if repo.tags:
+            self.online_tags.setToolTip(" · ".join(repo.tags))
+        elif repo.pipeline_tag:
+            self.online_tags.setToolTip(repo.pipeline_tag)
+        else:
+            self.online_tags.setToolTip("")
+
+        repo_url = hf_repo_url(repo.repo_id, repo.repo_type)
+        self.online_link_box.setText(repo_url)
+        self.online_link_box.setToolTip(repo_url)
+        self.online_link_box.setCursorPosition(0)
+        self.online_link_copy_btn.setEnabled(bool(repo_url))
+        self.online_link_open_btn.setEnabled(bool(repo_url))
+        self._update_online_controls()
+
+    def _update_online_controls(self) -> None:
+        has_repo = self._selected_online_repo() is not None
+        self.download_btn.setEnabled(has_repo and not self._downloading)
+        self.cancel_download_btn.setEnabled(self._downloading)
+        self.search_btn.setEnabled(not self._online_searching)
+        self.search_btn.setText("搜索中…" if self._online_searching else "搜索")
+        self._update_online_pager()
+
+    # ------------------------------------------------------------ downloading
+    def _start_download(self) -> None:
+        repo = self._selected_online_repo()
+        if repo is None or self._downloading:
+            return
+        self._save_preferences()
+        revision = self.revision_edit.text().strip() or "main"
+        if self.revision_edit.text().strip() != revision:
+            self.revision_edit.setText(revision)
+        patterns = self.patterns_edit.text().strip() or None
+        token = self.token_edit.text().strip() or None
+        self._downloading = True
+        self._download_request_id += 1
+        request_id = self._download_request_id
+        self._download_repo_id = repo.repo_id
+        cancel_event = threading.Event()
+        self._download_cancel = cancel_event
+        self._set_note_style(self.download_status, TEXT_SECONDARY)
+        status = f"正在准备下载 {repo.repo_id}…"
+        self.download_status.setText(status)
+        self.download_status.setToolTip(status)
+        self.download_path_label.hide()
+        self.download_path_label.setText("")
+        self.download_progress.setRange(0, 0)
+        self.download_progress.setValue(0)
+        self._update_online_controls()
+
+        task = _HFDownloadTask(
+            request_id,
+            repo_id=repo.repo_id,
+            repo_type=repo.repo_type,
+            cache_dir=self._cache_dir,
+            revision=revision,
+            allow_patterns=patterns,
+            token=token,
+            cancel_event=cancel_event,
+        )
+        task.signals.progress.connect(self._on_download_progress)
+        task.signals.done.connect(self._on_download_done)
+        self._download_task = task
+        QThreadPool.globalInstance().start(task)
+
+    def _cancel_download(self) -> None:
+        if not self._downloading or self._download_cancel is None:
+            return
+        self._download_cancel.set()
+        self.cancel_download_btn.setEnabled(False)
+        self._set_note_style(self.download_status, AMBER)
+        self.download_status.setText("正在取消下载…（等待当前分块结束）")
+
+    @Slot(int, object)
+    def _on_download_progress(self, request_id: int, payload: object) -> None:
+        if request_id != self._download_request_id or not self._downloading:
+            return
+        if not isinstance(payload, DownloadProgress):
+            return
+        if payload.phase == "planning":
+            self.download_progress.setRange(0, 0)
+            self._set_note_style(self.download_status, TEXT_SECONDARY)
+            text = f"正在获取 {payload.repo_id} 的文件列表…"
+            self.download_status.setText(text)
+            self.download_status.setToolTip(text)
+            return
+        percent = payload.percent
+        if payload.bytes_total > 0 or payload.files_total > 0:
+            self.download_progress.setRange(0, 100)
+            self.download_progress.setValue(int(percent or 0))
+        else:
+            self.download_progress.setRange(0, 0)
+        if (
+            payload.files_needed == 0 and payload.files_total > 0
+            and payload.bytes_done >= payload.bytes_total
+        ):
+            text = f"文件均已在本地缓存，正在校验 {payload.repo_id}…"
+        elif payload.bytes_total > 0:
+            text = (
+                f"正在下载 {payload.repo_id} · "
+                f"{format_bytes(payload.bytes_done)} / "
+                f"{format_bytes(payload.bytes_total)} · "
+                f"文件 {payload.files_done}/{payload.files_total} · "
+                f"需下载 {payload.files_needed} 个"
+            )
+        else:
+            text = (
+                f"正在下载 {payload.repo_id} · "
+                f"文件 {payload.files_done}/{payload.files_total}"
+            )
+        self._set_note_style(self.download_status, TEXT_SECONDARY)
+        self.download_status.setText(text)
+        self.download_status.setToolTip(text)
+
+    @Slot(int, object)
+    def _on_download_done(self, request_id: int, payload: object) -> None:
+        if request_id != self._download_request_id:
+            return
+        self._downloading = False
+        self._download_cancel = None
+        self._download_task = None
+        repo_id = getattr(self, "_download_repo_id", "")
+
+        if isinstance(payload, DownloadResult):
+            self.download_progress.setRange(0, 100)
+            self.download_progress.setValue(100)
+            if payload.files_needed == 0:
+                status = (
+                    f"下载完成：{payload.repo_id} 已是最新"
+                    f"（{payload.files_total} 个文件均已在本地缓存）"
+                )
+            else:
+                status = (
+                    f"下载完成：{payload.repo_id} · "
+                    f"{payload.files_total} 个文件"
+                    f"（{payload.files_needed} 个已下载，"
+                    f"{format_bytes(payload.bytes_downloaded)}）"
+                )
+            self._set_note_style(self.download_status, GREEN)
+            self.download_status.setText(status)
+            self.download_status.setToolTip(status)
+            self.download_path_label.setText(f"缓存位置：{payload.path}")
+            self.download_path_label.setToolTip(payload.path)
+            self.download_path_label.show()
+            self._show_action_note(
+                f"已下载 / 更新 {payload.repo_id}："
+                f"{payload.files_needed} 个文件，"
+                f"{format_bytes(payload.bytes_downloaded)}",
+                error=False,
+            )
+            self._update_online_controls()
+            self.refresh_cache(manual=False)
+            return
+
+        self.download_path_label.hide()
+        if isinstance(payload, _TaskError):
+            if payload.cancelled:
+                self.download_progress.setRange(0, 100)
+                self._set_note_style(self.download_status, AMBER)
+                text = (
+                    f"已取消下载 {repo_id}；未完成的临时文件可在"
+                    "「本地缓存」页清理。"
+                )
+            else:
+                self.download_progress.setRange(0, 100)
+                self.download_progress.setValue(0)
+                self._set_note_style(self.download_status, RED)
+                text = f"下载失败：{payload.message}"
+        else:
+            self.download_progress.setRange(0, 100)
+            self.download_progress.setValue(0)
+            self._set_note_style(self.download_status, RED)
+            text = "下载失败：返回了未知结果"
+        self.download_status.setText(text)
+        self.download_status.setToolTip(text)
+        self._update_online_controls()
+
+    def shutdown(self) -> None:
+        """Best-effort cancellation hook used when the app closes."""
+        if self._download_cancel is not None:
+            self._download_cancel.set()
+
+
+if __name__ == "__main__":
+    import sys
+
+    app = QApplication(sys.argv)
+    widget = HFCacheMonitorWidget()
+    widget.resize(1200, 760)
+    widget.show()
+    sys.exit(app.exec())
+

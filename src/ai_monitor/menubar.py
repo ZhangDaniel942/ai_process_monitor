@@ -431,6 +431,14 @@ class MenuBarController(QObject):
         self._settings.sync()
 
     def _on_menu_about_to_show(self) -> None:
+        # Ask for a fresh background sample right as the menu opens so the
+        # lightweight menu-bar mode can scan slowly between menu opens.
+        window = getattr(self, "window", None)
+        if window is not None and not getattr(window, "_closing", False):
+            try:
+                window.refresh()
+            except Exception:
+                pass
         # Force-apply the latest tool list right as the menu opens.
         self.update_status(force_tools=True)
 

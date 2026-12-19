@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import os
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
@@ -33,7 +34,8 @@ from .theme import (
 )
 from .widgets import (
     ALIGN_LEFT, DOT_COLOR_ROLE, SORT_ROLE,
-    EmptyOverlay, PillDelegate, SortableTableItem, StyledComboBox, make_item,
+    EmptyOverlay, PillDelegate, SortableTableItem, StyledComboBox,
+    configure_splitter, make_item,
 )
 
 PROJECT_DIRS_KEY = "environment_center/project_dirs"
@@ -118,11 +120,15 @@ class EnvironmentCenterWidget(QWidget):
 
         self._build_ui()
         self._rebuild_project_menu()
+        self._last_scan_at = 0.0
+        # Run the periodic environment scan only while the tab is on screen.
         self._timer = QTimer(self)
         self._timer.setInterval(REFRESH_INTERVAL_MS)
         self._timer.timeout.connect(self._auto_refresh)
-        self._timer.start()
-        QTimer.singleShot(180, lambda: self.refresh_scan(manual=False))
+        self._show_refresh_timer = QTimer(self)
+        self._show_refresh_timer.setSingleShot(True)
+        self._show_refresh_timer.setInterval(180)
+        self._show_refresh_timer.timeout.connect(self._on_show_refresh_timeout)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -377,6 +383,7 @@ class EnvironmentCenterWidget(QWidget):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([980, 620])
+        configure_splitter(splitter)
         layout.addWidget(splitter, 1)
 
     # ------------------------------------------------------------- settings
@@ -497,15 +504,43 @@ class EnvironmentCenterWidget(QWidget):
         self.refresh_scan(manual=True)
 
     # --------------------------------------------------------------- scanning
+    def _is_active(self) -> bool:
+        return bool(self.isVisible() and not self.window().isMinimized())
+
+    def sync_activity(self) -> None:
+        if self._is_active():
+            if not self._timer.isActive():
+                self._timer.start()
+            if not self._show_refresh_timer.isActive():
+                self._show_refresh_timer.start()
+        else:
+            self._timer.stop()
+            self._show_refresh_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_activity()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.sync_activity()
+
+    def _on_show_refresh_timeout(self) -> None:
+        if not self._is_active() or self._refreshing:
+            return
+        if self._last_scanned is None or time.monotonic() - self._last_scan_at >= 1.0:
+            self.refresh_scan(manual=False)
+
     def _auto_refresh(self) -> None:
         # Keep an explicitly revealed sensitive value stable instead of
         # re-masking it every few seconds.
-        if self.isVisible() and not self._refreshing and not self._reveal_sensitive:
+        if self._is_active() and not self._refreshing and not self._reveal_sensitive:
             self.refresh_scan(manual=False)
 
     def refresh_scan(self, manual: bool = False, force: bool = False) -> None:
         if self._refreshing:
             return
+        self._last_scan_at = time.monotonic()
         self._refreshing = True
         selected = self._selected_key
         try:

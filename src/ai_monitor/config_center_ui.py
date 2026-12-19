@@ -38,6 +38,7 @@ from .logos import logo_key_for_category
 from .widgets import (
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, LOGO_KEY_ROLE, SORT_ROLE,
     EmptyOverlay, LogoDelegate, SortableTreeWidgetItem, StyledComboBox,
+    configure_splitter,
 )
 
 FOLDER_ROLE = int(Qt.ItemDataRole.UserRole) + 20
@@ -375,11 +376,17 @@ class ConfigCenterWidget(QWidget):
         self._highlighter: ConfigHighlighter | None = None
 
         self._build_ui()
+        self._last_scan_at = 0.0
+        # Watcher timers only run while this tab is actually on screen.
+        # Hidden tabs (and a hidden/minimized main window) must not wake the
+        # CPU and re-read every config file every two seconds.
         self._timer = QTimer(self)
         self._timer.setInterval(2000)
-        self._timer.timeout.connect(lambda: self.refresh_scan(manual=False))
-        self._timer.start()
-        QTimer.singleShot(150, lambda: self.refresh_scan(manual=False))
+        self._timer.timeout.connect(self._on_auto_timer)
+        self._show_refresh_timer = QTimer(self)
+        self._show_refresh_timer.setSingleShot(True)
+        self._show_refresh_timer.setInterval(150)
+        self._show_refresh_timer.timeout.connect(self._on_show_refresh_timeout)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -694,9 +701,66 @@ class ConfigCenterWidget(QWidget):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([840, 700])
+        configure_splitter(splitter)
         layout.addWidget(splitter, 1)
 
     # ------------------------------------------------------------------ scanning
+    def _is_active(self) -> bool:
+        return bool(self.isVisible() and not self.window().isMinimized())
+
+    def sync_activity(self) -> None:
+        """Start/stop watcher timers to match real on-screen visibility."""
+        if self._is_active():
+            if not self._timer.isActive():
+                self._timer.start()
+            if not self._show_refresh_timer.isActive() and not self._editing:
+                self._show_refresh_timer.start()
+        else:
+            self._timer.stop()
+            self._show_refresh_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_activity()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.sync_activity()
+
+    def _on_auto_timer(self) -> None:
+        if self._is_active() and not self._editing:
+            self.refresh_scan(manual=False)
+
+    def _on_show_refresh_timeout(self) -> None:
+        if not self._is_active() or self._editing:
+            return
+        # The main window also refreshes on tab switch; skip a second scan if
+        # one just happened.
+        if not self._initial_scan_done or time.monotonic() - self._last_scan_at >= 1.0:
+            self.refresh_scan(manual=False)
+
+    @staticmethod
+    def _snapshot_from_entry(entry: ConfigEntry) -> dict:
+        """Build a change-detection snapshot from the just-read entry.
+
+        ``discover_configs`` already stat'ed and read (and hashed) every file,
+        so re-reading them here would double the watcher's disk/CPU cost.
+        """
+        if not entry.exists:
+            return {"exists": False}
+        if entry.content is not None and entry.sha256:
+            sha = entry.sha256
+        else:
+            sha = f"meta:{entry.size}:{entry.mtime_ns}"
+        return {
+            "exists": True,
+            "mtime": entry.mtime,
+            "mtime_ns": entry.mtime_ns,
+            "size": entry.size,
+            "mode": entry.mode,
+            "sha": sha,
+        }
+
     def _snapshot_of(self, path: str) -> dict:
         try:
             st = os.stat(path)
@@ -716,8 +780,9 @@ class ConfigCenterWidget(QWidget):
     def refresh_scan(self, manual: bool = False, force: bool = False) -> None:
         if self._editing:
             return
+        self._last_scan_at = time.monotonic()
         try:
-            discovered = discover_configs()
+            discovered = discover_configs(previous=self._entries)
         except Exception as exc:
             self.list_note.setText(f"扫描失败：{exc}")
             return
@@ -757,7 +822,7 @@ class ConfigCenterWidget(QWidget):
 
         # Detect new / modified / restored files
         for path, entry in current.items():
-            snap = self._snapshot_of(path)
+            snap = self._snapshot_from_entry(entry)
             prev = self._snapshots.get(path)
             content_bytes = entry.content
             new_bytes = content_bytes
@@ -799,8 +864,7 @@ class ConfigCenterWidget(QWidget):
         # For files newly discovered after first scan, keep a snapshot even if unchanged.
         for path, entry in current.items():
             if path not in self._snapshots:
-                snap = self._snapshot_of(path)
-                self._snapshots[path] = snap
+                self._snapshots[path] = self._snapshot_from_entry(entry)
                 self._cached_bytes[path] = entry.content
 
         dirty = force or first or events_added or (set(current) != previous_paths)
