@@ -102,6 +102,17 @@ cp -R "dist/AI Process Monitor.app" /Applications/
 - The bundle is ad-hoc signed, which is fine for personal use on the same Mac. Distributing it to other Macs requires Developer ID signing and notarization.
 - The app uses the same database path, so history, sessions, and idle-duration state survive rebuilds.
 - Quit any `uv run ai-monitor` instance before launching the app so only one monitor writes samples.
+- Run `./packaging/package_release.sh` after building to create the release DMG, ZIP and `SHA256SUMS` under `dist/release/`.
+
+### Automated GitHub Releases
+
+Pushing to `main` (or running the **Build and Release** workflow manually) triggers `.github/workflows/release.yml`:
+
+1. Runs the test suite on an Apple Silicon `macos-15` runner.
+2. Builds the `.app` with PyInstaller and packages `AI-Process-Monitor-v<version>-macOS-arm64.dmg`, `AI-Process-Monitor-v<version>-macOS-arm64.zip` and `SHA256SUMS` via `./packaging/package_release.sh`.
+3. Publishes the GitHub Release for tag `v<version>` using the version in `pyproject.toml`, or replaces the assets of that release if it already exists.
+
+To publish a new version, update `version` in `pyproject.toml` (and keep the in-app version label and README download names in sync), commit, and push to `main`. A push without a version bump refreshes the existing release's assets without moving its tag. The workflow uses the built-in `GITHUB_TOKEN` (`contents: write`) and needs no extra repository secrets.
 
 ### Menu bar (macOS)
 
@@ -237,6 +248,17 @@ cp -R "dist/AI Process Monitor.app" /Applications/
 - 应用包为临时签名，适合在本机个人使用；分发到其他 Mac 需要 Developer ID 签名与 Apple 公证。
 - 应用使用同一个数据库路径，因此历史数据、会话和空闲时长状态在重新构建后仍会保留。
 - 启动 `.app` 前请退出所有 `uv run ai-monitor` 实例，避免多个监控实例同时写入采样数据。
+- 构建后可运行 `./packaging/package_release.sh`，在 `dist/release/` 生成发布用 DMG、ZIP 与 `SHA256SUMS`。
+
+### GitHub 自动发布 Release
+
+推送到 `main`（或手动运行 **Build and Release** workflow）会触发 `.github/workflows/release.yml`：
+
+1. 在 Apple Silicon `macos-15` runner 上运行完整测试；
+2. 通过 PyInstaller 构建 `.app`，并调用 `./packaging/package_release.sh` 生成 `AI-Process-Monitor-v<version>-macOS-arm64.dmg`、`AI-Process-Monitor-v<version>-macOS-arm64.zip` 和 `SHA256SUMS`；
+3. 按 `pyproject.toml` 中的版本号发布/更新标签为 `v<version>` 的 GitHub Release（已存在时覆盖安装包资产，不移动标签）。
+
+发布新版本时，先更新 `pyproject.toml` 的 `version`（并同步应用内版本标签及 README 中的下载文件名），提交后推送到 `main` 即可。若版本号未变化，推送会重新构建并更新当前版本 Release 的安装包。工作流使用内置 `GITHUB_TOKEN`（`contents: write`），无需额外配置 Secrets。
 
 ### 菜单栏（macOS）
 
