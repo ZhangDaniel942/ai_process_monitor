@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime
 
 from PySide6.QtCore import (
@@ -58,6 +60,8 @@ SEARCH_DEBOUNCE_MS = 200
 SELF_PROFILE_FLUSH_MS = 60000
 SCAN_AUTO_COALESCE_SECONDS = 0.3
 PROCESS_ROW_HEIGHT = 40
+# Category label used to identify the monitor's own process in the process tree.
+SELF_PROCESS_CATEGORY = "监控自身"
 REFRESH_INTERVAL_OPTIONS = (
     ("1 秒", 1000),
     ("2.5 秒", 2500),
@@ -1018,7 +1022,7 @@ class MainWindow(QMainWindow):
                 "tracker.sample", (time.perf_counter() - sample_started) * 1000.0
             )
             checked = self.ai_only.isChecked()
-            self.last_rows = [r for r in self.all_rows if r.ai_related] if checked else list(self.all_rows)
+            self.last_rows = self._rows_for_display(checked)
             background = self._is_background_mode()
             if background:
                 # Keep monitoring/session tracking running, but skip hidden
@@ -1095,10 +1099,40 @@ class MainWindow(QMainWindow):
         self._update_refresh_timer()
         self._update_summary_and_status()
 
+    @staticmethod
+    def _display_process_row(row):
+        """Label the monitor's own process so it is recognizable in the list."""
+        if row.pid == os.getpid():
+            return replace(
+                row,
+                category=SELF_PROCESS_CATEGORY,
+                ai_related=False,
+                root_pid=row.pid,
+                is_root=True,
+                total_cpu=row.cpu,
+                total_memory_mb=row.memory_mb,
+            )
+        return row
+
+    def _rows_for_display(self, ai_only: bool) -> list:
+        rows = [r for r in self.all_rows if r.ai_related] if ai_only else list(self.all_rows)
+        self_pid = os.getpid()
+        self_row = next((r for r in self.all_rows if r.pid == self_pid), None)
+        if self_row is None:
+            return rows
+        display_row = self._display_process_row(self_row)
+        if any(r.pid == self_pid for r in rows):
+            return [display_row if r.pid == self_pid else r for r in rows]
+        if ai_only:
+            # Keep the monitor itself visible in the list even when the
+            # AI-only filter hides other non-AI processes.
+            rows.append(display_row)
+        return rows
+
     def _on_ai_only_toggled(self, checked: bool) -> None:
         if not self.all_rows:
             return
-        self.last_rows = [r for r in self.all_rows if r.ai_related] if checked else list(self.all_rows)
+        self.last_rows = self._rows_for_display(checked)
         self._update_summary_and_status()
         if self.tabs.currentWidget() is self.process_tab:
             self.render_processes()
@@ -1438,6 +1472,7 @@ class MainWindow(QMainWindow):
             return
         query = self.search.text().strip().lower()
         rows = self.last_rows
+        self_pid = os.getpid()
         # Drop checked PIDs that no longer exist so batch-kill never targets a
         # stale/reused PID.
         visible_pids = {row.pid for row in rows}
@@ -1445,6 +1480,10 @@ class MainWindow(QMainWindow):
         rows_by_pid = {row.pid: row for row in rows}
         children: dict[int, list] = {}
         for row in rows:
+            # The monitor's own row always stays a top-level entry so it is
+            # visible even when its parent process is filtered out.
+            if row.pid == self_pid:
+                continue
             children.setdefault(row.ppid, []).append(row)
         for values in children.values():
             values.sort(key=lambda r: (not r.ai_related, r.name.lower(), r.pid))
@@ -1459,6 +1498,8 @@ class MainWindow(QMainWindow):
                 if query in haystack:
                     matched.add(row.pid)
             for pid in list(matched):
+                if pid == self_pid:
+                    continue
                 parent = rows_by_pid.get(pid)
                 while parent is not None:
                     parent = rows_by_pid.get(parent.ppid)
@@ -1475,7 +1516,7 @@ class MainWindow(QMainWindow):
         # tree (1000+ nodes) never paints thousands of rows on every refresh.
         expand_pids: set[int] = set()
         for row in rows:
-            if not row.ai_related:
+            if not row.ai_related or row.pid == self_pid:
                 continue
             pid = row.pid
             while pid not in expand_pids:
@@ -1534,6 +1575,7 @@ class MainWindow(QMainWindow):
                 return
             visited.add(row.pid)
             is_root = row.pid == row.root_pid and row.ai_related
+            is_self = row.pid == self_pid
             is_group_root = row.pid == row.root_pid
             is_system = getattr(row, "is_system", False)
             idle_seconds = getattr(row, "idle_seconds", None)
@@ -1572,6 +1614,8 @@ class MainWindow(QMainWindow):
             item.setToolTip(0, row.command or row.name)
             item.setToolTip(2, row.category or "")
             item.setToolTip(4, "系统进程：由 root 或系统账户运行，结束前请谨慎" if is_system else "用户进程")
+            if is_self:
+                item.setToolTip(3, "监控自身：当前运行的 AI Process Monitor 进程")
             item.setToolTip(14, row.command or "")
             item.setFont(14, QFont(command_font))
             item.setForeground(14, QColor("#64748B"))
@@ -1582,6 +1626,10 @@ class MainWindow(QMainWindow):
                 name_font.setBold(True)
                 item.setFont(0, name_font)
                 item.setForeground(0, QColor(ACCENT_HOVER))
+            elif is_self:
+                name_font = item.font(0)
+                name_font.setBold(True)
+                item.setFont(0, name_font)
             if parent_item is None:
                 tree.addTopLevelItem(item)
             else:
@@ -1598,7 +1646,11 @@ class MainWindow(QMainWindow):
                 )
 
         for row in sorted(rows, key=lambda r: (r.ppid, r.pid)):
-            if row.pid not in visited and row.ppid not in rows_by_pid and (not query or row.pid in matched):
+            if (
+                row.pid not in visited
+                and (row.pid == self_pid or row.ppid not in rows_by_pid)
+                and (not query or row.pid in matched)
+            ):
                 add_node(row)
         for row in rows:
             if row.pid not in visited and (not query or row.pid in matched):
@@ -1798,6 +1850,8 @@ class MainWindow(QMainWindow):
 
     def _show_process_detail(self, row) -> None:
         refresh_process_row_details(row)
+        if row.pid == os.getpid():
+            row.category = SELF_PROCESS_CATEGORY
         child_count = len(self._descendant_pids(row.pid))
         dialog = ProcessDetailDialog(
             row,
@@ -1830,6 +1884,7 @@ class MainWindow(QMainWindow):
                 "进程可能已退出，或当前权限不足。",
             )
             return
+        row = self._display_process_row(row)
         labels: list[str] = []
         for entry in getattr(self.port_monitor, "_entries", []):
             if entry.pid != pid:

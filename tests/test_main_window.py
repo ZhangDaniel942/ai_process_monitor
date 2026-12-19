@@ -12,12 +12,13 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QApplication
 
 import ai_monitor.app as app_module
 import ai_monitor.port_monitor_ui as port_ui
 import ai_monitor.tracker as tracker_module
+from ai_monitor.collector import ProcessRow
 from ai_monitor.port_monitor import empty_snapshot
 from ai_monitor.self_profile import SelfProfileSnapshot, StageProfile
 from ai_monitor.theme import apply_theme
@@ -206,6 +207,85 @@ class MainWindowPowerTests(unittest.TestCase):
         window.refresh()
         self._wait_idle()
         self.assertEqual(calls, [False])
+
+    def test_monitor_own_process_is_appended_to_process_list(self) -> None:
+        window = self.window
+        self_pid = os.getpid()
+        self_row = ProcessRow(
+            pid=self_pid,
+            ppid=999001,  # stays top-level even if its parent is listed too
+            name="AI Process Monitor",
+            command="/Applications/AI Process Monitor.app/Contents/MacOS/AI Process Monitor",
+            cpu=1.5,
+            memory_mb=88.0,
+            started="2026-12-19 10:00:00",
+            status="running",
+            ai_related=False,
+        )
+        ai_row = ProcessRow(
+            pid=999001,
+            ppid=1,
+            name="node",
+            command="node /opt/opencode/bin/opencode",
+            cpu=5.0,
+            memory_mb=120.0,
+            started="2026-12-19 10:01:00",
+            status="running",
+            ai_related=True,
+            category="OpenCode",
+            root_pid=999001,
+            is_root=True,
+            total_cpu=5.0,
+            total_memory_mb=120.0,
+        )
+        window.show()
+        self.app.processEvents()
+        self._wait_idle()
+        with mock.patch.object(
+            app_module, "collect_processes", return_value=[self_row, ai_row]
+        ):
+            window.refresh()
+            self._wait_idle()
+            window.tabs.setCurrentWidget(window.process_tab)
+            self.app.processEvents()
+            self._wait_idle()
+
+        self.assertEqual([r.pid for r in window.last_rows], [999001, self_pid])
+        self.assertEqual(window.last_rows[1].category, "监控自身")
+        self.assertEqual(window.last_rows[1].root_pid, self_pid)
+        self.assertFalse(window.last_rows[1].ai_related)
+        self.assertEqual(self_row.category, "")
+
+        def find_items() -> dict[int, list]:
+            found: dict[int, list] = {}
+
+            def walk(item) -> None:
+                pid = item.data(0, Qt.ItemDataRole.UserRole)
+                found.setdefault(pid, []).append(item)
+                for i in range(item.childCount()):
+                    walk(item.child(i))
+
+            for i in range(window.tree.topLevelItemCount()):
+                walk(window.tree.topLevelItem(i))
+            return found
+
+        items = find_items()
+        self.assertIn(self_pid, items)
+        self_item = items[self_pid][0]
+        self.assertIsNone(self_item.parent())
+        self.assertEqual(self_item.text(3), "监控自身")
+        self.assertEqual(self_item.text(5), "1.5")
+        self.assertEqual(self_item.text(6), "88.0")
+        self.assertEqual(self_item.text(14), self_row.command)
+        self.assertTrue(window.ai_only.isChecked())
+        self.assertNotIn(self_pid, [r.pid for r in window.all_rows if r.ai_related])
+
+        # Switching to all processes must not duplicate the monitor row.
+        window.ai_only.setChecked(False)
+        self.app.processEvents()
+        items = find_items()
+        self.assertEqual(len(items[self_pid]), 1)
+        self.assertEqual(len(window.last_rows), 2)
 
     def test_all_tab_order_is_preserved_and_self_profile_lives_in_about(self) -> None:
         window = self.window
