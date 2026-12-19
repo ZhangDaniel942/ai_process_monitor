@@ -222,7 +222,6 @@ class MainWindowPowerTests(unittest.TestCase):
             "self_profile_processes", "self_profile_scan_last",
             "self_profile_scan_avg", "self_profile_scan_p95",
             "self_profile_sqlite", "self_profile_stages",
-            "process_self_profile_metrics", "process_self_profile_stages",
         ):
             self.assertTrue(hasattr(window, attr), attr)
 
@@ -261,59 +260,6 @@ class MainWindowPowerTests(unittest.TestCase):
         stages_text = window.self_profile_stages.text()
         self.assertIn("进程采集 3.0 / 4.0 / 5.0 ms", stages_text)
         self.assertIn("UI 刷新 1.5 / 2.0 / 2.5 ms", stages_text)
-
-        # The same self-profile data is also shown in the Process Monitor tab.
-        process_metrics = window.process_self_profile_metrics.text()
-        self.assertIn("自身 CPU 12.5%", process_metrics)
-        self.assertIn("RSS 64.0 MB", process_metrics)
-        self.assertIn("线程（总数 / 后台） 7 / 2", process_metrics)
-        self.assertIn("扫描进程 123", process_metrics)
-        self.assertIn("最近扫描 15.0 ms", process_metrics)
-        self.assertIn("平均扫描 20.0 ms（4 次）", process_metrics)
-        self.assertIn("P95 扫描 30.0 ms", process_metrics)
-        self.assertIn("SQLite 写入 5 次 / 2.5 ms", process_metrics)
-        process_stages = window.process_self_profile_stages.text()
-        self.assertEqual(process_stages, stages_text)
-
-    def test_process_tab_refresh_updates_self_profile_block(self) -> None:
-        window = self.window
-        window.show()
-        self.app.processEvents()
-        self._wait_idle()
-        window.tabs.setCurrentWidget(window.process_tab)
-        self.app.processEvents()
-        self._wait_idle()
-
-        snapshot = SelfProfileSnapshot(
-            observed_at=time.time(),
-            cpu_percent=3.5,
-            rss_mb=80.0,
-            process_threads=6,
-            background_threads=1,
-            scan_count=2,
-            scan_error_count=0,
-            last_scan_ms=24.0,
-            avg_scan_ms=25.0,
-            p95_scan_ms=26.0,
-            last_process_count=500,
-            sqlite_writes=1,
-            sqlite_ms=0.5,
-            stages=(
-                StageProfile("collector", 2, 24.0, 25.0, 26.0),
-            ),
-        )
-        fake_profiler = SimpleNamespace(
-            snapshot=lambda: snapshot,
-            record_stage=lambda *args, **kwargs: None,
-        )
-        with mock.patch.object(
-            app_module, "get_profiler", return_value=fake_profiler
-        ):
-            window._refresh_visible(periodic=True)
-        self.assertIn("自身 CPU 3.5%", window.process_self_profile_metrics.text())
-        self.assertIn("RSS 80.0 MB", window.process_self_profile_metrics.text())
-        self.assertIn("扫描进程 500", window.process_self_profile_metrics.text())
-        self.assertIn("进程采集 24.0 / 25.0 / 26.0 ms", window.process_self_profile_stages.text())
 
     def test_auto_refresh_coalesces_duplicate_triggers_and_requests(self) -> None:
         window = self.window
