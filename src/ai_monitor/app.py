@@ -2045,6 +2045,18 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event):
         super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange:
+            # Focus can return from another app without any window state
+            # change (Cmd-Tab / Dock click). Treat that as a foreground return
+            # and request a coalesced scan so the visible data is refreshed.
+            if (
+                self.isActiveWindow()
+                and self.isVisible()
+                and not self._closing
+                and hasattr(self, "timer")
+            ):
+                self._request_auto_refresh()
+            return
         if event.type() != QEvent.Type.WindowStateChange:
             return
         if not hasattr(self, "timer"):

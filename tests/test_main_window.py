@@ -12,6 +12,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication
 
 import ai_monitor.app as app_module
@@ -307,6 +308,48 @@ class MainWindowPowerTests(unittest.TestCase):
             window._rescan_pending = False
             window.tabs.setCurrentWidget(original_current)
             self.app.processEvents()
+
+    def test_activation_change_triggers_coalesced_refresh(self) -> None:
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        self._wait_idle()
+        calls: list[tuple[int, bool]] = []
+        window.scan_requested.connect(
+            lambda scan_id, include_ports: calls.append((scan_id, include_ports))
+        )
+
+        # Becoming active (e.g. Cmd-Tab / Dock click) requests a scan even
+        # though no show or window-state event fired.
+        window._last_scan_started_at = 0.0
+        window._last_scan_finished_at = 0.0
+        with mock.patch.object(window, "isActiveWindow", return_value=True):
+            QApplication.sendEvent(window, QEvent(QEvent.Type.ActivationChange))
+        self.app.processEvents()
+        self._wait_idle()
+        self.assertEqual(len(calls), 1)
+
+        # An inactive window ignores the same event.
+        calls.clear()
+        window._last_scan_started_at = 0.0
+        window._last_scan_finished_at = 0.0
+        with mock.patch.object(window, "isActiveWindow", return_value=False):
+            QApplication.sendEvent(window, QEvent(QEvent.Type.ActivationChange))
+        self.app.processEvents()
+        self._wait_idle()
+        self.assertEqual(calls, [])
+
+        # Hidden windows do not scan on activation either.
+        window.hide()
+        self.app.processEvents()
+        calls.clear()
+        window._last_scan_started_at = 0.0
+        window._last_scan_finished_at = 0.0
+        with mock.patch.object(window, "isActiveWindow", return_value=True):
+            QApplication.sendEvent(window, QEvent(QEvent.Type.ActivationChange))
+        self.app.processEvents()
+        self._wait_idle()
+        self.assertEqual(calls, [])
 
     def test_background_mode_skips_ui_rebuilds_but_keeps_tracking(self) -> None:
         window = self.window
