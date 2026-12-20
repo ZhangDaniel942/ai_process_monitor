@@ -11,7 +11,6 @@
 Unicode True
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-SetShellVarContext current
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
@@ -50,6 +49,14 @@ InstallDirRegKey HKCU "${APP_REG_KEY}" "InstallDir"
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+  SetShellVarContext current
+FunctionEnd
+
+Function un.onInit
+  SetShellVarContext current
+FunctionEnd
 
 Section "AI Process Monitor (required)" SecMain
   SectionIn RO
