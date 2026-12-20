@@ -6,9 +6,10 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from .platform_support import app_data_dir
 from .self_profile import SelfProfileSnapshot, get_profiler
 
-DB_PATH = Path.home() / "Library" / "Application Support" / "AIProcessMonitor" / "history.sqlite3"
+DB_PATH = app_data_dir() / "history.sqlite3"
 # CPU usage (percent) below this value is treated as idle for idle-duration tracking.
 IDLE_CPU_THRESHOLD = 0.5
 SELF_PROFILE_RETENTION_DAYS = 7

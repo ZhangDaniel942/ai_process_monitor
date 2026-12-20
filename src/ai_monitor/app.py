@@ -22,10 +22,11 @@ from .accessibility import install_safe_item_view_accessibility
 from .chart import HistoryChart
 from .collector import (
     collect_launch_services, collect_listening_ports, collect_process_row,
-    collect_processes, enrich_ports, load_system_launch_services,
-    load_system_launch_services_native, refresh_process_row_details,
-    terminate_process,
+    collect_processes, collect_windows_services, enrich_ports,
+    load_system_launch_services, load_system_launch_services_native,
+    refresh_process_row_details, terminate_process,
 )
+from . import platform_support
 from .config_center_ui import ConfigCenterWidget
 from .environment_center_ui import EnvironmentCenterWidget
 from .hf_cache_ui import HFCacheMonitorWidget
@@ -134,7 +135,7 @@ class LaunchSignals(QObject):
 
 
 class LaunchTask(QRunnable):
-    """Reads user + system launchd services in the global thread pool."""
+    """Reads background services (launchd or Windows services)."""
 
     def __init__(self, request_id: int):
         super().__init__()
@@ -143,7 +144,10 @@ class LaunchTask(QRunnable):
 
     def run(self) -> None:
         try:
-            data = collect_launch_services()
+            if platform_support.is_windows():
+                data = collect_windows_services()
+            else:
+                data = collect_launch_services()
         except Exception as exc:
             data = {
                 "user": [], "system": [],
@@ -240,7 +244,7 @@ class MainWindow(QMainWindow):
         self._build_about_tab()
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
-        # macOS menu bar (status item), modeled after cc-switch's tray.
+        # Platform system tray (menu bar on macOS), modeled after cc-switch.
         self.menubar = MenuBarController(self)
         self.hide_btn.setVisible(self.menubar.is_tray_available())
 
@@ -248,10 +252,12 @@ class MainWindow(QMainWindow):
         for sequence in ("Meta+R", "Ctrl+R", "F5"):
             shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.activated.connect(self.refresh)
-        find_shortcut = QShortcut(QKeySequence("Meta+F"), self)
-        find_shortcut.activated.connect(self._focus_search)
-        close_shortcut = QShortcut(QKeySequence("Meta+W"), self)
-        close_shortcut.activated.connect(self.close)
+        for sequence in ("Meta+F", "Ctrl+F"):
+            find_shortcut = QShortcut(QKeySequence(sequence), self)
+            find_shortcut.activated.connect(self._focus_search)
+        for sequence in ("Meta+W", "Ctrl+W"):
+            close_shortcut = QShortcut(QKeySequence(sequence), self)
+            close_shortcut.activated.connect(self.close)
         for sequence in ("Delete", "Backspace"):
             kill_shortcut = QShortcut(QKeySequence(sequence), self.tree)
             kill_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
@@ -304,7 +310,9 @@ class MainWindow(QMainWindow):
         titles.setSpacing(1)
         title = QLabel("AI Process Monitor")
         title.setObjectName("appTitle")
-        subtitle = QLabel("macOS · AI 进程、资源占用与 Agent 会话实时监控")
+        subtitle = QLabel(
+            f"{platform_support.platform_name()} · AI 进程、资源占用与 Agent 会话实时监控"
+        )
         subtitle.setObjectName("appSubtitle")
         titles.addWidget(title)
         titles.addWidget(subtitle)
@@ -314,10 +322,13 @@ class MainWindow(QMainWindow):
         # The header is reserved for window-wide actions only.  Data and
         # refresh controls belong to the tab that owns them, so switching
         # tabs never moves the tab bar itself.
-        self.hide_btn = QPushButton("隐藏到菜单栏")
+        self.hide_btn = QPushButton(f"隐藏到{platform_support.tray_name()}")
         self.hide_btn.setObjectName("compactButton")
         self.hide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.hide_btn.setToolTip("隐藏主窗口并驻留菜单栏，监控继续在后台运行（⌘W）")
+        self.hide_btn.setToolTip(
+            f"隐藏主窗口并驻留{platform_support.tray_name()}，监控继续在后台运行"
+            f"（{platform_support.shortcut_modifier()}+W）"
+        )
         self.hide_btn.clicked.connect(self._hide_to_menubar)
         header.addWidget(self.hide_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -506,7 +517,9 @@ class MainWindow(QMainWindow):
         self.refresh_btn = QPushButton("立即刷新")
         self.refresh_btn.setObjectName("primaryButton")
         self.refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.refresh_btn.setToolTip("立即重新采集进程信息（⌘R 或 F5）")
+        self.refresh_btn.setToolTip(
+            f"立即重新采集进程信息（{platform_support.shortcut_modifier()}+R 或 F5）"
+        )
         self.refresh_btn.clicked.connect(self.refresh)
         bar.addWidget(self.refresh_btn)
         panel_layout.addLayout(bar)
@@ -542,10 +555,18 @@ class MainWindow(QMainWindow):
         self.kill_btn.setObjectName("dangerOutlineButton")
         self.kill_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.kill_btn.setEnabled(False)
-        self.kill_btn.setToolTip(
-            "结束「进程监控」中已勾选的进程（勾选多行可批量结束，发送 SIGTERM，Delete 快捷键）；"
-            "未勾选时会结束当前选中的进程；右键可选择强制结束或结束进程树"
-        )
+        if platform_support.is_windows():
+            kill_tooltip = (
+                "结束「进程监控」中已勾选的进程（勾选多行可批量结束，Delete 快捷键；"
+                "Windows 上为直接终止）；未勾选时会结束当前选中的进程；"
+                "右键可选择强制结束或结束进程树"
+            )
+        else:
+            kill_tooltip = (
+                "结束「进程监控」中已勾选的进程（勾选多行可批量结束，发送 SIGTERM，Delete 快捷键）；"
+                "未勾选时会结束当前选中的进程；右键可选择强制结束或结束进程树"
+            )
+        self.kill_btn.setToolTip(kill_tooltip)
         self.kill_btn.clicked.connect(self._kill_selected_process)
         filters.addWidget(self.kill_btn)
         panel_layout.addLayout(filters)
@@ -704,9 +725,10 @@ class MainWindow(QMainWindow):
         panel_layout.setSpacing(10)
         bar = QHBoxLayout()
         bar.setSpacing(8)
-        title = QLabel("macOS launchd 后台服务")
+        self._windows_services = platform_support.is_windows()
+        title = QLabel(platform_support.services_title())
         title.setObjectName("panelTitle")
-        hint = QLabel("用户级 LaunchAgents 与系统级 LaunchDaemons · 已注册 / 运行中 / 已退出")
+        hint = QLabel(platform_support.services_hint())
         hint.setObjectName("panelHint")
         bar.addWidget(title)
         bar.addSpacing(4)
@@ -724,6 +746,7 @@ class MainWindow(QMainWindow):
         self.system_button = QPushButton("读取系统级")
         self.system_button.setToolTip("系统级服务需要管理员权限，点击后可按需输入密码")
         self.system_button.clicked.connect(self._read_system_services)
+        self.system_button.setVisible(not self._windows_services)
         bar.addWidget(self.launch_filter)
         bar.addWidget(self.launch_button)
         bar.addWidget(self.system_button)
@@ -731,7 +754,8 @@ class MainWindow(QMainWindow):
 
         self.launch_table = QTableWidget(0, 6)
         self.launch_table.setHorizontalHeaderLabels([
-            "级别", "状态", "所属程序", "服务名", "PID", "退出状态",
+            "级别", "状态", "所属程序", "服务名", "PID",
+            platform_support.services_last_header(),
         ])
         self._configure_table(self.launch_table, row_height=PROCESS_ROW_HEIGHT)
         header = self.launch_table.horizontalHeader()
@@ -755,7 +779,7 @@ class MainWindow(QMainWindow):
         self.launch_table.setItemDelegateForColumn(0, PillDelegate(self.launch_table))
         self.launch_table.setItemDelegateForColumn(1, PillDelegate(self.launch_table))
         panel_layout.addWidget(self.launch_table, 1)
-        self.launch_note = QLabel("正在读取 launchctl，请稍候…")
+        self.launch_note = QLabel(platform_support.services_loading_text())
         self.launch_note.setObjectName("mutedNote")
         self.launch_note.setWordWrap(True)
         panel_layout.addWidget(self.launch_note)
@@ -800,30 +824,64 @@ class MainWindow(QMainWindow):
         title_row.setSpacing(10)
         title = QLabel("AI Process Monitor")
         title.setStyleSheet("font-size: 22px; font-weight: 700; color: #0F172A;")
-        version = QLabel("v0.7.0")
+        version = QLabel(f"v{platform_support.app_version()}")
         version.setObjectName("versionChip")
         title_row.addWidget(title)
         title_row.addWidget(version, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
         head_text.addLayout(title_row)
-        desc = QLabel("本地运行的 macOS AI 进程监控工具，用于观察 AI 工具及其子进程的资源占用和 Agent 会话生命周期，并可按需结束进程。")
+        desc = QLabel(
+            f"本地运行的 {platform_support.platform_name()} AI 进程监控工具，"
+            "用于观察 AI 工具及其子进程的资源占用和 Agent 会话生命周期，并可按需结束进程。"
+        )
         desc.setObjectName("infoText")
         desc.setWordWrap(True)
         head_text.addWidget(desc)
         head.addLayout(head_text, 1)
         layout.addLayout(head)
 
+        is_windows = platform_support.is_windows()
+        modifier = platform_support.shortcut_modifier()
+        file_manager = platform_support.file_manager_name()
+        termination_feature = (
+            "支持对多个勾选进程批量结束（一次确认）；Windows 上结束进程为直接终止，"
+            "操作前会再次确认，系统进程会额外警示；受 Windows 权限限制，部分系统进程无法结束。"
+            if is_windows else
+            "支持对多个勾选进程批量结束（一次确认）；支持发送 SIGTERM 或 SIGKILL 结束进程，"
+            "操作前会再次确认，系统进程会额外警示；受 macOS 权限限制，部分系统进程无法结束。"
+        )
+        config_feature = (
+            "自动发现并监控用户目录及 %APPDATA% 下的重要配置文件，支持查看、语法高亮、"
+            "内置编辑、修改前自动备份、历史版本恢复、敏感信息脱敏、配置关联与异常 / 失效 / 重复配置分析；"
+            "Windows 系统级配置文件仅只读展示。"
+            if is_windows else
+            "自动发现并监控用户目录下的重要配置文件，支持查看、语法高亮、内置编辑、"
+            "修改前自动备份、历史版本恢复、敏感信息脱敏、配置关联与异常 / 失效 / 重复配置分析。"
+        )
+        services_feature = (
+            "只读列出 Windows 服务（来自系统服务管理接口），显示运行状态、所属程序、"
+            "服务名、PID 与启动类型；不提供启动、停止或修改服务操作。"
+            if is_windows else
+            "只读列出 macOS 用户级与系统级 launchd 服务，显示级别、状态、所属程序、"
+            "服务名、PID 与退出状态。"
+        )
+        termination_safety = (
+            "Windows 上结束进程为直接终止，不会执行应用层清理。"
+            if is_windows else
+            "向所选进程发送 SIGTERM / SIGKILL 信号。"
+        )
         features = [
             ("AI 工具总览", "按工具汇总进程数、CPU、内存和运行状态，双击可跳转到对应进程树。"),
             ("资源历史趋势", "每 15 秒记录一次各 AI 工具组的 CPU 与内存，保留最近 7 天；图表中两项指标各自独立缩放以展示趋势。"),
             ("进程详情", "双击进程可查看完整命令行、可执行文件、工作目录、用户、监听端口、RSS/VSZ 与空闲时长，并可直接结束该进程。"),
-            ("进程树", "按 PID / PPID 展示父子关系，显示 CPU、RSS/VSZ、空闲时长与进程组资源汇总，并标注系统 / 用户进程；勾选复选框或 Shift/Cmd 多选后，可一键批量结束所选进程；右键菜单可结束单个进程或整个进程树。"),
-            ("端口监控", "读取当前用户可见的 TCP LISTEN 与 UDP 本地端口，展示端口号、协议、监听地址、进程名、PID、完整路径和启动时间；支持端口 / 进程搜索、TCP / UDP 筛选、自动刷新、端口反向查询，并可直接打开进程详情或跳转到进程监控。"),
+            ("进程树", f"按 PID / PPID 展示父子关系，显示 CPU、RSS/VSZ、空闲时长与进程组资源汇总，并标注系统 / 用户进程；勾选复选框或 Shift/{modifier} 多选后，可一键批量结束所选进程；右键菜单可结束单个进程或整个进程树。"),
+            ("端口监控" if not is_windows else "端口监控", "读取当前用户可见的 TCP LISTEN 与 UDP 本地端口，展示端口号、协议、监听地址、进程名、PID、完整路径和启动时间；支持端口 / 进程搜索、TCP / UDP 筛选、自动刷新、端口反向查询，并可直接打开进程详情或跳转到进程监控。"),
             ("Agent 会话", "按主进程 PID + 启动时间识别会话并持久化保存，记录时长、峰值 CPU、峰值内存与峰值进程数。"),
-            ("结束进程", "支持对多个勾选进程批量结束（一次确认）；支持发送 SIGTERM 或 SIGKILL 结束进程，操作前会再次确认，系统进程会额外警示；受 macOS 权限限制，部分系统进程无法结束。"),
-            ("配置中心", "自动发现并监控用户目录下的重要配置文件，支持查看、语法高亮、内置编辑、修改前自动备份、历史版本恢复、敏感信息脱敏、配置关联与异常 / 失效 / 重复配置分析。"),
-            ("环境配置中心", "集中查看当前进程环境变量、代理、包镜像源与开发工具配置；扫描 Shell、pip、uv、npm、Git、Conda、Docker 等常见配置文件，标注生效状态、来源、重复与冲突，敏感信息默认脱敏，并支持打开配置文件 / 所在目录。"),
-            ("HuggingFace 缓存", "查看本地 HuggingFace Hub 缓存仓库、修订、文件与占用空间，支持搜索、按仓库 / 文件删除缓存及清理未完成下载；可在线搜索模型与数据集并下载 / 更新到本地缓存，显示进度并支持取消，不会自动使用 sudo。"),
+            ("结束进程", termination_feature),
+            ("配置中心", config_feature),
+            ("环境配置中心", "集中查看当前进程环境变量、代理、包镜像源与开发工具配置；扫描 Shell / PowerShell、pip、uv、npm、Git、Conda、Docker 等常见配置文件，标注生效状态、来源、重复与冲突，敏感信息默认脱敏，并支持打开配置文件 / 所在目录。"),
+            ("HuggingFace 缓存", "查看本地 HuggingFace Hub 缓存仓库、修订、文件与占用空间，支持搜索、按仓库 / 文件删除缓存及清理未完成下载；可在线搜索模型与数据集并下载 / 更新到本地缓存，显示进度并支持取消，不会自动提权。"),
+            ("后台服务", services_feature),
         ]
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -853,7 +911,7 @@ class MainWindow(QMainWindow):
         code.setObjectName("codeBox")
         code_layout = QHBoxLayout(code)
         code_layout.setContentsMargins(12, 10, 12, 10)
-        db_path = QLabel("~/Library/Application Support/AIProcessMonitor/history.sqlite3")
+        db_path = QLabel(platform_support.shorten_home(platform_support.app_db_path()))
         db_path.setFont(mono_font(12))
         db_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         db_path.setStyleSheet("color: #334155; background: transparent;")
@@ -906,9 +964,8 @@ class MainWindow(QMainWindow):
         self.self_profile_stages.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        self.self_profile_stages.setStyleSheet(
-            "font-family: Menlo; font-size: 11px; color: #475569;"
-        )
+        self.self_profile_stages.setStyleSheet("font-size: 11px; color: #475569;")
+        self.self_profile_stages.setFont(mono_font(11))
         profile_layout.addWidget(self.self_profile_stages)
         profile_note = QLabel(
             "自身性能仅保存在内存环形缓冲中，约每 60 秒批量写入 history.sqlite3 的独立表 "
@@ -919,11 +976,16 @@ class MainWindow(QMainWindow):
         profile_layout.addWidget(profile_note)
         layout.addWidget(profile_card)
 
-        safety = QLabel(
+        safety_text = (
+            "默认只读取本机信息，不会修改 Windows 服务；仅在点击 HuggingFace "
+            "搜索 / 下载时访问网络。只有在你明确确认后，才会删除 HuggingFace "
+            f"本地缓存，或{termination_safety}"
+            if is_windows else
             "默认只读取本机信息，不会修改 launchd 服务；仅在点击 HuggingFace "
             "搜索 / 下载时访问网络。只有在你明确确认后，才会删除 HuggingFace "
             "本地缓存，或向所选进程发送 SIGTERM / SIGKILL 信号。"
         )
+        safety = QLabel(safety_text)
         safety.setObjectName("infoText")
         safety.setWordWrap(True)
         layout.addWidget(safety)
@@ -1819,18 +1881,24 @@ class MainWindow(QMainWindow):
         detail_action = menu.addAction("查看进程详情")
         detail_action.setData("detail")
         menu.addSeparator()
-        term_action = menu.addAction("结束进程（SIGTERM）")
+        term_action = menu.addAction(
+            platform_support.terminate_action_label(False, False)
+        )
         term_action.setData("term")
-        kill_action = menu.addAction("强制结束（SIGKILL）")
+        kill_action = menu.addAction(
+            platform_support.terminate_action_label(True, False)
+        )
         kill_action.setData("kill")
         if child_count:
             menu.addSeparator()
             tree_term_action = menu.addAction(
-                f"结束进程树（SIGTERM，含 {child_count} 个子进程）"
+                f"{platform_support.terminate_action_label(False, True)}"
+                f"，含 {child_count} 个子进程"
             )
             tree_term_action.setData("tree-term")
             tree_kill_action = menu.addAction(
-                f"强制结束进程树（SIGKILL，含 {child_count} 个子进程）"
+                f"{platform_support.terminate_action_label(True, True)}"
+                f"，含 {child_count} 个子进程"
             )
             tree_kill_action.setData("tree-kill")
         chosen = menu.exec(tree.viewport().mapToGlobal(pos))
@@ -1917,7 +1985,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ launchd
     @staticmethod
     def _service_state(service: dict) -> tuple[str, int]:
-        """Map a launchd service record to a display state + sort key."""
+        """Map a service record to a display state + sort key."""
+        if service.get("state_label"):
+            return str(service["state_label"]), int(service.get("state_sort", 1))
         if service["running"]:
             return "运行中", 0
         try:
@@ -1949,6 +2019,8 @@ class MainWindow(QMainWindow):
 
     def _read_system_services(self) -> None:
         """Prompt for admin credentials, then read system-level services."""
+        if self._windows_services:
+            return
         dialog = PasswordDialog(self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1980,6 +2052,15 @@ class MainWindow(QMainWindow):
         self._refresh_launch_ui()
 
     def _launch_summary(self) -> str:
+        if self._windows_services:
+            services = self._system_services
+            running = sum(1 for service in services if service.get("running"))
+            note = self._system_note or ""
+            if note:
+                return f"Windows 服务读取失败：{note}"
+            return (
+                f"Windows 服务 {len(services)} 个 · 运行中 {running} 个 · 只读"
+            )
         parts = [f"用户级服务 {len(self._user_services)} 个"]
         if self._system_note:
             parts.append(f"系统级：{self._system_note}")
@@ -1990,6 +2071,9 @@ class MainWindow(QMainWindow):
     def _refresh_launch_ui(self) -> None:
         self._render_launch_table()
         self.launch_note.setText(self._launch_summary())
+        if self._windows_services:
+            self.system_button.setVisible(False)
+            return
         self.system_button.setEnabled(True)
         needs_password = self._system_note == "需要管理员密码"
         self.system_button.setText("读取系统级（需密码）" if needs_password else "读取系统级")
@@ -2008,7 +2092,9 @@ class MainWindow(QMainWindow):
             combined = [
                 (level, service) for level, service in combined
                 if query in service["label"].lower()
+                or query in service.get("service_name", "").lower()
                 or query in service.get("program", "").lower()
+                or query in service.get("binpath", "").lower()
                 or (service["pid"] is not None and query in str(service["pid"]))
             ]
 
@@ -2024,14 +2110,20 @@ class MainWindow(QMainWindow):
         for i, (level, service) in enumerate(combined):
             state, state_key = self._service_state(service)
             pid_text = str(service["pid"]) if service["pid"] is not None else "—"
-            exit_text = "—" if service["running"] else service["exit_status"]
-            try:
-                exit_key = int(service["exit_status"])
-            except (TypeError, ValueError):
-                exit_key = -1
+            if self._windows_services:
+                exit_text = service.get("start_type") or "—"
+                exit_key = exit_text.lower()
+                level_text = "系统级"
+            else:
+                exit_text = "—" if service["running"] else service["exit_status"]
+                try:
+                    exit_key = int(service["exit_status"])
+                except (TypeError, ValueError):
+                    exit_key = -1
+                level_text = level
             program = service.get("program") or "—"
             values = [
-                (level, level),
+                (level_text, level_text),
                 (state, state_key),
                 (program, program.lower()),
                 (service["label"], service["label"].lower()),
@@ -2217,13 +2309,24 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    smoke_test = "--smoke-test" in sys.argv[1:]
     app = QApplication(sys.argv)
-    install_safe_item_view_accessibility()
+    if platform_support.is_macos():
+        # Work around the Qt Cocoa accessibility crash only where it applies;
+        # Windows keeps Qt's native item-view accessibility.
+        install_safe_item_view_accessibility()
     app.setApplicationName("AI Process Monitor")
     app.setQuitOnLastWindowClosed(False)
     apply_theme(app)
     window = MainWindow()
     window.show()
+    if smoke_test:
+        # Used by packaging CI to verify that a frozen build can start its UI
+        # offscreen and shut down cleanly without leaving a running app.
+        QTimer.singleShot(350, window.quit_app)
+        code = app.exec()
+        QThreadPool.globalInstance().waitForDone(3000)
+        sys.exit(code)
     sys.exit(app.exec())
 
 

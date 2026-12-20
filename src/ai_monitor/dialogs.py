@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import platform_support
 from .theme import ACCENT_HOVER, TEXT_SECONDARY, mono_font
 from .widgets import PILL_STYLES, format_idle_duration, process_status_text
 
@@ -183,23 +184,31 @@ class ProcessDetailDialog(QDialog):
             self.kill_button = QPushButton("结束进程")
             self.kill_button.setObjectName("dangerOutlineButton")
             self.kill_button.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.kill_button.setToolTip("结束该进程：SIGTERM、SIGKILL 或结束整个进程树")
+            self.kill_button.setToolTip(platform_support.terminate_tooltip())
             menu = QMenu(self.kill_button)
-            term_action = menu.addAction("结束进程（SIGTERM）")
+            term_action = menu.addAction(
+                platform_support.terminate_action_label(False, False)
+            )
             term_action.triggered.connect(
                 lambda _checked=False: self._request_kill(False, False)
             )
-            kill_action = menu.addAction("强制结束（SIGKILL）")
+            kill_action = menu.addAction(
+                platform_support.terminate_action_label(True, False)
+            )
             kill_action.triggered.connect(
                 lambda _checked=False: self._request_kill(True, False)
             )
             if child_count > 0:
                 menu.addSeparator()
-                tree_term = menu.addAction("结束进程树（SIGTERM）")
+                tree_term = menu.addAction(
+                    platform_support.terminate_action_label(False, True)
+                )
                 tree_term.triggered.connect(
                     lambda _checked=False: self._request_kill(False, True)
                 )
-                tree_kill = menu.addAction("强制结束进程树（SIGKILL）")
+                tree_kill = menu.addAction(
+                    platform_support.terminate_action_label(True, True)
+                )
                 tree_kill.triggered.connect(
                     lambda _checked=False: self._request_kill(True, True)
                 )
@@ -392,59 +401,22 @@ class KillBatchConfirmDialog(QDialog):
 
 
 def _kill_warning(force: bool, include_children: bool, child_count: int) -> str:
-    if force:
-        if include_children:
-            return (
-                f"将立即向该进程及其 {child_count} 个子进程发送 SIGKILL 强制结束。"
-                "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
-            )
-        return (
-            "将立即向该进程发送 SIGKILL 强制结束。"
-            "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
-        )
-    if include_children:
-        return (
-            f"将向该进程及其 {child_count} 个子进程发送 SIGTERM 结束信号，允许它们清理后退出。"
-            "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
-        )
-    return (
-        "将向该进程发送 SIGTERM 结束信号，允许它清理后退出。"
-        "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
-    )
+    return platform_support.kill_warning(force, include_children, child_count)
 
 
 def _kill_batch_warning(force: bool, include_children: bool, row_count: int, child_count: int) -> str:
-    if force:
-        if include_children:
-            return (
-                f"将立即向 {row_count} 个进程及其 {child_count} 个子进程发送 SIGKILL 强制结束。"
-                "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
-            )
-        return (
-            f"将立即向 {row_count} 个进程发送 SIGKILL 强制结束。"
-            "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
-        )
-    if include_children:
-        return (
-            f"将向 {row_count} 个进程及其 {child_count} 个子进程发送 SIGTERM 结束信号，允许它们清理后退出。"
-            "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
-        )
-    return (
-        f"将向 {row_count} 个进程发送 SIGTERM 结束信号，允许它们清理后退出。"
-        "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
+    return platform_support.kill_batch_warning(
+        force, include_children, row_count, child_count
     )
 
 
 def _system_warning_box() -> QFrame:
-    """Extra warning shown when a target process is a macOS system process."""
+    """Extra warning shown when a target process is a system process."""
     box = QFrame()
     box.setObjectName("dangerBox")
     layout = QVBoxLayout(box)
     layout.setContentsMargins(12, 10, 12, 10)
-    label = QLabel(
-        "注意：目标包含系统进程（由 root 或系统账户运行）。"
-        "结束它可能导致系统不稳定，且通常需要管理员权限。"
-    )
+    label = QLabel(platform_support.system_warning_text())
     label.setObjectName("dangerText")
     label.setWordWrap(True)
     layout.addWidget(label)

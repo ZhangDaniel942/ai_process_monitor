@@ -98,14 +98,30 @@ def hf_repo_url(repo_id: str, repo_type: str = "model") -> str:
     return f"https://huggingface.co/{prefix}{cleaned}"
 
 
+def _expand_hf_path(value: str) -> Path:
+    # huggingface_hub expands both ~ and environment variables in HF_* paths
+    # (including %VAR% on Windows).  Keep that behaviour without importing the
+    # optional download dependency just to resolve a directory.
+    return Path(os.path.expandvars(str(value))).expanduser()
+
+
 def hf_cache_dir() -> Path:
-    """Resolve the default HuggingFace Hub cache directory."""
+    """Resolve the default HuggingFace Hub cache directory.
+
+    Resolution order mirrors ``huggingface_hub``: explicit Hub cache env vars,
+    then ``HF_HOME/hub``, then the XDG-style ``~/.cache/huggingface/hub``
+    fallback.  ``os.path.expanduser`` resolves ``~`` to ``%USERPROFILE%`` on
+    Windows, which is also where huggingface_hub stores its default cache.
+    """
     env_cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
     if env_cache:
-        return Path(env_cache).expanduser()
+        return _expand_hf_path(env_cache)
     hf_home = os.environ.get("HF_HOME")
     if hf_home:
-        return Path(hf_home).expanduser() / "hub"
+        return _expand_hf_path(hf_home) / "hub"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache:
+        return _expand_hf_path(xdg_cache) / "huggingface" / "hub"
     return Path.home() / ".cache" / "huggingface" / "hub"
 
 

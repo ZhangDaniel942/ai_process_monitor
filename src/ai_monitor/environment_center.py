@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping
 
+from . import platform_support
 from .env_sources import ScanNote, SourceRecord, SourceScan, scan_sources
 
 CATEGORY_ALL = "全部分类"
@@ -133,16 +134,31 @@ KNOWN_KEYS: dict[str, KeyRule] = {
     "JAVA_HOME": KeyRule(CATEGORY_DEV, "Java 安装目录", "Java"),
     "ANDROID_HOME": KeyRule(CATEGORY_DEV, "Android SDK 目录", "Android"),
     "ANDROID_SDK_ROOT": KeyRule(CATEGORY_DEV, "Android SDK 根目录", "Android"),
-    # Shell basics, kept as "other" instead of a mirror.
+    # Shell / Windows basics, kept as "other" instead of a mirror.
     "PATH": KeyRule(CATEGORY_OTHER, "可执行程序的搜索路径", "macOS / Shell"),
     "SHELL": KeyRule(CATEGORY_OTHER, "当前登录 Shell", "macOS / Shell"),
     "TERM": KeyRule(CATEGORY_OTHER, "终端类型", "macOS / Shell"),
     "LANG": KeyRule(CATEGORY_OTHER, "系统语言 / 编码", "macOS"),
     "LC_ALL": KeyRule(CATEGORY_OTHER, "系统语言 / 编码覆盖", "macOS"),
     "TMPDIR": KeyRule(CATEGORY_OTHER, "临时文件目录", "macOS"),
+    "TEMP": KeyRule(CATEGORY_OTHER, "临时文件目录", "Windows"),
+    "TMP": KeyRule(CATEGORY_OTHER, "临时文件目录", "Windows"),
     "HOME": KeyRule(CATEGORY_OTHER, "用户主目录", "macOS"),
     "USER": KeyRule(CATEGORY_OTHER, "当前用户名", "macOS"),
+    "USERPROFILE": KeyRule(CATEGORY_OTHER, "用户主目录", "Windows"),
+    "APPDATA": KeyRule(CATEGORY_OTHER, "漫游应用数据目录（Roaming）", "Windows"),
+    "LOCALAPPDATA": KeyRule(CATEGORY_OTHER, "本地应用数据目录（Local）", "Windows"),
+    "SYSTEMROOT": KeyRule(CATEGORY_OTHER, "Windows 系统目录", "Windows"),
+    "WINDIR": KeyRule(CATEGORY_OTHER, "Windows 系统目录", "Windows"),
+    "PATHEXT": KeyRule(CATEGORY_OTHER, "可执行文件扩展名列表", "Windows"),
+    "COMSPEC": KeyRule(CATEGORY_OTHER, "命令解释器路径", "Windows"),
+    "PSMODULEPATH": KeyRule(CATEGORY_OTHER, "PowerShell 模块搜索路径", "PowerShell"),
 }
+
+# These labels depend on the host platform even when tests patch platform
+# detection after import.
+_PLATFORM_SHELL_KEYS = {"PATH", "SHELL", "TERM"}
+_PLATFORM_OS_KEYS = {"LANG", "LC_ALL", "TMPDIR", "HOME", "USER"}
 
 # Lower-case proxy variables are common in curl / libcurl.  They share the
 # canonical upper-case key so duplicates and conflicts are visible.
@@ -269,13 +285,18 @@ class EnvironmentSnapshot:
 
 
 def canonical_key(key: str) -> str:
-    raw = str(key)
+    raw = str(key).strip()
+    if raw[:5].lower() == "$env:":
+        raw = raw[5:]
     if raw in PROXY_ALIASES:
         return PROXY_ALIASES[raw]
-    if raw.startswith("git."):
+    if raw.lower() in PROXY_ALIASES:
+        return PROXY_ALIASES[raw.lower()]
+    if raw.lower().startswith("git."):
         return raw.lower()
-    # Environment variable names are conventionally upper-case; folding lets
-    # lower-case proxy aliases and tool-generated keys share a row.
+    # Environment variable names are conventionally upper-case (and Windows
+    # treats them case-insensitively); folding lets lower-case proxy aliases
+    # and tool-generated keys share a row.
     return raw.upper()
 
 
@@ -339,6 +360,11 @@ def _purpose_for(key: str, category: str) -> str:
 
 
 def _tool_for(key: str) -> str:
+    platform_name = platform_support.platform_name()
+    if key in _PLATFORM_SHELL_KEYS:
+        return f"{platform_name} / Shell"
+    if key in _PLATFORM_OS_KEYS:
+        return platform_name
     rule = KNOWN_KEYS.get(key)
     if rule is not None:
         return rule.tool
@@ -551,7 +577,11 @@ def build_items(scan: SourceScan) -> list[EnvironmentItem]:
         if duplicate:
             notes.append(f"共检测到 {len(records)} 处声明。")
         if status == STATUS_SHELL:
-            notes.append("Shell 配置通常只对新开的终端生效，当前 Monitor 进程没有继承。")
+            shell_name = ("PowerShell / Shell"
+                          if platform_support.is_windows() else "Shell")
+            notes.append(
+                f"{shell_name} 配置通常只对新开的终端生效，当前 Monitor 进程没有继承。"
+            )
         elif status == STATUS_DECLARED:
             notes.append("该值来自项目 .env，需要由项目加载器读取，不会自动注入当前进程。")
         elif status == STATUS_CONFIG:
@@ -612,11 +642,16 @@ def format_scanned_time(timestamp: float) -> str:
 def abbreviate_path(path: str | None, home: Path | None = None) -> str:
     if not path:
         return "—"
-    home = Path(home or Path.home())
-    try:
-        relative = Path(path).relative_to(home)
-    except (ValueError, OSError):
-        return str(path)
-    if str(relative) == ".":
+    text = str(path)
+    home_text = str(Path(home or Path.home())).rstrip("/\\")
+    if not home_text:
+        return text
+    folded = ((lambda value: value.casefold())
+              if platform_support.is_windows() else (lambda value: value))
+    if folded(text.rstrip("/\\")) == folded(home_text):
         return "~"
-    return "~/" + str(relative)
+    for sep in ("/", "\\"):
+        prefix = home_text + sep
+        if folded(text).startswith(folded(prefix)):
+            return "~" + text[len(home_text):]
+    return text

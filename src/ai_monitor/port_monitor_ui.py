@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSplitter, QTableWidget, QVBoxLayout, QWidget,
 )
 
+from . import platform_support
 from .menubar import create_settings
 from .port_monitor import (
     PortEntry, PortSnapshot, collect_ports, empty_snapshot, group_by_process,
@@ -198,7 +199,11 @@ class PortMonitorWidget(QWidget):
 
         self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.setObjectName("primaryButton")
-        self.refresh_btn.setToolTip("立即重新读取监听端口（不会使用 sudo）")
+        self.refresh_btn.setToolTip(
+            "立即重新读取监听端口（不会请求管理员提权）"
+            if platform_support.is_windows() else
+            "立即重新读取监听端口（不会使用 sudo）"
+        )
         self.refresh_btn.clicked.connect(lambda: self.refresh_ports(manual=True))
         header.addWidget(self.refresh_btn)
         left_layout.addLayout(header)
@@ -432,7 +437,9 @@ class PortMonitorWidget(QWidget):
         self.locate_btn.clicked.connect(self._request_locate_process)
         self.folder_btn = QPushButton("打开目录")
         self.folder_btn.setObjectName("compactButton")
-        self.folder_btn.setToolTip("在 Finder 中打开可执行文件所在目录")
+        self.folder_btn.setToolTip(
+            f"{platform_support.open_folder_phrase()}打开可执行文件所在目录"
+        )
         self.folder_btn.clicked.connect(self._open_program_folder)
         self.copy_btn = QPushButton("复制")
         self.copy_btn.setObjectName("compactButton")

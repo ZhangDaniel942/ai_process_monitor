@@ -1,7 +1,10 @@
-"""macOS Configuration Center backend.
+"""Configuration Center backend for macOS and Windows.
 
 Discovery, change detection helpers, syntax/sensitive/health analysis and a
-versioned backup store for important user configuration files.
+versioned backup store for important configuration files.  macOS system files
+under ``/etc`` keep their administrator write path; Windows system files (such
+as the Windows hosts file) are discovered read-only because this build never
+performs UAC elevation.
 """
 
 from __future__ import annotations
@@ -9,6 +12,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -24,6 +28,8 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Mapping
+
+from . import platform_support
 
 MAX_CONFIG_BYTES = 2 * 1024 * 1024  # read/parse limit; still listed above this
 STORE_DIR_NAME = "config_center"
@@ -50,6 +56,7 @@ class RootFileSpec:
     generated: bool = False
     sensitive: bool = False
     glob: bool = False
+    base: str = "home"
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,7 @@ class DirSpec:
     })
     allow_subdirs: frozenset[str] = frozenset()  # non-empty => only these top dirs
     max_files: int = 400
+    base: str = "home"
 
 
 ROOT_FILES: tuple[RootFileSpec, ...] = (
@@ -97,6 +105,53 @@ ROOT_FILES: tuple[RootFileSpec, ...] = (
     RootFileSpec(".nvmrc", "开发环境配置"),
     RootFileSpec(".claude.json", "AI 工具配置", editable=False, read_only=True,
                  sensitive=True),
+)
+
+# Windows user-level configs.  ``base`` selects the user home, roaming
+# %APPDATA% or OneDrive Documents root at discovery time.
+WINDOWS_ROOT_FILES: tuple[RootFileSpec, ...] = (
+    RootFileSpec(".gitconfig", "开发环境配置"),
+    RootFileSpec(".npmrc", "开发环境配置"),
+    RootFileSpec(".nvmrc", "开发环境配置"),
+    RootFileSpec(".condarc", "开发环境配置"),
+    RootFileSpec(".docker/daemon.json", "开发环境配置"),
+    RootFileSpec("Documents/PowerShell/profile.ps1", "Shell 环境配置"),
+    RootFileSpec("Documents/WindowsPowerShell/profile.ps1", "Shell 环境配置"),
+    RootFileSpec("Documents/PowerShell/profile.ps1", "Shell 环境配置",
+                 base="onedrive"),
+    RootFileSpec("Documents/WindowsPowerShell/profile.ps1", "Shell 环境配置",
+                 base="onedrive"),
+    RootFileSpec("pip/pip.ini", "开发环境配置", base="appdata"),
+    RootFileSpec("uv/uv.toml", "开发环境配置", base="appdata"),
+    RootFileSpec("npm/etc/npmrc", "开发环境配置", base="appdata"),
+    RootFileSpec(".claude.json", "AI 工具配置", editable=False, read_only=True,
+                 sensitive=True),
+)
+
+# Windows AI-tool / developer directories under roaming %APPDATA%.
+WINDOWS_APPDATA_DIR_SPECS: tuple[DirSpec, ...] = (
+    DirSpec("Claude", "AI 工具配置", base="appdata", max_depth=2,
+            extensions=(".json",), max_files=40,
+            exclude_dirs=frozenset({
+                "Cache", "Code Cache", "GPUCache", "CachedData", "logs",
+                "node_modules", "blob_storage", "Service Worker",
+            })),
+    DirSpec("Cursor/User", "AI 工具配置", base="appdata", max_depth=1,
+            extensions=(".json", ".jsonc"), max_files=60,
+            exclude_dirs=frozenset({
+                "workspaceStorage", "History", "Cache", "CachedData",
+                "globalStorage", "logs", "snippets",
+            }),
+            exclude_files=frozenset({
+                "keybindings.json", "tasks.json", "launch.json",
+            })),
+    DirSpec("pip", "开发环境配置", base="appdata", max_depth=1,
+            extensions=(".ini", ".cfg"), max_files=20),
+    DirSpec("uv", "开发环境配置", base="appdata", max_depth=1,
+            extensions=(".toml",), max_files=20),
+    DirSpec("npm", "开发环境配置", base="appdata", max_depth=2,
+            extensions=(".ini", ".cfg", ".json"), max_files=20,
+            exclude_files=frozenset({".DS_Store", "package-lock.json"})),
 )
 
 # Important system-level configs (monitored read-only; saving needs OS permissions).
@@ -249,6 +304,77 @@ DIR_SPECS: tuple[DirSpec, ...] = (
             })),
 )
 
+def _windows_appdata() -> Path:
+    base = os.environ.get("APPDATA")
+    if base:
+        return Path(base)
+    return Path.home() / "AppData" / "Roaming"
+
+
+def _windows_system_root() -> Path:
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+    return Path(root) if root else Path("C:/Windows")
+
+
+def _windows_onedrive(home: Path | None = None) -> Path | None:
+    base = os.environ.get("OneDrive") or os.environ.get("OneDriveConsumer")
+    if base:
+        return Path(base)
+    candidate = (Path(home) if home is not None else Path.home()) / "OneDrive"
+    return candidate if candidate.is_dir() else None
+
+
+def _base_dirs(home: Path) -> dict[str, Path | None]:
+    if not platform_support.is_windows():
+        return {"home": home, "appdata": None, "onedrive": None}
+    return {
+        "home": home,
+        "appdata": _windows_appdata(),
+        "onedrive": _windows_onedrive(home),
+    }
+
+
+def is_system_config_path(path: str | os.PathLike[str]) -> bool:
+    """True when *path* belongs to the OS-level configuration area."""
+    text = str(path)
+    if not platform_support.is_windows():
+        return text.startswith("/etc/")
+    norm = ntpath.normcase(ntpath.normpath(text))
+    roots: list[str] = []
+    for env_name in ("SystemRoot", "WINDIR", "ProgramFiles",
+                     "ProgramFiles(x86)", "ProgramData"):
+        value = os.environ.get(env_name)
+        if value:
+            roots.append(ntpath.normcase(ntpath.normpath(value)))
+    # Fall back to standard locations when environment variables are absent.
+    roots.append(ntpath.normcase(ntpath.normpath(str(_windows_system_root()))))
+    for default in ("C:/Program Files", "C:/Program Files (x86)", "C:/ProgramData"):
+        roots.append(ntpath.normcase(ntpath.normpath(default)))
+    for root in roots:
+        if norm == root or norm.startswith(root + "\\"):
+            return True
+    return False
+
+
+def _system_file_specs() -> list[tuple[Path, str, bool]]:
+    """Return ``(path, category, requires_admin)`` entries for the platform."""
+    if platform_support.is_windows():
+        root = _windows_system_root()
+        specs: list[tuple[Path, str, bool]] = [
+            (root / "System32" / "drivers" / "etc" / "hosts",
+             "系统配置文件", False),
+        ]
+        program_data = os.environ.get("ProgramData")
+        if program_data:
+            specs.append((Path(program_data) / "Git" / "config",
+                          "系统配置文件", False))
+        return specs
+    return [
+        (Path(abs_path), category, True)
+        for abs_path, category in SYSTEM_FILE_SPECS
+    ]
+
+
 # Files that should be listed/read-only/masked regardless of extension.
 SENSITIVE_DIR_PREFIXES = (".aws",)
 SENSITIVE_NAME_RE = re.compile(
@@ -384,24 +510,37 @@ def format_time(ts: float) -> str:
 def format_mode(mode: int) -> str:
     if not mode:
         return "—"
+    if platform_support.is_windows():
+        return "读写" if (mode & 0o200) else "只读"
     return f"{stat.filemode(stat.S_IFREG | (mode & 0o777))}  ({mode & 0o777:03o})"
 
 
 def detect_format(path: Path) -> str:
     name = path.name.lower()
-    if str(path).startswith("/etc/"):
+    if is_system_config_path(path):
         if name == "hosts":
             return "hosts"
         if name == "ssh_config":
             return "ssh"
-        if name in {"zshrc", "zshenv", "zprofile", "profile", "bashrc", "bash_profile"}:
+        if name in {"zshrc", "zshenv", "zprofile", "profile", "bashrc",
+                    "bash_profile"}:
             return "shell"
         if name == "gitconfig":
             return "gitconfig"
+        if path.suffix.lower() == ".ps1":
+            return "powershell"
         return "text"
     if name in {".zshrc", ".zprofile", ".zshenv", ".zlogin", ".profile",
                 ".bashrc", ".bash_profile"}:
         return "shell"
+    if path.suffix.lower() == ".ps1":
+        return "powershell"
+    if name == ".condarc":
+        return "yaml"
+    if name == ".docker/daemon.json" or (name == "daemon.json" and ".docker" in str(path).lower()):
+        return "json"
+    if name == "pip.ini" or (name == "pip.conf" and path.suffix.lower() == ".conf"):
+        return "ini"
     if name.startswith(".zcompdump"):
         return "text"
     if name in {".zsh_history", ".bash_history"}:
@@ -546,8 +685,17 @@ def _entry_from_path(path: Path, category: str, *,
                      previous: ConfigEntry | None = None) -> ConfigEntry:
     sensitive = sensitive or is_sensitive_path(path)
     read_only = read_only or is_readonly_path(path)
-    requires_admin = requires_admin or str(path).startswith("/etc/")
-    if exists and not os.access(path, os.W_OK) and not requires_admin:
+    system_path = is_system_config_path(path)
+    if system_path:
+        if platform_support.is_windows():
+            # Windows system files are monitored read-only; no UAC write path.
+            editable = False
+            read_only = True
+            requires_admin = False
+        else:
+            requires_admin = True
+    requires_admin = requires_admin and not platform_support.is_windows()
+    if exists and not read_only and not os.access(path, os.W_OK) and not requires_admin:
         read_only = True
     entry = ConfigEntry(
         path=str(path),
@@ -604,12 +752,13 @@ def _entry_from_path(path: Path, category: str, *,
 
 
 def _display_name(path: Path) -> str:
-    home = str(Path.home())
-    text = str(path)
-    prefix = home + os.sep
-    if text.startswith(prefix):
-        return text[len(prefix):]
-    return text
+    try:
+        rel = path.relative_to(Path.home())
+    except ValueError:
+        return str(path)
+    if str(rel) == ".":
+        return str(path)
+    return str(rel)
 
 
 @lru_cache(maxsize=8192)
@@ -646,8 +795,14 @@ def _discover_dir(
     spec: DirSpec,
     home: Path,
     previous: Mapping[str, ConfigEntry] | None = None,
+    *,
+    bases: Mapping[str, Path | None] | None = None,
 ) -> list[ConfigEntry]:
-    root = home / spec.rel
+    base_map = bases if bases is not None else {"home": home}
+    base = base_map.get(spec.base)
+    if base is None:
+        return []
+    root = base / spec.rel
     if not root.is_dir():
         return []
     entries: list[ConfigEntry] = []
@@ -717,15 +872,31 @@ def discover_configs(
     previous = previous or {}
     entries: list[ConfigEntry] = []
     seen: set[str] = set()
+    seen_keys: set[str] = set()
+    windows = platform_support.is_windows()
+    bases = _base_dirs(home)
+    root_specs = WINDOWS_ROOT_FILES if windows else ROOT_FILES
+    dir_specs = ((*DIR_SPECS, *WINDOWS_APPDATA_DIR_SPECS)
+                 if windows else DIR_SPECS)
 
-    for spec in ROOT_FILES:
+    for spec in root_specs:
+        base = bases.get(spec.base)
+        if base is None:
+            continue
         if spec.glob:
-            paths = sorted(home.glob(spec.rel))
+            paths = sorted(base.glob(spec.rel))
         else:
-            p = home / spec.rel
+            p = base / spec.rel
             paths = [p] if p.exists() else []
         for path in paths:
             if not path.is_file() or is_swap_or_temp_file(path):
+                continue
+            # OneDrive PowerShell profiles can duplicate the home profile.
+            try:
+                key = os.path.normcase(str(path.resolve())) if windows else str(path)
+            except OSError:
+                key = os.path.normcase(str(path)) if windows else str(path)
+            if key in seen_keys or path in seen:
                 continue
             entry = _entry_from_path(
                 path, spec.category,
@@ -737,20 +908,25 @@ def discover_configs(
             )
             if entry.path not in seen:
                 seen.add(entry.path)
+                seen_keys.add(key)
                 entries.append(entry)
 
-    for spec in DIR_SPECS:
-        for entry in _discover_dir(spec, home, previous):
+    for spec in dir_specs:
+        for entry in _discover_dir(spec, home, previous, bases=bases):
             if entry.path not in seen:
                 seen.add(entry.path)
                 entries.append(entry)
 
-    for abs_path, category in SYSTEM_FILE_SPECS:
-        p = Path(abs_path)
+    for p, category, requires_admin in _system_file_specs():
         if not p.exists() or not p.is_file():
             continue
+        if windows and is_swap_or_temp_file(p):
+            continue
         entry = _entry_from_path(
-            p, category, editable=True, requires_admin=True,
+            p, category,
+            editable=requires_admin and not windows,
+            read_only=windows,
+            requires_admin=requires_admin,
             previous=previous.get(str(p)),
         )
         if entry.path not in seen:
@@ -760,7 +936,10 @@ def discover_configs(
     # Explicitly ignore virtualenv / cache roots even if a broad spec matched.
     blocked = ("/.cache/", "/.venv-mlx/", "/.venv-vllm-metal/", "/.ollama/",
                "/.local/", "/.homebrew/", "/.zsh_sessions/")
-    entries = [e for e in entries if not any(b in e.path.replace(os.sep, "/") for b in blocked)]
+    entries = [
+        e for e in entries
+        if not any(b in e.path.replace(os.sep, "/").replace("\\", "/") for b in blocked)
+    ]
     entries.sort(key=lambda e: (e.category, e.name.lower()))
     return entries
 
@@ -826,7 +1005,7 @@ def display_content(entry: ConfigEntry, *, reveal_sensitive: bool = False) -> st
         return "[文件超过大小限制，仅显示元数据]"
     text = _decode(entry.content)
     if entry.sensitive and not reveal_sensitive:
-        low = entry.path.lower()
+        low = entry.path.replace("\\", "/").lower()
         name = Path(entry.path).name.lower()
         full_mask = (
             "/.ssh/" in low or "/.aws/" in low or "/.docker/" in low
@@ -954,7 +1133,11 @@ def _check_gitconfig(text: str) -> tuple[bool, list[str]]:
 def _check_shell(text: str) -> tuple[bool, list[str]]:
     if not text.strip():
         return True, []
-    shell = shutil.which("zsh") or "/bin/zsh"
+    shell = shutil.which("zsh")
+    if shell is None and not platform_support.is_windows():
+        shell = "/bin/zsh"
+    if shell is None:
+        return _check_shell_balance(text)
     cmd = [shell, "-n"]
     try:
         completed = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=2)
@@ -963,15 +1146,32 @@ def _check_shell(text: str) -> tuple[bool, list[str]]:
             return False, [f"Shell 语法错误: {err[0] if err else 'zsh -n 失败'}"]
         return True, []
     except Exception:
-        # fallback: basic quote balance
-        errors: list[str] = []
-        for idx, line in enumerate(text.splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                continue
-            if stripped.count('"') % 2 == 1:
-                errors.append(f"第 {idx} 行引号未闭合")
-        return not errors, errors
+        return _check_shell_balance(text)
+
+
+def _check_shell_balance(text: str) -> tuple[bool, list[str]]:
+    """Fallback syntax check when zsh is unavailable (e.g. on Windows).
+
+    This is intentionally conservative: it only reports clearly unbalanced
+    quotes on a line and ignores apostrophes inside words so PowerShell
+    snippets such as ``Write-Host "don't"`` are not flagged.
+    """
+    errors: list[str] = []
+    for idx, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.count('"') % 2 == 1:
+            errors.append(f"第 {idx} 行双引号未闭合")
+            continue
+        single_positions = [
+            pos for pos, ch in enumerate(line) if ch == "'"
+            and not (0 < pos < len(line) - 1
+                     and line[pos - 1].isalnum() and line[pos + 1].isalnum())
+        ]
+        if len(single_positions) % 2 == 1:
+            errors.append(f"第 {idx} 行单引号未闭合")
+    return not errors, errors
 
 
 def _check_yaml(text: str) -> tuple[bool, list[str]]:
@@ -995,7 +1195,24 @@ def extract_env_vars(text: str) -> dict[str, str]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        m = re.match(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", stripped)
+        m = re.match(
+            r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$",
+            stripped,
+        )
+        if not m:
+            m = re.match(
+                r"^\$env:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$",
+                stripped,
+                re.IGNORECASE,
+            )
+            if m:
+                key, val = m.group(1), m.group(2).strip()
+                if val.endswith(";"):
+                    val = val[:-1].rstrip()
+                val = re.sub(r"\s+#.*$", "", val)
+                val = val.strip().strip('"').strip("'")
+                env[key] = val
+                continue
         if not m:
             continue
         key, val = m.group(1), m.group(2).strip()
@@ -1035,7 +1252,7 @@ def analyze_entry(entry: ConfigEntry) -> ConfigAnalysis:
             result.sensitive_hits = hits
             if hits:
                 result.full_sensitive = True
-        if (entry.fmt in {"shell", "keyvalue", "ini", "yaml", "toml"}
+        if (entry.fmt in {"shell", "powershell", "keyvalue", "ini", "yaml", "toml"}
                 and not entry.generated and "history" not in entry.name.lower()
                 and not entry.name.startswith(".zcompdump")):
             env = extract_env_vars(text)
@@ -1063,6 +1280,12 @@ def analyze_entry(entry: ConfigEntry) -> ConfigAnalysis:
                 result.issues.append(ConfigIssue("error", "语法", m))
         elif fmt == "ini":
             ok, msgs = _check_ini(text)
+            result.syntax_ok = ok
+            result.syntax_errors = msgs
+            for m in msgs:
+                result.issues.append(ConfigIssue("error", "语法", m))
+        elif fmt == "powershell":
+            ok, msgs = _check_shell_balance(text)
             result.syntax_ok = ok
             result.syntax_errors = msgs
             for m in msgs:
@@ -1104,15 +1327,18 @@ def analyze_entry(entry: ConfigEntry) -> ConfigAnalysis:
             if text.count("```") % 2 == 1:
                 result.issues.append(ConfigIssue("info", "格式", "代码块围栏未闭合"))
 
+    posix_modes = not platform_support.is_windows()
     # Sensitive content exposed with permissive permissions
-    if entry.sensitive and entry.mode:
+    if posix_modes and entry.sensitive and entry.mode:
         if (entry.mode & 0o077) != 0 and entry.sensitive:
             result.issues.append(ConfigIssue(
                 "warn", "权限",
                 f"敏感文件权限过于宽松（{entry.mode & 0o777:03o}），建议 chmod 600",
             ))
     # SSH directory permission health
-    if entry.name.lower().endswith(".ssh/config") or "/.ssh/" in entry.path:
+    normalized_path = "/" + entry.path.replace("\\", "/").lstrip("/")
+    if (entry.name.lower().endswith(".ssh/config")
+            or "/.ssh/" in normalized_path.lower()) and posix_modes:
         ssh_dir = Path(entry.path).parent
         try:
             mode = stat.S_IMODE(ssh_dir.stat().st_mode)
@@ -1132,13 +1358,21 @@ def analyze_entry(entry: ConfigEntry) -> ConfigAnalysis:
     # PATH sanity
     path_val = result.env_vars.get("PATH")
     if path_val is not None and path_val:
-        parts = [p for p in path_val.split(":") if p]
-        if not any(p in {"/usr/bin", "/bin"} for p in parts):
-            result.issues.append(ConfigIssue(
-                "info", "PATH", "PATH 未包含 /usr/bin 或 /bin",
-            ))
+        if platform_support.is_windows():
+            parts = [p.strip('"') for p in path_val.split(";") if p]
+            if not any(re.search(r"(?i)(?:^|[\\/])system32(?:[\\/]|$)", p)
+                       for p in parts):
+                result.issues.append(ConfigIssue(
+                    "info", "PATH", "PATH 未包含 Windows 系统目录（System32）",
+                ))
+        else:
+            parts = [p for p in path_val.split(":") if p]
+            if not any(p in {"/usr/bin", "/bin"} for p in parts):
+                result.issues.append(ConfigIssue(
+                    "info", "PATH", "PATH 未包含 /usr/bin 或 /bin",
+                ))
     # Sensitive hits in world-readable file
-    if result.sensitive_hits and entry.mode and (entry.mode & 0o004):
+    if posix_modes and result.sensitive_hits and entry.mode and (entry.mode & 0o004):
         result.issues.append(ConfigIssue(
             "warn", "敏感信息",
             f"检测到 {len(result.sensitive_hits)} 处敏感信息，且文件对其他用户可读",
@@ -1227,8 +1461,17 @@ def analyze_workspace(entries: Iterable[ConfigEntry]) -> dict[str, ConfigAnalysi
             for other in entry_list:
                 if other.path == entry.path:
                     continue
-                rel = other.path[len(home):].lstrip("/") if other.path.startswith(home) else other.path
-                candidates = [other.path, f"~/{rel}", f"$HOME/{rel}"]
+                rel: str | None = None
+                try:
+                    rel = str(Path(other.path).relative_to(Path(home))).replace("\\", "/")
+                except ValueError:
+                    rel = None
+                candidates = [other.path]
+                if rel:
+                    candidates.extend([
+                        f"~/{rel}", f"~\\{rel.replace('/', '\\')}",
+                        f"$HOME/{rel}",
+                    ])
                 if any(c and len(c) > 6 and c in text for c in candidates):
                     if not any(p == other.path for p, _ in an.relations):
                         an.relations.append((other.path, "内容引用"))
@@ -1248,8 +1491,7 @@ def analyze_workspace(entries: Iterable[ConfigEntry]) -> dict[str, ConfigAnalysi
 # --------------------------------------------------------------------------
 
 def default_store_dir() -> Path:
-    base = Path.home() / "Library" / "Application Support" / "AIProcessMonitor"
-    return base / STORE_DIR_NAME
+    return platform_support.app_data_dir() / STORE_DIR_NAME
 
 
 class ConfigHistoryStore:
@@ -1489,6 +1731,8 @@ def write_file_admin(
     with administrator privileges so ownership and permissions are preserved.
     """
     target = Path(path)
+    if platform_support.is_windows():
+        return False, "Windows 版本不提供管理员提权写入；系统配置文件为只读监控。"
     if not native and password is None:
         return False, "缺少管理员密码"
     if mode is None:
@@ -1608,6 +1852,9 @@ def make_diff(old_text: str, new_text: str, from_label: str, to_label: str) -> s
 
 def infer_change_source(path: str) -> str:
     """Best-effort process attribution for an externally modified config."""
+    if platform_support.is_windows():
+        # lsof is a macOS/Unix tool; Windows edits report a generic source.
+        return "外部修改"
     lsof = shutil.which("lsof")
     if not lsof:
         return "外部修改"

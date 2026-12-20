@@ -13,9 +13,46 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: macos-15
-    timeout-minutes: 30
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Read version from pyproject.toml
+        id: version
+        run: |
+          VERSION="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
+          PY
+          )"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-15
+            platform: macos
+          - name: Windows
+            os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@v7.0.1
@@ -30,56 +67,239 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
-      - name: Read version from pyproject.toml
-        id: version
-        run: |
-          VERSION="$(.venv/bin/python - <<'PY'
-          import tomllib
-          from pathlib import Path
-          print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
-          PY
-          )"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
-
-      - name: Run tests
+      - name: Run tests (macOS)
+        if: runner.os == 'macOS'
         env:
           QT_QPA_PLATFORM: offscreen
         run: .venv/bin/python -m unittest discover -s tests
 
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          .venv\Scripts\python.exe -m unittest discover -s tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build macOS app
+        if: runner.os == 'macOS'
         run: ./packaging/build_app.sh
 
-      - name: Package DMG, ZIP and checksums
-        run: ./packaging/package_release.sh "${{ steps.version.outputs.version }}"
+      - name: Package macOS DMG and ZIP
+        if: runner.os == 'macOS'
+        run: ./packaging/package_release.sh "${{ needs.version.outputs.version }}"
+
+      - name: Upload macOS release assets
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          if-no-files-found: error
+          path: |
+            dist/release/AI-Process-Monitor-v${{ needs.version.outputs.version }}-macOS-*.dmg
+            dist/release/AI-Process-Monitor-v${{ needs.version.outputs.version }}-macOS-*.zip
+
+      - name: Build Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/build_windows.ps1
+
+      - name: Ensure NSIS is available
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $found = @(
+            (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source,
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "$env:ProgramFiles\NSIS\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $found) {
+            choco install nsis --no-progress -y
+            $found = @(
+              "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+              "$env:ProgramFiles\NSIS\makensis.exe"
+            ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          }
+          if (-not $found) { throw "makensis.exe not found after installing NSIS" }
+          Split-Path -Parent $found | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Using $found"
+
+      - name: Package Windows portable ZIP and NSIS installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./packaging/package_release.ps1 -Version "${{ needs.version.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test portable Windows build offscreen
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "dist\windows\AI Process Monitor\AI Process Monitor.exe").Path
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $process = Start-Process -FilePath $exe -ArgumentList "--smoke-test" -PassThru
+          if (-not $process.WaitForExit(60000)) {
+            $process.Kill()
+            throw "Portable build did not exit within 60 seconds"
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "Portable build smoke test failed with exit code $($process.ExitCode)"
+          }
+          Write-Host "Portable build --smoke-test passed"
+
+      - name: Smoke test Windows installer, installed app and uninstaller
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.version }}"
+          $setup = (Resolve-Path "dist\release\AI-Process-Monitor-v${version}-Windows-x64-setup.exe").Path
+          $installDir = Join-Path $env:RUNNER_TEMP "aipm-install"
+          if (Test-Path -LiteralPath $installDir) {
+            Remove-Item -Recurse -Force -LiteralPath $installDir
+          }
+          if ($installDir -match '\s') {
+            throw "Temporary install directory must not contain spaces: $installDir"
+          }
+
+          $dataDir = Join-Path $env:LOCALAPPDATA "AIProcessMonitor"
+          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+          $sentinel = Join-Path $dataDir "uninstall-preserve-sentinel.txt"
+          Set-Content -LiteralPath $sentinel -Value "preserve" -Encoding utf8
+
+          $install = Start-Process -FilePath $setup -ArgumentList @("/S", "/D=$installDir") -PassThru -Wait
+          if ($install.ExitCode -ne 0) {
+            throw "Silent install failed with exit code $($install.ExitCode)"
+          }
+          $installedExe = Join-Path $installDir "AI Process Monitor.exe"
+          $uninstaller = Join-Path $installDir "Uninstall.exe"
+          if (-not (Test-Path -LiteralPath $installedExe)) {
+            throw "Installed executable not found: $installedExe"
+          }
+          if (-not (Test-Path -LiteralPath $uninstaller)) {
+            throw "Uninstaller not found: $uninstaller"
+          }
+
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $smoke = Start-Process -FilePath $installedExe -ArgumentList "--smoke-test" -PassThru
+          if (-not $smoke.WaitForExit(60000)) {
+            $smoke.Kill()
+            throw "Installed app did not exit within 60 seconds"
+          }
+          if ($smoke.ExitCode -ne 0) {
+            throw "Installed app smoke test failed with exit code $($smoke.ExitCode)"
+          }
+
+          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList "/S" -PassThru -Wait
+          if ($uninstall.ExitCode -ne 0) {
+            throw "Silent uninstall failed with exit code $($uninstall.ExitCode)"
+          }
+          $deadline = (Get-Date).AddSeconds(20)
+          while ((Test-Path -LiteralPath $installedExe) -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path -LiteralPath $installedExe) {
+            throw "Uninstaller did not remove $installedExe"
+          }
+          if (-not (Test-Path -LiteralPath $sentinel)) {
+            throw "Uninstaller removed app data under $dataDir"
+          }
+          Remove-Item -Force -LiteralPath $sentinel
+          Write-Host "Installer, installed app --smoke-test, and uninstaller data-preservation checks passed"
+
+      - name: Upload Windows release assets
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          if-no-files-found: error
+          path: |
+            dist/release/AI-Process-Monitor-v${{ needs.version.outputs.version }}-Windows-x64-portable.zip
+            dist/release/AI-Process-Monitor-v${{ needs.version.outputs.version }}-Windows-x64-setup.exe
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: artifacts/macos
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: artifacts/windows
+
+      - name: Assemble release assets and unified SHA256SUMS
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf dist/release
+          mkdir -p dist/release
+          cp artifacts/macos/* dist/release/
+          cp artifacts/windows/* dist/release/
+          cd dist/release
+
+          test "$(find . -maxdepth 1 -type f -name "AI-Process-Monitor-v${VERSION}-macOS-*.dmg" | wc -l)" -eq 1
+          test "$(find . -maxdepth 1 -type f -name "AI-Process-Monitor-v${VERSION}-macOS-*.zip" | wc -l)" -eq 1
+          test -f "AI-Process-Monitor-v${VERSION}-Windows-x64-portable.zip"
+          test -f "AI-Process-Monitor-v${VERSION}-Windows-x64-setup.exe"
+
+          LC_ALL=C sha256sum \
+            AI-Process-Monitor-v"${VERSION}"-macOS-*.dmg \
+            AI-Process-Monitor-v"${VERSION}"-macOS-*.zip \
+            "AI-Process-Monitor-v${VERSION}-Windows-x64-portable.zip" \
+            "AI-Process-Monitor-v${VERSION}-Windows-x64-setup.exe" \
+            | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ steps.version.outputs.version }}
-          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           set -euo pipefail
           release_dir="dist/release"
-          arch="$(uname -m)"
-          dmg="AI-Process-Monitor-v${VERSION}-macOS-${arch}.dmg"
-          zip="AI-Process-Monitor-v${VERSION}-macOS-${arch}.zip"
           notes="${release_dir}/release-notes.md"
+          mapfile -t assets < <(cd "$release_dir" && find . -maxdepth 1 -type f \( -name 'AI-Process-Monitor-*' -o -name 'SHA256SUMS' \) -printf '%f\n' | LC_ALL=C sort)
           {
             echo "# AI Process Monitor v${VERSION}"
             echo
-            echo "macOS desktop monitor for AI-related processes, process trees, local services and durable Agent sessions."
+            echo "Desktop monitor for AI-related processes, process trees, local services and durable Agent sessions on macOS and Windows."
             echo
-            echo "适用于 macOS 的 AI 进程、资源占用、本地服务与 Agent 会话监控工具。"
+            echo "适用于 macOS 与 Windows 的 AI 进程、资源占用、本地服务与 Agent 会话监控工具。"
             echo
             echo "## Downloads / 下载安装"
             echo
-            echo "- \`${dmg}\`"
-            echo "- \`${zip}\`"
-            echo "- \`SHA256SUMS\`"
+            for asset in "${assets[@]}"; do
+              echo "- \`${asset}\`"
+            done
             echo
-            echo "Requirements: macOS 12+ on Apple Silicon (arm64). 系统要求：macOS 12 及以上，Apple Silicon（arm64）。"
+            echo "### Windows"
+            echo
+            echo "- **Installer:** \`AI-Process-Monitor-v${VERSION}-Windows-x64-setup.exe\` installs per-user into \`%LOCALAPPDATA%\\Programs\\AI Process Monitor\`, adds Start-menu shortcuts and an optional desktop shortcut plus an uninstaller. No administrator rights are required."
+            echo "- **Portable ZIP:** \`AI-Process-Monitor-v${VERSION}-Windows-x64-portable.zip\`; extract and run \`AI Process Monitor.exe\`."
+            echo "- Requirements: Windows 10/11 x64. Data is stored under \`%LOCALAPPDATA%\\AIProcessMonitor\\history.sqlite3\`; uninstalling keeps history, configuration backups and user settings."
+            echo "- The installer is not code-signed. Windows SmartScreen may show \"Windows protected your PC\"; choose **More info → Run anyway** if you trust the download and verify \`SHA256SUMS\`."
+            echo
+            echo "### macOS"
+            echo
+            echo "- **DMG / ZIP:** drag \`AI Process Monitor.app\` into Applications, or unzip and move it there."
+            echo "- Requirements: macOS 12+ (Apple Silicon arm64)."
+            echo "- Ad-hoc signed and not notarized. If Gatekeeper blocks the first launch, right-click the app and choose **Open**, or run: \`xattr -dr com.apple.quarantine \"/Applications/AI Process Monitor.app\"\`"
+            echo
+            echo "### 中文说明"
+            echo
+            echo "- Windows 10/11 x64 提供按用户安装的安装程序与便携 ZIP；安装程序默认安装到 \`%LOCALAPPDATA%\\Programs\\AI Process Monitor\`，不需要管理员权限，卸载不会删除历史数据库、配置备份和用户设置。"
+            echo "- Windows 安装包未做代码签名，首次运行可能出现 SmartScreen 提示；确认来源并核对 \`SHA256SUMS\` 后，可选择「更多信息 → 仍要运行」。"
+            echo "- macOS 版为临时签名、未公证；首次打开如被拦截，请右键选择「打开」，或使用上方命令移除隔离属性。"
             echo
             echo "## Checksums / 校验和"
             echo
@@ -90,18 +310,18 @@ jobs:
             echo "## Notes / 说明"
             echo
             echo "- Built automatically from commit [\`${GITHUB_SHA:0:7}\`](https://github.com/${GH_REPO}/commit/${GITHUB_SHA})."
-            echo "- Ad-hoc signed and not notarized. If Gatekeeper blocks the first launch, right-click the app and choose **Open**, or run: \`xattr -dr com.apple.quarantine \"/Applications/AI Process Monitor.app\"\`"
-            echo "- 应用为临时签名、未公证；首次打开如被拦截，请右键选择「打开」，或执行上方命令移除隔离属性。"
+            echo "- macOS and Windows jobs both run the full test suite; assets are published only when both platforms succeed."
           } > "$notes"
 
+          upload_args=()
+          for asset in "${assets[@]}"; do
+            upload_args+=("${release_dir}/${asset}")
+          done
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "AI Process Monitor $TAG" --notes-file "$notes"
-            gh release upload "$TAG" \
-              "${release_dir}/${dmg}" "${release_dir}/${zip}" "${release_dir}/SHA256SUMS" \
-              --clobber
+            gh release upload "$TAG" "${upload_args[@]}" --clobber
           else
-            gh release create "$TAG" \
-              "${release_dir}/${dmg}" "${release_dir}/${zip}" "${release_dir}/SHA256SUMS" \
+            gh release create "$TAG" "${upload_args[@]}" \
               --target "$GITHUB_SHA" \
               --title "AI Process Monitor $TAG" \
               --notes-file "$notes" \

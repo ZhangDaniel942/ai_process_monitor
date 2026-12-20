@@ -10,6 +10,8 @@ from pathlib import Path
 
 import psutil
 
+from . import platform_support
+
 try:
     import pwd
 except ImportError:  # pragma: no cover - non-POSIX hosts
@@ -51,6 +53,7 @@ CLI_RULES: tuple[tuple[str, str], ...] = (
     ("openclaw", "OpenClaw"),
     ("hermes", "Hermes"),
     ("codex", "Codex"),
+    ("chatgpt", "Codex"),
     ("claude", "Claude Code"),
     ("claude-code", "Claude Code"),
     ("gemini", "Gemini"),
@@ -74,6 +77,7 @@ CLI_RULES: tuple[tuple[str, str], ...] = (
     ("vllm", "Local LLM"),
     ("mlx_lm", "Local LLM"),
     ("lm-studio", "LM Studio"),
+    ("lm studio", "LM Studio"),
     ("lmstudio", "LM Studio"),
     ("aider", "Aider"),
     ("cline", "Cline"),
@@ -96,6 +100,8 @@ APP_RULES: tuple[tuple[str, str], ...] = (
     ("grok-build", "Grok Build"),
     ("antigravity.app", "Antigravity"),
     ("antigravity-cli", "Antigravity"),
+    ("anthropicclaude", "Claude Desktop"),
+    ("claude desktop", "Claude Desktop"),
     ("opencode.app", "OpenCode"),
     ("opencode-ai", "OpenCode"),
     ("rune-opencode", "OpenCode"),
@@ -161,13 +167,57 @@ SYSTEM_PATH_PREFIXES = (
 )
 
 
-def _is_system_process(username: str, exe: str) -> bool:
-    """Best-effort classification of a process as a macOS system process.
+WINDOWS_SYSTEM_ACCOUNTS = {
+    "system",
+    "local service",
+    "network service",
+    "nt authority\\system",
+    "nt authority\\local service",
+    "nt authority\\network service",
+}
+WINDOWS_SYSTEM_ACCOUNT_PREFIXES = (
+    "nt service\\",
+    "window manager\\",
+    "font driver host\\",
+)
 
-    System daemons run as ``root`` or under reserved underscore accounts
-    (``_windowserver``, ``_spotlight``, ...). When the username is unreadable
-    we fall back to well-known system binary paths.
-    """
+
+def _windows_root() -> str:
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return root.replace("/", "\\").rstrip("\\").lower()
+
+
+def _is_windows_system_process(username: str, exe: str) -> bool:
+    account = username.strip().lower()
+    if account:
+        if account in WINDOWS_SYSTEM_ACCOUNTS:
+            return True
+        if account.startswith(WINDOWS_SYSTEM_ACCOUNT_PREFIXES):
+            return True
+    if not exe:
+        return False
+    # Fall back to well-known protected system directories when the owner
+    # cannot be read (or no username was resolved for the snapshot).
+    path = exe.replace("/", "\\").lower()
+    root = _windows_root()
+    prefixes = (
+        root + "\\system32\\",
+        root + "\\syswow64\\",
+        root + "\\winsxs\\",
+        root + "\\",
+    )
+    if not account and path.startswith(prefixes):
+        return True
+    return False
+
+
+def _is_system_process(username: str, exe: str) -> bool:
+    """Best-effort classification of a process as a system process."""
+    if platform_support.is_windows():
+        return _is_windows_system_process(username, exe)
+    # System daemons run as ``root`` or under reserved underscore accounts
+    # (``_windowserver``, ``_spotlight``, ...). When the username is unreadable
+    # we fall back to well-known system binary paths.
     if username == "root":
         return True
     if username.startswith("_"):
@@ -177,14 +227,22 @@ def _is_system_process(username: str, exe: str) -> bool:
     return bool(exe) and exe.startswith(SYSTEM_PATH_PREFIXES)
 
 
+def _normalize_executable_token(token: str) -> str:
+    normalized = token.strip().lower()
+    if normalized.endswith(".exe"):
+        normalized = normalized[:-4]
+    return normalized
+
+
 def _executable_tokens(command: str, name: str) -> list[str]:
     """Return normalized executable-like tokens from a process command line."""
-    tokens = [name.lower()]
+    tokens = [_normalize_executable_token(name)]
     for part in re.findall(r"[^\s\"']+", command.lower()):
         # Ignore flags and ordinary argument values; keep executable paths.
         if part.startswith("-"):
             continue
-        tokens.append(Path(part).name.lower())
+        basename = part.replace("\\", "/").rsplit("/", 1)[-1]
+        tokens.append(_normalize_executable_token(basename))
     return tokens
 
 
@@ -238,6 +296,7 @@ class _StaticProcessInfo:
     cwd: str
     category: str | None
     started: str
+    username: str = ""
     details_complete: bool = True
     retry_after: float = 0.0
 
@@ -254,6 +313,15 @@ _RETRY_INCOMPLETE_DETAILS_SECONDS = 10.0
 _BASIC_PROCESS_ATTRS = [
     "pid", "ppid", "name", "create_time", "status", "memory_info", "uids",
 ]
+_WINDOWS_PROCESS_ATTRS = [
+    "pid", "ppid", "name", "create_time", "status", "memory_info",
+]
+
+
+def _basic_process_attrs() -> list[str]:
+    # Windows has no POSIX ``uids``; requesting it through process_iter would
+    # fail.  The owner name is read once and cached with static identity data.
+    return _WINDOWS_PROCESS_ATTRS if platform_support.is_windows() else _BASIC_PROCESS_ATTRS
 
 
 def _uid_username(uid) -> str:
@@ -299,6 +367,7 @@ def _build_static_info(proc, name: str, created: float) -> _StaticProcessInfo:
     command = " ".join(str(part) for part in (cmdline or []))
     exe = read(proc.exe, "") or ""
     cwd = read(proc.cwd, "") or ""
+    username = read(proc.username, "") if platform_support.is_windows() else ""
     started = (
         datetime.fromtimestamp(created).strftime("%Y-%m-%d %H:%M:%S")
         if created else "—"
@@ -309,6 +378,7 @@ def _build_static_info(proc, name: str, created: float) -> _StaticProcessInfo:
         cwd=cwd,
         category=_classify(name, command),
         started=started,
+        username=username or "",
         details_complete=complete,
         retry_after=(
             time.monotonic() + _RETRY_INCOMPLETE_DETAILS_SECONDS
@@ -333,7 +403,7 @@ def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
     all_rows: dict[int, ProcessRow] = {}
     seen_keys: set[tuple[int, float]] = set()
     now_monotonic = time.monotonic()
-    for proc in psutil.process_iter(attrs=_BASIC_PROCESS_ATTRS):
+    for proc in psutil.process_iter(attrs=_basic_process_attrs()):
         try:
             info = proc.info
             pid = int(info["pid"])
@@ -358,8 +428,11 @@ def collect_processes(ai_only: bool = True) -> list[ProcessRow]:
             except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
                 cpu = 0.0
 
-            uids = info.get("uids")
-            username = _uid_username(getattr(uids, "real", None))
+            if platform_support.is_windows():
+                username = static.username
+            else:
+                uids = info.get("uids")
+                username = _uid_username(getattr(uids, "real", None))
             exe = static.exe
             all_rows[pid] = ProcessRow(
                 pid=pid, ppid=int(info.get("ppid") or 0), name=name,
@@ -741,6 +814,134 @@ def _load_launch_domain(
             return [], "需要管理员密码"
         return [], f"读取失败：{stderr or f'退出码 {completed.returncode}'}"
     return _parse_launchctl_list(completed.stdout), ""
+
+
+_WINDOWS_SERVICE_STATES: dict[str, tuple[str, int]] = {
+    "running": ("运行中", 0),
+    "paused": ("已暂停", 1),
+    "start_pending": ("启动中", 1),
+    "continue_pending": ("启动中", 1),
+    "pause_pending": ("停止中", 1),
+    "stop_pending": ("停止中", 1),
+    "stopped": ("已停止", 2),
+}
+_WINDOWS_SERVICE_START_TYPES = {
+    "automatic": "自动",
+    "manual": "手动",
+    "disabled": "禁用",
+    "boot": "引导启动",
+    "system": "系统启动",
+}
+_WINDOWS_GENERIC_HOSTS = {"svchost", "services", "lsass", "dllhost", "rundll32"}
+
+
+def _windows_service_program(display_name: str, binpath: str) -> str:
+    """Best-effort program name from a Windows service binary path."""
+    text = (binpath or "").strip()
+    executable = ""
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        executable = text[1:end] if end > 1 else text.strip('"')
+    else:
+        match = re.match(r"(.+?\.exe)(?:\s|$)", text, flags=re.IGNORECASE)
+        if match:
+            executable = match.group(1)
+        else:
+            parts = text.split(None, 1)
+            executable = parts[0] if parts else ""
+    if not executable:
+        return display_name or "—"
+    basename = executable.replace("/", "\\").rsplit("\\", 1)[-1]
+    if basename.lower().endswith(".exe"):
+        basename = basename[:-4]
+    if basename and basename.lower() not in _WINDOWS_GENERIC_HOSTS:
+        return basename
+    return display_name or basename or "—"
+
+
+def collect_windows_services(service_iter=None) -> dict:
+    """Read-only list of Windows services, normalized for the services tab.
+
+    Uses psutil's SCM enumerator when no explicit iterable is supplied.  Some
+    fields (PID, binary path, start type) are access-controlled; services with
+    unavailable fields remain listed with ``—`` placeholders.
+    """
+    if not platform_support.is_windows() and service_iter is None:
+        return {
+            "user": [],
+            "system": [],
+            "user_note": "",
+            "system_note": "当前平台不支持读取 Windows 服务",
+        }
+
+    if service_iter is None:
+        try:
+            service_iter = psutil.win_service_iter()
+        except (AttributeError, OSError, psutil.Error) as exc:
+            return {
+                "user": [],
+                "system": [],
+                "user_note": "",
+                "system_note": f"读取 Windows 服务失败：{exc}",
+            }
+
+    def read_method(service, method: str, default=""):
+        func = getattr(service, method, None)
+        if not callable(func):
+            return default
+        try:
+            value = func()
+        except (psutil.Error, OSError, ValueError):
+            return default
+        return default if value is None else value
+
+    services: list[dict] = []
+    for service in service_iter:
+        try:
+            name = str(read_method(service, "name", "") or "").strip()
+            display_name = str(read_method(service, "display_name", "") or "").strip()
+            if not name and not display_name:
+                continue
+            status = str(read_method(service, "status", "unknown") or "unknown").lower()
+            start_raw = str(read_method(service, "start_type", "") or "").lower()
+            start_type = _WINDOWS_SERVICE_START_TYPES.get(start_raw, start_raw or "—")
+            state_label, state_sort = _WINDOWS_SERVICE_STATES.get(
+                status, (status or "未知", 3)
+            )
+            raw_pid = read_method(service, "pid", None)
+            try:
+                pid = int(raw_pid) if raw_pid not in (None, "", 0) else None
+            except (TypeError, ValueError):
+                pid = None
+            binpath = str(read_method(service, "binpath", "") or "")
+            program = _windows_service_program(display_name or name, binpath)
+            if display_name and name and display_name.lower() != name.lower():
+                label = f"{display_name} ({name})"
+            else:
+                label = display_name or name
+            services.append({
+                "label": label,
+                "service_name": name,
+                "program": program,
+                "pid": pid,
+                "running": status == "running",
+                "status": status,
+                "state_label": state_label,
+                "state_sort": state_sort,
+                "start_type": start_type,
+                "exit_status": "—",
+                "binpath": binpath,
+            })
+        except (psutil.Error, OSError, ValueError):
+            continue
+
+    services.sort(key=lambda item: (not item["running"], item["label"].lower()))
+    return {
+        "user": [],
+        "system": services,
+        "user_note": "",
+        "system_note": "",
+    }
 
 
 def collect_launch_services() -> dict:

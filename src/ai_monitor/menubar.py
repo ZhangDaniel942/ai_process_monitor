@@ -1,6 +1,8 @@
-"""macOS menu bar (status item) integration, modeled after cc-switch's tray.
+"""Platform system tray integration, modeled after cc-switch's tray.
 
-The tray menu mirrors the main features of the app:
+On macOS this is the menu bar status item with a template icon; on Windows it
+is the notification-area system tray icon rendered in full color.  The tray
+menu mirrors the main features of the app:
 
 * live summary line (status + AI process / tool group / memory / CPU totals)
 * "打开主界面" / "立即刷新"
@@ -13,7 +15,8 @@ The tray menu mirrors the main features of the app:
   ``minimize_to_tray_on_close``. When off, closing the window quits the app.
 * "退出"
 
-macOS receives a template (mask) icon so it adapts to light/dark menu bars.
+macOS receives a template (mask) icon so it adapts to light/dark menu bars;
+Windows receives a full-color brand icon.
 """
 
 from __future__ import annotations
@@ -29,7 +32,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
+from . import platform_support
 from .theme import category_color
+from .widgets import draw_brand_mark
 
 SETTINGS_ORG = "AIProcessMonitor"
 SETTINGS_APP = "AIProcessMonitor"
@@ -72,9 +77,25 @@ def _render_tray_mask(size: int) -> QPixmap:
     return pixmap
 
 
+def _render_color_tray_icon(size: int) -> QPixmap:
+    """Full-color brand tile used on Windows taskbar/tray backgrounds."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    inset = max(1.0, size * 0.06)
+    draw_brand_mark(painter, size - inset * 2, inset, inset)
+    painter.end()
+    return pixmap
+
+
 def make_tray_icon() -> QIcon:
-    """macOS template icon (22pt logical, 1x/2x masks)."""
+    """macOS gets a template mask; Windows gets the colored brand mark."""
     icon = QIcon()
+    if platform_support.is_windows():
+        for size in (16, 20, 24, 32, 48, 64):
+            icon.addPixmap(_render_color_tray_icon(size))
+        return icon
     for size in (22, 44):
         icon.addPixmap(_render_tray_mask(size))
     icon.setIsMask(True)
@@ -166,10 +187,23 @@ def set_dock_icon_visible(visible: bool) -> None:
 
 
 def create_settings() -> QSettings:
-    """Native preferences normally; an INI override keeps tests off real prefs."""
+    """Native preferences normally; an INI override keeps tests off real prefs.
+
+    Windows stores preferences as an INI file inside the per-user data
+    directory so the uninstaller never needs to touch the registry settings
+    and ``%LOCALAPPDATA%\\AIProcessMonitor`` remains the single place holding
+    history, configuration backups and user settings.
+    """
     override = os.environ.get("AI_MONITOR_SETTINGS_INI")
     if override:
         return QSettings(override, QSettings.Format.IniFormat)
+    if platform_support.is_windows():
+        path = platform_support.app_data_dir() / "settings.ini"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return QSettings(str(path), QSettings.Format.IniFormat)
     return QSettings(SETTINGS_ORG, SETTINGS_APP)
 
 
@@ -233,11 +267,12 @@ class MenuBarController(QObject):
         self._a_pause.setCheckable(True)
         self._a_pause.toggled.connect(self._on_pause_toggled)
 
-        self._a_light = menu.addAction("轻量模式（仅菜单栏运行）")
+        tray_name = platform_support.tray_name()
+        self._a_light = menu.addAction(f"轻量模式（仅{tray_name}运行）")
         self._a_light.setCheckable(True)
         self._a_light.toggled.connect(self._on_lightweight_toggled)
 
-        self._a_stay = menu.addAction("关闭窗口时驻留菜单栏")
+        self._a_stay = menu.addAction(f"关闭窗口时驻留{tray_name}")
         self._a_stay.setCheckable(True)
         self._a_stay.setChecked(self._stay_on_close)
         self._a_stay.toggled.connect(self._on_stay_toggled)
@@ -274,7 +309,8 @@ class MenuBarController(QObject):
                 if self._available:
                     self._tray.showMessage(
                         "AI Process Monitor",
-                        "已驻留菜单栏，监控仍在后台运行。点击菜单栏图标可重新打开主界面。",
+                        f"已驻留{platform_support.tray_name()}，监控仍在后台运行。"
+                        f"点击{platform_support.tray_name()}图标可重新打开主界面。",
                         QSystemTrayIcon.MessageIcon.Information,
                         3000,
                     )

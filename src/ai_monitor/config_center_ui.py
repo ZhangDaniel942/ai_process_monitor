@@ -1,4 +1,4 @@
-"""macOS Configuration Center UI widget."""
+"""Configuration Center UI widget for macOS and Windows."""
 
 from __future__ import annotations
 
@@ -26,9 +26,11 @@ from .config_center import (
     ConfigAnalysis, ConfigEntry, ConfigHistoryStore, ConfigVersion,
     analyze_entry, analyze_workspace, default_store_dir, detect_format,
     display_content, discover_configs, format_mode, format_size, format_time,
-    infer_change_source, make_diff, read_bytes_limited, redact_text,
-    restore_version, should_mask_path, write_file_admin, write_file_atomic,
+    infer_change_source, is_system_config_path, make_diff, read_bytes_limited,
+    redact_text, restore_version, should_mask_path, write_file_admin,
+    write_file_atomic,
 )
+from . import platform_support
 from .dialogs import PasswordDialog
 from .theme import (
     ACCENT, ACCENT_SOFT, AMBER, BLUE, GREEN, RED, SLATE, TEXT,
@@ -63,6 +65,7 @@ FORMAT_LABELS = {
     "keyvalue": "Key-Value",
     "gitconfig": "Git Config",
     "shell": "Shell",
+    "powershell": "PowerShell",
     "markdown": "Markdown",
     "python": "Python",
     "ssh": "SSH Config",
@@ -93,11 +96,15 @@ def config_tool(entry: ConfigEntry) -> str:
     """Best-effort owning tool/application name for display in the table."""
     home = Path.home()
     p = Path(entry.path)
-    if str(p).startswith("/etc/"):
-        name = p.name.lower()
+    if is_system_config_path(p):
+        # Windows paths are not parsed by PosixPath in tests (and may be
+        # normalized differently across platforms), so derive the basename
+        # from both separator styles.
+        name = str(entry.path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+        low_path = str(p).replace("\\", "/").lower()
         if name == "hosts":
             return "系统 Hosts"
-        if "ssh" in name:
+        if "ssh" in name or "/ssh/" in low_path:
             return "SSH"
         if name in {"zshrc", "zshenv", "zprofile"}:
             return "Zsh"
@@ -107,18 +114,56 @@ def config_tool(entry: ConfigEntry) -> str:
             return "PF 防火墙"
         if name == "resolv.conf":
             return "DNS"
-        if name == "gitconfig":
+        if name == "gitconfig" or (name == "config" and "/git/" in low_path):
             return "Git"
-        return "macOS 系统"
-    try:
-        rel = p.relative_to(home)
-    except ValueError:
+        return "Windows 系统" if platform_support.is_windows() else "macOS 系统"
+    # On Windows, %APPDATA% lives under the home directory; try it first so
+    # roaming configs keep their owning tool name instead of showing "AppData".
+    bases: list[tuple[Path, bool]] = []
+    if platform_support.is_windows():
+        appdata_env = os.environ.get("APPDATA")
+        appdata = (Path(appdata_env) if appdata_env
+                   else home / "AppData" / "Roaming")
+        bases.append((appdata, True))
+    bases.append((home, False))
+    rel: Path | None = None
+    base_is_appdata = False
+    for candidate, is_appdata in bases:
+        try:
+            rel = p.relative_to(candidate)
+        except ValueError:
+            continue
+        base_is_appdata = is_appdata
+        break
+    if rel is None:
         return entry.category
     parts = rel.parts
     if not parts:
         return entry.category
     root = parts[0]
     name = rel.name.lower()
+    low_parts = [part.lower() for part in parts]
+    if base_is_appdata:
+        sub = low_parts
+        if sub and sub[0] == "pip":
+            return "pip"
+        if sub and sub[0] == "uv":
+            return "uv"
+        if sub and sub[0] == "npm":
+            return "npm"
+        if "claude" in sub:
+            return "Claude Desktop"
+        return parts[0]
+    if name == "profile.ps1" and (
+        root == "Documents"
+        or (root == "OneDrive" and len(low_parts) > 1
+            and low_parts[1] == "documents")
+    ):
+        if "windowspowershell" in low_parts:
+            return "Windows PowerShell"
+        return "PowerShell"
+    if root == ".condarc":
+        return "Conda"
     if root == ".config" and len(parts) > 1:
         return CONFIG_APP_TOOLS.get(parts[1], parts[1])
     if root in {".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zcompdump",
@@ -184,15 +229,20 @@ def config_tool(entry: ConfigEntry) -> str:
 
 
 def config_directory(entry: ConfigEntry) -> str:
-    home = Path.home()
     parent = Path(entry.path).parent
-    try:
-        rel_parent = parent.relative_to(home)
-    except ValueError:
-        return str(parent)
-    if str(rel_parent) == ".":
-        return "~"
-    return "~/" + str(rel_parent)
+    return platform_support.shorten_home(parent)
+
+
+def _windows_entry_locked(entry: ConfigEntry) -> bool:
+    """Windows system/read-only configs are monitored read-only (no UAC write)."""
+    if not platform_support.is_windows():
+        return False
+    return bool(
+        is_system_config_path(entry.path)
+        or entry.requires_admin
+        or not entry.editable
+        or entry.read_only
+    )
 
 
 # --------------------------------------------------------------------------
@@ -253,11 +303,20 @@ class ConfigHighlighter(QSyntaxHighlighter):
             self._add(r"-?\b\d+(?:\.\d+)?\b", "#D97706")
             self._add(r"\b(?:true|false|null|yes|no)\b", "#7C3AED")
             self._add(r"^\s*-\s+", "#2563EB")
-        elif base in {"shell", "ssh"}:
+        elif base in {"shell", "ssh", "powershell"}:
             self.rules.append((re.compile(r"#.*"), comment))
-            self._add(r"\b(?:export|source|if|then|else|elif|fi|for|do|done|case|esac|"
-                      r"function|alias|unalias|local|return|set|unset|typeset|readonly)\b",
-                      "#1D4ED8", bold=True)
+            shell_words = (
+                r"export|source|if|then|else|elif|fi|for|do|done|case|esac|"
+                r"function|alias|unalias|local|return|set|unset|typeset|readonly"
+            )
+            if base == "powershell":
+                shell_words += (
+                    r"|param|begin|process|end|foreach|while|switch|try|catch|"
+                    r"finally|throw|using|class|enum"
+                )
+            self._add(rf"\b(?:{shell_words})\b", "#1D4ED8", bold=True)
+            if base == "powershell":
+                self._add(r"\$env:[A-Za-z_][A-Za-z0-9_]*", "#7C3AED")
             self._add(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", "#7C3AED")
             self._add(r'"(?:\\.|[^"\\])*"', "#059669")
             self._add(r"'[^']*'", "#059669")
@@ -590,7 +649,9 @@ class ConfigCenterWidget(QWidget):
         self.cancel_btn = QPushButton("取消")
         self.cancel_btn.clicked.connect(self._cancel_edit)
         self.open_folder_btn = QPushButton("打开目录")
-        self.open_folder_btn.setToolTip("在 Finder 中打开当前配置所在文件夹")
+        self.open_folder_btn.setToolTip(
+            f"{platform_support.open_folder_phrase()}打开当前配置所在文件夹"
+        )
         self.open_folder_btn.clicked.connect(self._open_current_folder)
         self.backup_btn = QPushButton("备份当前")
         self.backup_btn.setToolTip("为当前配置创建当前版本备份")
@@ -1050,24 +1111,45 @@ class ConfigCenterWidget(QWidget):
         walk(item)
         return result
 
+    @staticmethod
+    def _generic_folder_chain(parent: Path) -> list[tuple[str, str]]:
+        parts = parent.parts
+        if not parts:
+            return [(str(parent), str(parent))]
+        anchor = parent.anchor
+        if anchor:
+            cur = Path(anchor)
+            chain = [(str(cur), str(cur))]
+            rest = parts[1:]
+        else:
+            cur = Path(parts[0])
+            chain = [(str(cur), str(cur))]
+            rest = parts[1:]
+        for part in rest:
+            cur = cur / part
+            chain.append((str(cur), part))
+        return chain
+
     def _folder_chain_for(self, entry: ConfigEntry) -> list[tuple[str, str]]:
         home = Path.home()
         p = Path(entry.path)
         parent = p.parent
-        if str(p).startswith("/etc/"):
-            chain = [("/etc", "/etc")]
-            cur = Path("/etc")
-            try:
-                for part in parent.relative_to("/etc").parts:
-                    cur = cur / part
-                    chain.append((str(cur), part))
-            except ValueError:
-                pass
-            return chain
+        if is_system_config_path(p):
+            if platform_support.is_macos() and str(p).startswith("/etc/"):
+                chain = [("/etc", "/etc")]
+                cur = Path("/etc")
+                try:
+                    for part in parent.relative_to("/etc").parts:
+                        cur = cur / part
+                        chain.append((str(cur), part))
+                except ValueError:
+                    pass
+                return chain
+            return self._generic_folder_chain(parent)
         try:
             rel_parent = parent.relative_to(home)
         except ValueError:
-            return [(str(parent), str(parent))]
+            return self._generic_folder_chain(parent)
         chain = [(str(home), "~")]
         if str(rel_parent) != ".":
             cur = home
@@ -1132,8 +1214,7 @@ class ConfigCenterWidget(QWidget):
                 item = folder_items.get(folder_path)
                 if item is None:
                     item = SortableTreeWidgetItem([
-                        label, "", "", "", folder_path if not folder_path.startswith(str(Path.home())) else
-                        folder_path.replace(str(Path.home()), "~", 1),
+                        label, "", "", "", platform_support.shorten_home(folder_path),
                         "", "", "", "", "",
                     ])
                     for col in range(10):
@@ -1467,7 +1548,7 @@ class ConfigCenterWidget(QWidget):
                 else "勾选此文件夹"
             )
             menu.addSeparator()
-            act_open_folder = menu.addAction("在 Finder 中打开此文件夹")
+            act_open_folder = menu.addAction(platform_support.open_folder_action_text(True))
             chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
             if chosen is act_toggle:
                 item.setExpanded(not item.isExpanded())
@@ -1506,7 +1587,7 @@ class ConfigCenterWidget(QWidget):
                 act_clear = menu.addAction("清除勾选")
         else:
             act_detail = menu.addAction("查看详情")
-            act_finder = menu.addAction("在 Finder 中显示所在目录")
+            act_finder = menu.addAction(platform_support.open_folder_action_text(False))
             act_copy = menu.addAction("复制完整路径")
             if entry is not None and not entry.deleted:
                 act_backup = menu.addAction("备份当前版本")
@@ -1677,11 +1758,16 @@ class ConfigCenterWidget(QWidget):
                 btn.setEnabled(False)
             self.edit_btn.setToolTip("")
             return
-        writable = ((not entry.deleted)
+        locked = _windows_entry_locked(entry)
+        writable = ((not entry.deleted) and not locked
                     and (os.access(entry.path, os.W_OK) or entry.requires_admin))
         can_edit = (writable and not entry.binary and entry.content is not None)
         self.edit_btn.setEnabled(can_edit and not self._editing)
-        if entry.requires_admin:
+        if locked:
+            self.edit_btn.setToolTip(
+                "Windows 版本对系统 / 只读配置仅提供只读监控，不提供提权写入"
+            )
+        elif entry.requires_admin:
             self.edit_btn.setToolTip("系统配置文件：可在软件内编辑，保存时需要输入管理员密码")
         elif not writable:
             self.edit_btn.setToolTip("该文件当前用户没有写权限")
@@ -1834,7 +1920,9 @@ class ConfigCenterWidget(QWidget):
 
     def _update_history_buttons(self) -> None:
         has_sel = self.history_table.currentRow() >= 0 and bool(self._selected_path)
-        self.restore_btn.setEnabled(has_sel)
+        entry = self._get_entry(self._selected_path) if self._selected_path else None
+        can_restore = has_sel and not (entry is not None and _windows_entry_locked(entry))
+        self.restore_btn.setEnabled(can_restore)
         self.compare_ver_btn.setEnabled(has_sel)
 
     def _refresh_events_table(self) -> None:
@@ -1864,6 +1952,12 @@ class ConfigCenterWidget(QWidget):
         entry = self._get_entry(self._selected_path)
         if entry is None or entry.deleted or entry.content is None or entry.binary:
             return
+        if _windows_entry_locked(entry):
+            self._show_notice(
+                "Windows 版本对系统 / 只读配置文件仅提供只读监控，不支持在应用内编辑。",
+                warn=True,
+            )
+            return
         if entry.read_only or entry.sensitive:
             reason = "只读目录" if entry.read_only else "敏感信息"
             ret = QMessageBox.warning(
@@ -1884,7 +1978,7 @@ class ConfigCenterWidget(QWidget):
         self.editor.moveCursor(QTextCursor.MoveOperation.Start)
         self._set_action_state(entry)
         self.reveal_btn.setText("隐藏敏感")
-        if entry.requires_admin:
+        if entry.requires_admin and not platform_support.is_windows():
             self._show_notice(
                 "正在编辑系统配置文件。保存时会弹出管理员密码输入框，"
                 "并在修改前自动创建备份。",
@@ -1911,6 +2005,12 @@ class ConfigCenterWidget(QWidget):
         entry = self._get_entry(self._selected_path)
         if entry is None:
             return
+        if _windows_entry_locked(entry):
+            QMessageBox.warning(
+                self, "只读配置",
+                "Windows 版本对系统 / 只读配置文件仅提供只读监控，不会写入修改。",
+            )
+            return
         new_text = self.editor.toPlainText()
         new_bytes = new_text.encode("utf-8")
 
@@ -1918,7 +2018,7 @@ class ConfigCenterWidget(QWidget):
         if not path.exists():
             QMessageBox.warning(self, "保存失败", "文件已不存在，无法保存。请从历史版本恢复。")
             return
-        needs_admin = bool(entry.requires_admin)
+        needs_admin = bool(entry.requires_admin) and not platform_support.is_windows()
         if not needs_admin and not os.access(path, os.W_OK):
             QMessageBox.warning(
                 self, "权限不足",
@@ -2069,6 +2169,12 @@ class ConfigCenterWidget(QWidget):
         entry = self._get_entry(self._selected_path)
         if entry is None:
             return
+        if _windows_entry_locked(entry):
+            QMessageBox.information(
+                self, "只读配置",
+                "Windows 版本对系统 / 只读配置文件仅提供只读监控，不支持写入恢复。",
+            )
+            return
         versions = self.store.versions(entry.path)
         if not versions:
             QMessageBox.information(self, "没有历史备份", "当前配置还没有历史备份版本。")
@@ -2106,6 +2212,12 @@ class ConfigCenterWidget(QWidget):
         entry = self._get_entry(self._selected_path)
         if entry is None:
             return
+        if _windows_entry_locked(entry):
+            QMessageBox.information(
+                self, "只读配置",
+                "Windows 版本对系统 / 只读配置文件仅提供只读监控，不支持写入恢复。",
+            )
+            return
         versions = self.store.versions(entry.path)
         version = next((v for v in versions if v.id == version_id), None)
         if version is None:
@@ -2117,7 +2229,7 @@ class ConfigCenterWidget(QWidget):
         )
         if entry.sensitive or entry.read_only:
             msg += "\n\n注意：该配置为敏感 / 只读配置，请再次确认。"
-        if entry.requires_admin:
+        if entry.requires_admin and not platform_support.is_windows():
             msg += "\n\n注意：这是系统配置文件，恢复时需要输入管理员密码。"
         ret = QMessageBox.question(
             self, "恢复历史版本", msg,
@@ -2128,7 +2240,7 @@ class ConfigCenterWidget(QWidget):
             return
         admin_native = False
         admin_password: str | None = None
-        if entry.requires_admin:
+        if entry.requires_admin and not platform_support.is_windows():
             dialog = PasswordDialog(
                 self,
                 heading="恢复系统配置文件需要管理员密码",
@@ -2148,7 +2260,8 @@ class ConfigCenterWidget(QWidget):
         ok, message = restore_version(
             self.store, entry.path, version_id,
             password=admin_password, native=admin_native,
-            require_admin=bool(entry.requires_admin),
+            require_admin=bool(entry.requires_admin)
+            and not platform_support.is_windows(),
         )
         if not ok:
             QMessageBox.warning(self, "恢复失败", message)

@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping
 
+from . import platform_support
+
 MAX_FILE_BYTES = 512 * 1024
 MAX_LINE_CHARS = 16 * 1024
 MAX_PROJECT_DIRS = 20
@@ -72,8 +74,69 @@ class SourceScan:
 # Fixed, explicit file list.  No recursive home-directory walk is performed.
 # --------------------------------------------------------------------------
 
+def _windows_appdata(home: Path) -> Path:
+    value = os.environ.get("APPDATA")
+    if value:
+        return Path(value)
+    return home / "AppData" / "Roaming"
+
+
+def _windows_onedrive(home: Path) -> Path | None:
+    value = os.environ.get("OneDrive") or os.environ.get("OneDriveConsumer")
+    if value:
+        return Path(value)
+    candidate = home / "OneDrive"
+    return candidate if candidate.is_dir() else None
+
+
+def _windows_config_specs(home: Path) -> list[ConfigSpec]:
+    appdata = _windows_appdata(home)
+    onedrive = _windows_onedrive(home)
+    specs: list[ConfigSpec] = []
+    seen: set[str] = set()
+
+    def add(spec: ConfigSpec) -> None:
+        key = str(spec.path)
+        if key in seen:
+            return
+        seen.add(key)
+        specs.append(spec)
+
+    documents = home / "Documents"
+    add(ConfigSpec(documents / "PowerShell" / "profile.ps1",
+                   "PowerShell 配置", "PowerShell", "powershell", "shell", 8))
+    add(ConfigSpec(documents / "WindowsPowerShell" / "profile.ps1",
+                   "Windows PowerShell 配置", "Windows PowerShell",
+                   "powershell", "shell", 9))
+    if onedrive is not None:
+        add(ConfigSpec(onedrive / "Documents" / "PowerShell" / "profile.ps1",
+                       "PowerShell 配置", "PowerShell", "powershell", "shell", 8))
+        add(ConfigSpec(onedrive / "Documents" / "WindowsPowerShell" / "profile.ps1",
+                       "Windows PowerShell 配置", "Windows PowerShell",
+                       "powershell", "shell", 9))
+    add(ConfigSpec(appdata / "pip" / "pip.ini", "pip 配置", "pip",
+                   "pip_ini", "tool", 20))
+    add(ConfigSpec(home / ".config" / "pip" / "pip.conf", "pip 配置", "pip",
+                   "pip_ini", "tool", 20))
+    add(ConfigSpec(appdata / "uv" / "uv.toml", "uv 配置", "uv",
+                   "uv_toml", "tool", 30))
+    add(ConfigSpec(home / ".config" / "uv" / "uv.toml", "uv 配置", "uv",
+                   "uv_toml", "tool", 30))
+    add(ConfigSpec(home / ".npmrc", "npm 配置", "npm / Node.js",
+                   "npmrc", "tool", 40))
+    add(ConfigSpec(home / ".gitconfig", "Git 配置", "Git", "gitconfig",
+                   "tool", 50))
+    add(ConfigSpec(home / ".condarc", "Conda 配置", "Conda", "condarc",
+                   "tool", 60))
+    add(ConfigSpec(home / ".docker" / "daemon.json", "Docker 配置", "Docker",
+                   "docker_json", "tool", 70))
+    return specs
+
+
 def default_config_specs(home: Path | None = None) -> list[ConfigSpec]:
     home = Path(home or Path.home())
+    if platform_support.is_windows():
+        return _windows_config_specs(home)
     return [
         ConfigSpec(home / ".zshenv", "Shell 配置", "Shell", "shell",
                    "shell", 10),
@@ -181,7 +244,28 @@ def _unquote(value: str) -> str:
 # Only expand stable, path-like references.  Expanding $PATH from the running
 # process would turn every PATH assignment into a concatenated soup and make
 # ordinary PATH growth look like a conflict.
-_EXPANDABLE_NAMES = {"HOME", "USER", "LOGNAME", "XDG_CONFIG_HOME"}
+_EXPANDABLE_NAMES = {
+    "HOME", "USER", "LOGNAME", "XDG_CONFIG_HOME",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR",
+    "TEMP", "TMP",
+}
+_EXPANDABLE_FOLDED = {name.casefold(): name for name in _EXPANDABLE_NAMES}
+
+
+def _lookup_env(mapping: Mapping[str, str], name: str) -> str | None:
+    if name in mapping:
+        return str(mapping[name])
+    canonical = _EXPANDABLE_FOLDED.get(name.casefold())
+    if canonical is None:
+        return None
+    if canonical in mapping:
+        return str(mapping[canonical])
+    if platform_support.is_windows():
+        folded = name.casefold()
+        for key, item in mapping.items():
+            if str(key).casefold() == folded:
+                return str(item)
+    return None
 
 
 def _expand_value(value: str, env: Mapping[str, str] | None = None) -> str:
@@ -189,16 +273,39 @@ def _expand_value(value: str, env: Mapping[str, str] | None = None) -> str:
     if not value:
         return value
     mapping = env if env is not None else os.environ
-    # Expand simple $VAR / ${VAR} references without invoking a shell.
-    def replace(match: re.Match[str]) -> str:
-        name = match.group(1) or match.group(2)
-        if name not in _EXPANDABLE_NAMES:
-            return match.group(0)
-        return str(mapping.get(name, match.group(0)))
 
-    value = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", replace, value)
-    if value.startswith("~/"):
-        home = str(mapping.get("HOME") or Path.home())
+    def replace(match: re.Match[str]) -> str:
+        name = (match.group(1) or match.group(2)
+                or match.group(3) or match.group(4))
+        if name.casefold() not in _EXPANDABLE_FOLDED:
+            return match.group(0)
+        found = _lookup_env(mapping, name)
+        return found if found is not None else match.group(0)
+
+    # Expand $env:VAR / ${env:VAR} / $VAR / ${VAR} without invoking a shell.
+    value = re.sub(
+        r"(?i)\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}|\$env:([A-Za-z_][A-Za-z0-9_]*)"
+        r"|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+        replace,
+        value,
+    )
+    # Command-style %VAR% references are also common in Windows snippets.
+    def replace_percent(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name.casefold() not in _EXPANDABLE_FOLDED:
+            return match.group(0)
+        found = _lookup_env(mapping, name)
+        return found if found is not None else match.group(0)
+
+    value = re.sub(
+        r"%([A-Za-z_][A-Za-z0-9_]*)%",
+        replace_percent,
+        value,
+    )
+    if value.startswith(("~/", "~\\")):
+        home = (_lookup_env(mapping, "HOME")
+                or _lookup_env(mapping, "USERPROFILE")
+                or str(Path.home()))
         value = home + value[1:]
     return value
 
@@ -815,6 +922,99 @@ def parse_docker_text(text: str, spec: ConfigSpec) -> list[SourceRecord]:
 
 
 # --------------------------------------------------------------------------
+# PowerShell profiles
+# --------------------------------------------------------------------------
+
+_PS_ENV_ASSIGN_RE = re.compile(
+    r"^\s*\$env:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$",
+    re.IGNORECASE,
+)
+_PS_SETENV_RE = re.compile(
+    r"^\s*\[(?:System\.)?Environment\]::SetEnvironmentVariable\s*\((.*)\)\s*$",
+    re.IGNORECASE,
+)
+_PS_QUOTED_RE = re.compile(
+    r"'((?:[^']|'')*)'|\"((?:[^\"`]|`.)*)\""
+)
+
+
+def _powershell_value(raw: str) -> str:
+    raw = raw.strip()
+    if not raw:
+        return ""
+    if raw[0] == "'":
+        # Single-quoted PowerShell strings escape a quote by doubling it.
+        end = 1
+        out: list[str] = []
+        while end < len(raw):
+            if raw[end] == "'":
+                if end + 1 < len(raw) and raw[end + 1] == "'":
+                    out.append("'")
+                    end += 2
+                    continue
+                break
+            out.append(raw[end])
+            end += 1
+        return "".join(out)
+    if raw[0] == '"':
+        match = re.match(r'^"((?:[^"`]|`.)*)"', raw)
+        if match:
+            inner = match.group(1)
+            return (inner.replace('`"', '"').replace("`$", "$")
+                    .replace("``", "`"))
+        return _unquote(raw)
+    return _unquote(_strip_comment(raw))
+
+
+def parse_powershell_text(
+    text: str,
+    spec: ConfigSpec,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> list[SourceRecord]:
+    """Read simple ``$env:NAME = 'value'`` / Environment API assignments."""
+    records: list[SourceRecord] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if len(line) > MAX_LINE_CHARS:
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key = ""
+        raw_value = ""
+        match = _PS_ENV_ASSIGN_RE.match(line)
+        if match:
+            key, raw_value = match.group(1), match.group(2)
+        else:
+            match = _PS_SETENV_RE.match(line)
+            if match:
+                args_text = match.group(1)
+                values = [
+                    (a if a or not b else b).replace("''", "'")
+                    for a, b in _PS_QUOTED_RE.findall(args_text)
+                ]
+                if len(values) >= 2:
+                    key, raw_value = values[0], values[1]
+        if not key:
+            continue
+        value = _powershell_value(raw_value)
+        value = _expand_value(value, environ)
+        records.append(SourceRecord(
+            key=key,
+            value=value,
+            kind=spec.kind,
+            label=spec.label,
+            tool=spec.tool,
+            path=str(spec.path),
+            line=number,
+            raw=line.strip()[:2000],
+            order=spec.order,
+            origin_key=key,
+        ))
+    return records
+
+
+# --------------------------------------------------------------------------
 # Orchestration
 # --------------------------------------------------------------------------
 
@@ -827,6 +1027,7 @@ PARSERS = {
     "gitconfig": parse_gitconfig_text,
     "condarc": parse_condarc_text,
     "docker_json": parse_docker_text,
+    "powershell": parse_powershell_text,
 }
 
 
@@ -853,7 +1054,7 @@ def scan_sources(
         if parser is None:
             continue
         try:
-            if spec.parser in {"shell", "dotenv"}:
+            if spec.parser in {"shell", "dotenv", "powershell"}:
                 scan.records.extend(parser(text, spec, environ=environ))
             else:
                 scan.records.extend(parser(text, spec))

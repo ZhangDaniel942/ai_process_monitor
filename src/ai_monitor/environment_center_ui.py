@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from . import platform_support
 from .environment_center import (
     CATEGORY_DEV, CATEGORY_MIRROR, CATEGORY_OTHER, CATEGORY_PROXY, CATEGORY_ORDER,
     SOURCE_ALL, SOURCE_PROCESS, SOURCE_PROJECT, SOURCE_SHELL, SOURCE_TOOL,
@@ -73,16 +74,29 @@ def _set_label_text(label: QWidget, text: str) -> None:
 def _suggestion_for(item: EnvironmentItem) -> str:
     path = item.primary_path
     line = f" 第 {item.primary_line} 行" if item.primary_line else ""
+    windows = platform_support.is_windows()
     if path:
         apath = abbreviate_path(path)
-        if item.primary_path and item.primary_path.endswith((".zshrc", ".zprofile", ".zshenv")):
+        low_path = str(path).lower()
+        if low_path.endswith((".zshrc", ".zprofile", ".zshenv")):
             return f"编辑 {apath}{line}，保存后新开终端；如需让本应用立即使用，请重启应用。"
-        if item.primary_path and Path(item.primary_path).name in {".env", ".env.local"}:
+        if low_path.endswith(".ps1"):
+            shell = "PowerShell" if windows else "PowerShell"
+            return (
+                f"编辑 {apath}{line}，保存后新开 {shell} 窗口；"
+                "如需让本应用立即使用，请重启应用。"
+            )
+        if Path(path).name in {".env", ".env.local"}:
             return f"{apath}{line} 由项目加载器读取，不会自动注入当前 Monitor 进程。"
-        if item.primary_path and item.primary_path.endswith("config"):
+        if low_path.endswith("config") or low_path.endswith("pip.ini") or low_path.endswith("pip.conf"):
             return f"编辑 {apath}{line} 后重新运行 / 重启 {item.tool}。"
         return f"编辑 {apath}{line} 后重新运行 / 重启 {item.tool}。"
     if item.status == STATUS_ACTIVE:
+        if windows:
+            return (
+                "当前值继承自启动 Monitor 的进程，未发现可编辑的声明文件；"
+                "如需固定，可在 PowerShell 的 $PROFILE 中通过 $env:NAME = 'value' 设置。"
+            )
         return "当前值继承自启动 Monitor 的进程，未发现可编辑的声明文件；如需固定，可在 ~/.zshrc 或 ~/.zprofile 中新增 export。"
     return "未发现可编辑的声明文件。"
 
@@ -170,9 +184,12 @@ class EnvironmentCenterWidget(QWidget):
         header.addWidget(self.project_btn)
         left_layout.addLayout(header)
 
-        security = QLabel(
+        security_note = (
+            "只读模式 · 不扫描整个磁盘 · 不读取 SSH 私钥 · 不请求管理员提权 · 不会修改任何文件"
+            if platform_support.is_windows() else
             "只读模式 · 不扫描整个磁盘 · 不读取 SSH 私钥 · 不使用 sudo · 不会修改任何文件"
         )
+        security = QLabel(security_note)
         security.setObjectName("mutedNote")
         security.setWordWrap(True)
         left_layout.addWidget(security)
@@ -328,7 +345,9 @@ class EnvironmentCenterWidget(QWidget):
         self.open_file_btn.setToolTip("用系统默认应用打开当前配置项对应的文件（只读查看）")
         self.open_file_btn.clicked.connect(self._open_selected_file)
         self.open_folder_btn = QPushButton("打开所在目录")
-        self.open_folder_btn.setToolTip("在 Finder 中打开配置文件所在目录")
+        self.open_folder_btn.setToolTip(
+            f"{platform_support.open_folder_phrase()}打开配置文件所在目录"
+        )
         self.open_folder_btn.clicked.connect(self._open_selected_folder)
         self.reveal_btn = QPushButton("显示敏感值")
         self.reveal_btn.setToolTip("仅在当前界面临时显示敏感值；不会写入磁盘或日志")
@@ -902,7 +921,7 @@ class EnvironmentCenterWidget(QWidget):
         open_action = menu.addAction("打开配置文件")
         open_action.setEnabled(bool(item.primary_path and Path(item.primary_path).exists()))
         open_action.triggered.connect(self._open_selected_file)
-        folder_action = menu.addAction("打开所在目录")
+        folder_action = menu.addAction(platform_support.open_folder_action_text(True))
         folder_action.setEnabled(bool(item.primary_path and Path(item.primary_path).parent.is_dir()))
         folder_action.triggered.connect(self._open_selected_folder)
         menu.addSeparator()

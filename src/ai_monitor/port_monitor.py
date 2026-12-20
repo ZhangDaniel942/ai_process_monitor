@@ -1,14 +1,16 @@
-"""Listening-port discovery for macOS.
+"""Listening-port discovery for macOS and Windows.
 
-The collector is intentionally read-only.  It prefers ``lsof`` (the native
-macOS tool) because it can map sockets to PIDs without elevated privileges,
-and falls back to :mod:`psutil` when ``lsof`` is unavailable.  It never calls
-``sudo``; callers get an explicit note when the current user cannot see every
+The collector is intentionally read-only.  On macOS it prefers ``lsof`` (the
+native tool) because it can map sockets to PIDs without elevated privileges,
+and falls back to :mod:`psutil` when ``lsof`` is unavailable.  Windows uses
+psutil's ``net_connections`` directly.  It never calls ``sudo`` or requests
+elevation; callers get an explicit note when the current user cannot see every
 socket on the machine.
 """
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import shutil
@@ -19,6 +21,8 @@ from datetime import datetime
 from typing import Callable, Iterable
 
 import psutil
+
+from . import platform_support
 
 
 @dataclass(frozen=True)
@@ -329,8 +333,9 @@ def _collect_with_psutil(include_udp: bool) -> tuple[list[PortEntry], list[str]]
     try:
         connections = psutil.net_connections(kind="inet")
     except psutil.AccessDenied as exc:
+        hint = "不会自动提权" if platform_support.is_windows() else "不会自动使用 sudo"
         return [], [
-            f"权限不足：无法读取端口列表（{exc}）。不会自动使用 sudo。"
+            f"权限不足：无法读取端口列表（{exc}）。{hint}。"
         ]
     except (psutil.Error, OSError) as exc:
         return [], [f"读取端口失败：{exc}"]
@@ -387,6 +392,25 @@ def _lsof_command(lsof: str, include_udp: bool) -> list[str]:
     return command
 
 
+def _windows_is_elevated() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def _windows_port_note() -> str:
+    if _windows_is_elevated():
+        return (
+            "当前以管理员权限运行；部分受保护系统进程的端口仍可能因 Windows "
+            "权限限制不可见（不会自动提权）。"
+        )
+    return (
+        "当前以普通权限运行，仅显示当前用户可访问的端口；"
+        "以管理员身份运行可查看系统 / 其他用户的端口（不会自动提权）。"
+    )
+
+
 def collect_ports(
     *,
     include_udp: bool = True,
@@ -395,12 +419,32 @@ def collect_ports(
 ) -> PortSnapshot:
     """Collect currently listening TCP (and optionally UDP) sockets.
 
-    ``lsof`` is tried first.  A clean, empty result is still valid; when the
-    command fails or is unavailable the psutil fallback is used.  No command
-    ever runs with elevated privileges.
+    macOS tries ``lsof`` first and falls back to psutil.  Windows uses
+    psutil's net_connections directly because lsof is not available.  No
+    command ever runs with elevated privileges.
     """
     started = time.perf_counter()
     notes: list[str] = []
+    if platform_support.is_windows():
+        entries, fallback_notes = _collect_with_psutil(include_udp)
+        notes.append(_windows_port_note())
+        notes.extend(fallback_notes)
+        missing = sum(
+            1 for entry in entries
+            if entry.pid and (not entry.exe or not entry.started)
+        )
+        if missing:
+            notes.append(
+                f"{missing} 个端口的进程完整路径 / 启动时间因权限不足无法读取。"
+            )
+        return PortSnapshot(
+            entries=entries,
+            notes=_dedupe(notes),
+            scanned_at=time.time(),
+            elapsed_ms=int((time.perf_counter() - started) * 1000),
+            source="psutil",
+            include_udp=include_udp,
+        )
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         notes.append(
             "当前以普通用户权限运行，仅能读取当前用户可访问的端口；"

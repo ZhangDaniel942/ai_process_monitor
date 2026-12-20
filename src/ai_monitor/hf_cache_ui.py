@@ -26,6 +26,7 @@ from .hf_cache_monitor import (
     hf_cache_dir, hf_repo_url, repo_matches_task, repo_tag_summary,
     scan_hf_cache, search_hf_online, split_card_size,
 )
+from . import platform_support
 from .menubar import create_settings
 from .theme import (
     ACCENT, AMBER, BLUE, BORDER, GREEN, RED, SLATE, TEAL, TEXT, TEXT_MUTED,
@@ -137,16 +138,7 @@ def _set_text(widget: QWidget, text: str) -> None:
 
 
 def _short_path(path: str | Path) -> str:
-    text = str(path)
-    try:
-        home = str(Path.home())
-    except RuntimeError:
-        return text
-    if text == home:
-        return "~"
-    if text.startswith(home + "/"):
-        return "~" + text[len(home):]
-    return text
+    return platform_support.shorten_home(path)
 
 
 def _time_text(timestamp: float | None) -> str:
@@ -673,7 +665,9 @@ class HFCacheMonitorWidget(QWidget):
         dir_row.addWidget(self.dir_copy_btn)
         self.dir_open_btn = QPushButton("打开")
         self.dir_open_btn.setObjectName("compactButton")
-        self.dir_open_btn.setToolTip("在 Finder 中打开缓存目录")
+        self.dir_open_btn.setToolTip(
+            f"{platform_support.open_folder_phrase()}打开缓存目录"
+        )
         self.dir_open_btn.clicked.connect(self._open_cache_dir)
         dir_row.addWidget(self.dir_open_btn)
         left_layout.addLayout(dir_row)
@@ -867,7 +861,9 @@ class HFCacheMonitorWidget(QWidget):
         path_head.addWidget(self.path_copy_btn)
         self.folder_btn = QPushButton("打开目录")
         self.folder_btn.setObjectName("compactButton")
-        self.folder_btn.setToolTip("在 Finder 中打开该仓库的缓存目录")
+        self.folder_btn.setToolTip(
+            f"{platform_support.open_folder_phrase()}打开该仓库的缓存目录"
+        )
         self.folder_btn.clicked.connect(self._open_repo_folder)
         path_head.addWidget(self.folder_btn)
         right_layout.addLayout(path_head)
@@ -1376,6 +1372,9 @@ class HFCacheMonitorWidget(QWidget):
 
         self.online_detail_note = QLabel(
             "下载使用标准 HuggingFace Hub 缓存目录，不会自动使用 sudo；"
+            "受限仓库需要先在网页接受许可并提供有权限的 Token。"
+            if not platform_support.is_windows() else
+            "下载使用标准 HuggingFace Hub 缓存目录，不会请求管理员提权；"
             "受限仓库需要先在网页接受许可并提供有权限的 Token。"
         )
         self.online_detail_note.setObjectName("mutedNote")
