@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import struct
 import tempfile
 import tomllib
@@ -476,6 +477,55 @@ class PortMonitorWindowsTests(unittest.TestCase):
         self.assertTrue(any("管理员权限运行" in note for note in elevated.notes))
         self.assertFalse(any("普通权限" in note for note in elevated.notes))
 
+    def test_psutil_collector_maps_tcp_listen_and_udp(self) -> None:
+        def addr(ip: str, port: int):
+            return SimpleNamespace(ip=ip, port=port)
+
+        connections = [
+            SimpleNamespace(
+                pid=111, type=socket.SOCK_STREAM,
+                status=psutil.CONN_LISTEN, laddr=addr("127.0.0.1", 8000),
+            ),
+            SimpleNamespace(
+                pid=111, type=socket.SOCK_STREAM,
+                status=psutil.CONN_ESTABLISHED, laddr=addr("127.0.0.1", 54321),
+            ),
+            SimpleNamespace(
+                pid=222, type=socket.SOCK_DGRAM,
+                status="NONE", laddr=addr("0.0.0.0", 5353),
+            ),
+            SimpleNamespace(
+                pid=333, type=socket.SOCK_STREAM,
+                status=psutil.CONN_LISTEN, laddr=addr("::1", 9000),
+            ),
+        ]
+
+        def info(pid: int) -> port_monitor.ProcessInfo:
+            return port_monitor.ProcessInfo(
+                pid=pid, name=f"proc{pid}", exe="x", started="t", command="c"
+            )
+
+        with fake_platform(windows=True), mock.patch.object(
+            port_monitor.psutil, "net_connections", return_value=connections
+        ), mock.patch.object(
+            port_monitor, "resolve_process_info", side_effect=info
+        ):
+            entries, notes = port_monitor._collect_with_psutil(True)
+            tcp_only, _ = port_monitor._collect_with_psutil(False)
+
+        self.assertEqual(notes, [])
+        by_key = {(entry.protocol, entry.port): entry for entry in entries}
+        self.assertEqual(
+            set(by_key), {("TCP", 8000), ("UDP", 5353), ("TCP", 9000)}
+        )
+        self.assertEqual(by_key[("TCP", 8000)].process_name, "proc111")
+        self.assertEqual(by_key[("TCP", 9000)].family, "IPv6")
+        self.assertEqual(by_key[("TCP", 9000)].address, "::1")
+        self.assertEqual(
+            [(entry.protocol, entry.port) for entry in tcp_only],
+            [("TCP", 8000), ("TCP", 9000)],
+        )
+
     def test_psutil_access_denied_note_platform_wording(self) -> None:
         with fake_platform(windows=True), mock.patch.object(
             psutil, "net_connections", side_effect=psutil.AccessDenied(pid=0)
@@ -813,7 +863,7 @@ class ConfigCenterUIWindowsTests(unittest.TestCase):
             pip = self._entry(self.appdata / "pip" / "pip.ini")
             self.assertEqual(
                 config_ui.config_directory(pip),
-                "~/AppData/Roaming/pip",
+                str(Path("~") / "AppData" / "Roaming" / "pip"),
             )
 
         with fake_platform(windows=True), clean_env(), \

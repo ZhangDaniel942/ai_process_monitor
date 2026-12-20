@@ -6,6 +6,7 @@ import subprocess
 import unittest
 from unittest import mock
 
+from ai_monitor import port_monitor as port_monitor_module
 from ai_monitor.port_monitor import (
     LsofSocket,
     PortEntry,
@@ -122,8 +123,18 @@ class CollectionTests(unittest.TestCase):
         completed = subprocess.CompletedProcess(
             args=["lsof"], returncode=0, stdout=SAMPLE_LSOF, stderr=""
         )
-        with mock.patch("ai_monitor.port_monitor.subprocess.run", return_value=completed), \
-             mock.patch("ai_monitor.port_monitor.resolve_process_info", side_effect=_info):
+        with mock.patch(
+            "ai_monitor.port_monitor.platform_support.is_windows",
+            return_value=False,
+        ), mock.patch(
+            "ai_monitor.port_monitor.shutil.which", return_value="/usr/sbin/lsof"
+        ), mock.patch.object(
+            port_monitor_module.os, "geteuid", return_value=501, create=True
+        ), mock.patch(
+            "ai_monitor.port_monitor.subprocess.run", return_value=completed
+        ), mock.patch(
+            "ai_monitor.port_monitor.resolve_process_info", side_effect=_info
+        ):
             snapshot = collect_ports(include_udp=True)
         self.assertEqual(snapshot.source, "lsof")
         self.assertEqual(snapshot.row_count, 4)
@@ -139,6 +150,13 @@ class CollectionTests(unittest.TestCase):
             started="", username="", state="LISTEN",
         )
         with mock.patch(
+            "ai_monitor.port_monitor.platform_support.is_windows",
+            return_value=False,
+        ), mock.patch(
+            "ai_monitor.port_monitor.shutil.which", return_value="/usr/sbin/lsof"
+        ), mock.patch.object(
+            port_monitor_module.os, "geteuid", return_value=501, create=True
+        ), mock.patch(
             "ai_monitor.port_monitor.subprocess.run", side_effect=OSError("boom")
         ), mock.patch(
             "ai_monitor.port_monitor._collect_with_psutil",

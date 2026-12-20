@@ -14,6 +14,7 @@ import ctypes
 import os
 import re
 import shutil
+import socket
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -341,7 +342,7 @@ def _collect_with_psutil(include_udp: bool) -> tuple[list[PortEntry], list[str]]
         return [], [f"读取端口失败：{exc}"]
     records: list[LsofSocket] = []
     for conn in connections:
-        protocol = "TCP" if conn.type == psutil.SOCK_STREAM else "UDP"
+        protocol = "TCP" if conn.type == socket.SOCK_STREAM else "UDP"
         if protocol == "TCP" and conn.status != psutil.CONN_LISTEN:
             continue
         if protocol == "UDP" and not include_udp:

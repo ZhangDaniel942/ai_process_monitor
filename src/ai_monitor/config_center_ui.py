@@ -96,7 +96,7 @@ def config_tool(entry: ConfigEntry) -> str:
     """Best-effort owning tool/application name for display in the table."""
     home = Path.home()
     p = Path(entry.path)
-    if is_system_config_path(p):
+    if is_system_config_path(entry.path):
         # Windows paths are not parsed by PosixPath in tests (and may be
         # normalized differently across platforms), so derive the basename
         # from both separator styles.

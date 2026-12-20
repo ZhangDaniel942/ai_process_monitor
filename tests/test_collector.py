@@ -74,6 +74,10 @@ class FakeProcess:
         self._check_denied("exe")
         return self.exe_value
 
+    def username(self):
+        self._check_denied("username")
+        return {0: "root", 88: "_windowserver"}.get(self.uid, "daniel")
+
     def cwd(self):
         self.calls["cwd"] += 1
         self._check_denied("cwd")
@@ -223,7 +227,11 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(p.calls["cpu"], first_calls[p.pid]["cpu"] + 1)
         stats = collector.process_cache_stats()
         self.assertEqual(stats["static_entries"], len(processes))
-        self.assertGreaterEqual(stats["uid_entries"], 1)
+        if collector.platform_support.is_windows():
+            # Windows resolves owners per process instead of caching POSIX UIDs.
+            self.assertEqual(stats["uid_entries"], 0)
+        else:
+            self.assertGreaterEqual(stats["uid_entries"], 1)
 
     def test_cache_prunes_exited_processes(self) -> None:
         processes = self._tree()
@@ -290,7 +298,10 @@ class CollectorTests(unittest.TestCase):
             FakeProcess(2, 0, "b", uid=501),
             FakeProcess(3, 0, "c", uid=501),
         ]
-        with mock.patch.object(collector, "pwd") as fake_pwd:
+        with mock.patch.object(collector, "pwd") as fake_pwd, \
+                mock.patch.object(
+                    collector.platform_support, "is_windows", return_value=False
+                ):
             fake_pwd.getpwuid.return_value = SimpleNamespace(pw_name="daniel")
             with self._patch_processes(processes):
                 rows = collector.collect_processes(ai_only=False)
@@ -303,7 +314,10 @@ class CollectorTests(unittest.TestCase):
             FakeProcess(2, 0, "windowserver", uid=88, exe="/System/x"),
             FakeProcess(3, 0, "app", uid=501),
         ]
-        with mock.patch.object(collector, "pwd") as fake_pwd:
+        with mock.patch.object(collector, "pwd") as fake_pwd, \
+                mock.patch.object(
+                    collector.platform_support, "is_windows", return_value=False
+                ):
             fake_pwd.getpwuid.side_effect = lambda uid: SimpleNamespace(
                 pw_name={0: "root", 88: "_windowserver", 501: "daniel"}[uid]
             )

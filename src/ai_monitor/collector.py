@@ -541,6 +541,7 @@ def refresh_process_row_details(row: ProcessRow) -> bool:
             cwd=row.cwd,
             category=category,
             started=row.started,
+            username=row.username,
             details_complete=True,
             retry_after=0.0,
         )

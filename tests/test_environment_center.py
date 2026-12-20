@@ -50,7 +50,11 @@ class ParserTests(unittest.TestCase):
                 "export EMPTY_VALUE=\n"
                 "export API_KEY=sk-'secret-value'\n"
             )
-            records = parse_shell_text(text, spec(path, "shell", tool="Shell", kind="shell"))
+            records = parse_shell_text(
+                text,
+                spec(path, "shell", tool="Shell", kind="shell"),
+                environ={"HOME": str(Path.home())},
+            )
             values = {record.key: record.value for record in records}
             self.assertEqual(values["HTTPS_PROXY"], "http://127.0.0.1:7897")
             self.assertEqual(values["PATH"], f"{Path.home()}/.local/bin:$PATH")
