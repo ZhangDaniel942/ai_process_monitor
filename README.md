@@ -144,7 +144,7 @@ To create the release files, install [NSIS](https://nsis.sourceforge.io/) (`make
 Pushing to `main` (or running the **Build and Release** workflow manually) triggers `.github/workflows/release.yml`:
 
 1. Reads the version from `pyproject.toml` (`v<version>` tag).
-2. Runs the full test suite and builds packages on a matrix of Apple Silicon `macos-15` and `windows-latest` runners. macOS produces `AI-Process-Monitor-v<version>-macOS-arm64.dmg` / `.zip` via `./packaging/package_release.sh`; Windows produces `AI-Process-Monitor-v<version>-Windows-x64-portable.zip` and `AI-Process-Monitor-v<version>-Windows-x64-setup.exe` via `./packaging/build_windows.ps1` and `./packaging/package_release.ps1` (installing NSIS when needed).
+2. Runs the full test suite and builds packages on a matrix of Apple Silicon `macos-26` and `windows-latest` runners. macOS produces `AI-Process-Monitor-v<version>-macOS-arm64.dmg` / `.zip` via `./packaging/package_release.sh`; Windows produces `AI-Process-Monitor-v<version>-Windows-x64-portable.zip` and `AI-Process-Monitor-v<version>-Windows-x64-setup.exe` via `./packaging/build_windows.ps1` and `./packaging/package_release.ps1` (installing NSIS when needed).
 3. A single Linux release job downloads both platforms' assets, generates one unified `SHA256SUMS`, and creates or updates the GitHub Release for tag `v<version>` in `pyproject.toml` without moving the tag. Nothing is published if either platform job fails.
 
 To publish a new version, update `version` in `pyproject.toml` (and keep the in-app version label and README download names in sync), commit, and push to `main`. A push without a version bump refreshes the existing release's assets without moving its tag. The workflow uses the built-in `GITHUB_TOKEN` (`contents: write`) and needs no extra repository secrets.
@@ -333,7 +333,7 @@ uv sync --frozen
 推送到 `main`（或手动运行 **Build and Release** workflow）会触发 `.github/workflows/release.yml`：
 
 1. 从 `pyproject.toml` 读取版本号（标签 `v<version>`）；
-2. 在 Apple Silicon `macos-15` 与 `windows-latest` 矩阵上分别运行完整测试并构建打包：macOS 通过 `./packaging/package_release.sh` 生成 `AI-Process-Monitor-v<version>-macOS-arm64.dmg` / `.zip`；Windows 通过 `./packaging/build_windows.ps1` 与 `./packaging/package_release.ps1` 生成 `AI-Process-Monitor-v<version>-Windows-x64-portable.zip` 和 `AI-Process-Monitor-v<version>-Windows-x64-setup.exe`（必要时自动安装 NSIS）；
+2. 在 Apple Silicon `macos-26` 与 `windows-latest` 矩阵上分别运行完整测试并构建打包：macOS 通过 `./packaging/package_release.sh` 生成 `AI-Process-Monitor-v<version>-macOS-arm64.dmg` / `.zip`；Windows 通过 `./packaging/build_windows.ps1` 与 `./packaging/package_release.ps1` 生成 `AI-Process-Monitor-v<version>-Windows-x64-portable.zip` 和 `AI-Process-Monitor-v<version>-Windows-x64-setup.exe`（必要时自动安装 NSIS）；
 3. 由单独的 Linux 发布 job 汇总两个平台的产物，生成统一的 `SHA256SUMS`，并按 `pyproject.toml` 中的版本号创建或覆盖更新标签为 `v<version>` 的 GitHub Release（不移动标签）。任一平台失败都不会发布。
 
 发布新版本时，先更新 `pyproject.toml` 的 `version`（并同步应用内版本标签及 README 中的下载文件名），提交后推送到 `main` 即可。若版本号未变化，推送会重新构建并更新当前版本 Release 的安装包资产。工作流使用内置 `GITHUB_TOKEN`（`contents: write`），无需额外配置 Secrets。

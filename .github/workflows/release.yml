@@ -46,7 +46,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            os: macos-15
+            os: macos-26
             platform: macos
           - name: Windows
             os: windows-latest

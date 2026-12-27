@@ -1313,7 +1313,7 @@ class PackagingConsistencyTests(unittest.TestCase):
         for needle in (
             "actions/checkout@v7.0.1",
             "astral-sh/setup-uv@v10.4.2",
-            "macos-15",
+            "macos-26",
             "windows-latest",
             "AI-Process-Monitor-v${VERSION}-Windows-x64-portable.zip",
             "AI-Process-Monitor-v${VERSION}-Windows-x64-setup.exe",
