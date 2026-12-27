@@ -20,12 +20,14 @@ from PySide6.QtWidgets import (
 )
 
 from .hf_cache_monitor import (
-    CachedFile, CachedRepo, CachedRevision, DeleteOutcome, DownloadCancelled,
+    CachedDatasetEntry, CachedFile, CachedRepo, CachedRevision,
+    DatasetsCacheSnapshot, DeleteOutcome, DownloadCancelled,
     DownloadProgress, DownloadResult, HFCacheSnapshot, OnlineRepo,
+    delete_cached_dataset_entry, delete_cached_dataset_file,
     delete_cached_file, delete_cached_repo, delete_incomplete_cache,
     describe_hf_error, download_hf_repo, format_bytes, format_timestamp,
-    hf_cache_dir, hf_repo_url, repo_matches_task, repo_tag_summary,
-    scan_hf_cache, search_hf_online, split_card_size,
+    hf_cache_dir, hf_datasets_cache_dir, hf_repo_url, repo_matches_task,
+    repo_tag_summary, scan_hf_cache, search_hf_online, split_card_size,
 )
 from . import platform_support, theme
 from .i18n import (
@@ -118,6 +120,12 @@ CACHE_HELP = "仅读取本机 HuggingFace 缓存；删除操作需要明确确�
 ONLINE_HELP = (
     "搜索 HuggingFace 公共模型与数据集（按下载量排序），可按类型与任务标签筛选并翻页；"
     "下载会写入本地 HuggingFace Hub 缓存，已存在的文件会自动复用。"
+)
+DATASETS_HELP = (
+    "查看 HuggingFace datasets 库在本地生成的 Arrow 缓存（默认位于 "
+    "~/.cache/huggingface/datasets）；删除前会明确确认，且不会修改线上数据集。\n"
+    "datasets 库缓存由 datasets 加载数据集时自动生成；删除后需要重新加载或生成，"
+    "且不可恢复。"
 )
 
 
@@ -363,15 +371,23 @@ class _HFCacheScanSignals(QObject):
 class _HFCacheScanTask(QRunnable):
     """Runs ``scan_cache_dir`` off the UI thread."""
 
-    def __init__(self, request_id: int, cache_dir: Path):
+    def __init__(
+        self,
+        request_id: int,
+        cache_dir: Path,
+        datasets_dir: Path | None = None,
+    ):
         super().__init__()
         self.request_id = request_id
         self.cache_dir = cache_dir
+        self.datasets_dir = datasets_dir
         self.signals = _HFCacheScanSignals()
 
     def run(self) -> None:
         try:
-            snapshot = scan_hf_cache(self.cache_dir)
+            snapshot = scan_hf_cache(
+                self.cache_dir, datasets_dir=self.datasets_dir
+            )
         except Exception as exc:
             snapshot = _TaskError(describe_hf_error(exc))
         self.signals.done.emit(self.request_id, snapshot)
@@ -390,12 +406,15 @@ class _HFDeleteTask(QRunnable):
         action: str,
         payload: tuple,
         cache_dir: Path,
+        *,
+        datasets_dir: Path | None = None,
     ):
         super().__init__()
         self.request_id = request_id
         self.action = action
         self.payload = payload
         self.cache_dir = cache_dir
+        self.datasets_dir = datasets_dir
         self.signals = _HFDeleteSignals()
 
     def run(self) -> None:
@@ -410,6 +429,16 @@ class _HFDeleteTask(QRunnable):
                 )
             elif self.action == "incomplete":
                 outcome = delete_incomplete_cache(self.cache_dir)
+            elif self.action == "dataset_entry":
+                (entry_id,) = self.payload
+                outcome = delete_cached_dataset_entry(
+                    entry_id, self.datasets_dir
+                )
+            elif self.action == "dataset_file":
+                entry_id, relative_path = self.payload
+                outcome = delete_cached_dataset_file(
+                    entry_id, relative_path, self.datasets_dir
+                )
             else:
                 raise ValueError(f"未知的删除操作：{self.action}")
         except Exception as exc:
@@ -519,6 +548,7 @@ class HFCacheMonitorWidget(QWidget):
         *,
         settings: QSettings | None = None,
         cache_dir: str | Path | None = None,
+        datasets_dir: str | Path | None = None,
         autostart: bool = True,
     ):
         super().__init__(parent)
@@ -527,8 +557,21 @@ class HFCacheMonitorWidget(QWidget):
         self._cache_dir = (
             Path(cache_dir).expanduser() if cache_dir is not None else hf_cache_dir()
         )
+        if datasets_dir is not None:
+            self._datasets_dir = Path(datasets_dir).expanduser()
+        elif cache_dir is not None:
+            self._datasets_dir = self._cache_dir.parent / "datasets"
+        else:
+            self._datasets_dir = hf_datasets_cache_dir()
         self._snapshot: HFCacheSnapshot | None = None
         self._repos: list[CachedRepo] = []
+        self._dataset_snapshot: DatasetsCacheSnapshot | None = None
+        self._dataset_entries: list[CachedDatasetEntry] = []
+        self._selected_dataset_id: str | None = None
+        self._dataset_base_summary = ""
+        self._dataset_action_note_renderer: Callable[[], str] | None = None
+        self._dataset_action_note_error = False
+        self._delete_scope = "hub"
         self._selected_repo_key: tuple[str, str] | None = None
         self._selected_revision_hash: str | None = None
         self._request_id = 0
@@ -609,6 +652,7 @@ class HFCacheMonitorWidget(QWidget):
         self.sub_tabs = QTabWidget()
         self.sub_tabs.setObjectName("subTabs")
         self.sub_tabs.addTab(self._build_local_tab(), "本地缓存")
+        self.sub_tabs.addTab(self._build_datasets_tab(), "datasets 缓存")
         self.sub_tabs.addTab(self._build_online_tab(), "在线搜索与下载")
         layout.addWidget(self.sub_tabs, 1)
 
@@ -1054,6 +1098,371 @@ class HFCacheMonitorWidget(QWidget):
         configure_splitter(splitter)
         page_layout.addWidget(splitter, 1)
         self._clear_cache_detail()
+        return page
+
+    def _build_datasets_tab(self) -> QWidget:
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 4, 0, 0)
+        page_layout.setSpacing(0)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        # ---- left: processed Arrow cache entries
+        left = QFrame()
+        left.setObjectName("panel")
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(14, 12, 14, 12)
+        left_layout.setSpacing(9)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        title = QLabel("datasets 库缓存")
+        title.setObjectName("panelTitle")
+        hint = QLabel("HuggingFace datasets")
+        hint.setObjectName("panelHint")
+        header.addWidget(title)
+        header.addSpacing(2)
+        header.addWidget(hint)
+        header.addStretch(1)
+        self.dataset_refresh_btn = QPushButton("刷新")
+        self.dataset_refresh_btn.setObjectName("primaryButton")
+        self.dataset_refresh_btn.setToolTip("重新扫描本地 datasets 库缓存目录")
+        self.dataset_refresh_btn.clicked.connect(
+            lambda: self.refresh_cache(manual=True)
+        )
+        header.addWidget(self.dataset_refresh_btn)
+        left_layout.addLayout(header)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+        self.dataset_search = QLineEdit()
+        self.dataset_search.setObjectName("searchBox")
+        self.dataset_search.setPlaceholderText(
+            "搜索数据集、构建器、配置、版本或文件…"
+        )
+        self.dataset_search.setClearButtonEnabled(True)
+        self.dataset_search.addAction(
+            search_icon(), QLineEdit.ActionPosition.LeadingPosition
+        )
+        self.dataset_search.textChanged.connect(
+            self._on_dataset_search_changed
+        )
+        controls.addWidget(self.dataset_search, 1)
+        left_layout.addLayout(controls)
+
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(8)
+        dir_label = QLabel("缓存目录")
+        dir_label.setObjectName("fieldLabel")
+        dir_row.addWidget(dir_label)
+        self.dataset_dir_box = QLineEdit()
+        self.dataset_dir_box.setReadOnly(True)
+        self.dataset_dir_box.setObjectName("valueBox")
+        self.dataset_dir_box.setFont(theme.mono_font(10))
+        self.dataset_dir_box.setStyleSheet(_path_box_style())
+        self.dataset_dir_box.setToolTip(str(self._datasets_dir))
+        self.dataset_dir_box.setText(_short_path(self._datasets_dir))
+        self.dataset_dir_box.setCursorPosition(0)
+        dir_row.addWidget(self.dataset_dir_box, 1)
+        self.dataset_dir_copy_btn = QPushButton("复制")
+        self.dataset_dir_copy_btn.setObjectName("compactButton")
+        self.dataset_dir_copy_btn.setToolTip(
+            "复制完整 datasets 缓存目录路径"
+        )
+        self.dataset_dir_copy_btn.clicked.connect(self._copy_datasets_dir)
+        dir_row.addWidget(self.dataset_dir_copy_btn)
+        self.dataset_dir_open_btn = QPushButton("打开")
+        self.dataset_dir_open_btn.setObjectName("compactButton")
+        self.dataset_dir_open_btn.setToolTip(
+            f"{platform_support.open_folder_phrase()}打开 datasets 缓存目录"
+        )
+        self.dataset_dir_open_btn.clicked.connect(self._open_datasets_dir)
+        self.dataset_dir_open_btn.setEnabled(self._datasets_dir.is_dir())
+        dir_row.addWidget(self.dataset_dir_open_btn)
+        left_layout.addLayout(dir_row)
+
+        self.dataset_table = QTableWidget(0, 6)
+        self._configure_table(
+            self.dataset_table,
+            ["数据集", "构建器", "版本", "大小", "文件", "最近修改"],
+            {1: 96, 2: 74, 3: 86, 4: 56, 5: 138},
+            {
+                0: ALIGN_LEFT, 1: ALIGN_CENTER, 2: ALIGN_RIGHT,
+                3: ALIGN_RIGHT, 4: ALIGN_RIGHT, 5: ALIGN_LEFT,
+            },
+            flex_column=0,
+            pill_column=None,
+        )
+        self.dataset_table.setSortingEnabled(True)
+        self.dataset_table.horizontalHeader().setSortIndicator(
+            3, Qt.SortOrder.DescendingOrder
+        )
+        self.dataset_table.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.dataset_table.customContextMenuRequested.connect(
+            self._show_dataset_context_menu
+        )
+        self.dataset_table.itemSelectionChanged.connect(
+            self._on_dataset_selection_changed
+        )
+        left_layout.addWidget(self.dataset_table, 1)
+        self.dataset_empty = EmptyOverlay(
+            self.dataset_table.viewport(), "正在读取 datasets 库缓存…"
+        )
+
+        self.dataset_list_note = QLabel("正在读取 datasets 库缓存…")
+        self.dataset_list_note.setObjectName("mutedNote")
+        self.dataset_list_note.setWordWrap(True)
+        left_layout.addWidget(self.dataset_list_note)
+
+        self.dataset_action_note = QLabel("")
+        self.dataset_action_note.setObjectName("mutedNote")
+        self.dataset_action_note.setWordWrap(True)
+        self.dataset_action_note.hide()
+        left_layout.addWidget(self.dataset_action_note)
+
+        self.dataset_scan_note = QLabel("")
+        self.dataset_scan_note.setObjectName("mutedNote")
+        self.dataset_scan_note.setWordWrap(True)
+        self.dataset_scan_note.hide()
+        left_layout.addWidget(self.dataset_scan_note)
+
+        # ---- right: dataset cache entry detail
+        right = QFrame()
+        right.setObjectName("panel")
+        right.setMinimumWidth(380)
+        right_outer = QVBoxLayout(right)
+        right_outer.setContentsMargins(0, 0, 0, 0)
+        right_outer.setSpacing(0)
+
+        self.dataset_detail_scroll = QScrollArea()
+        self.dataset_detail_scroll.setWidgetResizable(True)
+        self.dataset_detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.dataset_detail_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.dataset_detail_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+        )
+        detail_content = QWidget()
+        detail_content.setObjectName("hfDatasetsDetailContent")
+        detail_content.setStyleSheet(
+            "QWidget#hfDatasetsDetailContent { background: transparent; }"
+        )
+        right_layout = QVBoxLayout(detail_content)
+        right_layout.setContentsMargins(18, 16, 18, 16)
+        right_layout.setSpacing(11)
+        self.dataset_detail_scroll.setWidget(detail_content)
+        self.dataset_detail_scroll.viewport().setAutoFillBackground(False)
+        right_outer.addWidget(self.dataset_detail_scroll)
+
+        identity = QHBoxLayout()
+        identity.setSpacing(10)
+        self.dataset_identity_avatar = QLabel("D")
+        self.dataset_identity_avatar.setFixedSize(38, 38)
+        self.dataset_identity_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.dataset_identity_avatar.setStyleSheet(_avatar_style("dataset"))
+        identity.addWidget(
+            self.dataset_identity_avatar, 0, Qt.AlignmentFlag.AlignTop
+        )
+
+        identity_text = QVBoxLayout()
+        identity_text.setSpacing(2)
+        self.dataset_detail_title = QLabel("选择一个 datasets 缓存项")
+        self.dataset_detail_title.setObjectName("panelTitle")
+        self.dataset_detail_title.setWordWrap(True)
+        self.dataset_detail_title.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.dataset_detail_subtitle = QLabel(
+            "从左侧列表选择缓存项查看详情"
+        )
+        self.dataset_detail_subtitle.setObjectName("panelHint")
+        self.dataset_detail_subtitle.setWordWrap(True)
+        self.dataset_detail_subtitle.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        identity_text.addWidget(self.dataset_detail_title)
+        identity_text.addWidget(self.dataset_detail_subtitle)
+        identity.addLayout(identity_text, 1)
+        self.dataset_detail_badges = QLabel("")
+        self.dataset_detail_badges.setTextFormat(Qt.TextFormat.RichText)
+        identity.addWidget(
+            self.dataset_detail_badges, 0, Qt.AlignmentFlag.AlignTop
+        )
+        right_layout.addLayout(identity)
+
+        endpoint = QFrame()
+        endpoint.setObjectName("infoCard")
+        endpoint_grid = QGridLayout(endpoint)
+        endpoint_grid.setContentsMargins(14, 10, 14, 11)
+        endpoint_grid.setHorizontalSpacing(22)
+        endpoint_grid.setVerticalSpacing(2)
+        self.dataset_meta_labels: dict[str, QWidget] = {}
+
+        def add_dataset_meta(
+            column: int,
+            row: int,
+            key: str,
+            caption: str,
+            value_style: str = "",
+        ) -> QLabel:
+            cap = QLabel(caption)
+            cap.setObjectName("fieldLabel")
+            value = QLabel("—")
+            value.setObjectName("fieldValue")
+            value.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            if value_style:
+                value.setStyleSheet(value_style)
+            endpoint_grid.addWidget(cap, row * 2, column)
+            endpoint_grid.addWidget(value, row * 2 + 1, column)
+            self.dataset_meta_labels[key] = value
+            return value
+
+        add_dataset_meta(
+            0, 0, "构建器", "构建器",
+            f"font-size: 11px; color: {theme.TEXT_SOFT};",
+        )
+        add_dataset_meta(
+            1, 0, "版本", "版本",
+            f"font-size: 11px; color: {theme.TEXT_SOFT};",
+        )
+        add_dataset_meta(
+            0, 1, "配置", "配置",
+            f"font-size: 11px; color: {theme.TEXT_SOFT};",
+        )
+        add_dataset_meta(
+            1, 1, "最近修改", "最近修改",
+            f"font-size: 11px; color: {theme.TEXT_SOFT};",
+        )
+        add_dataset_meta(
+            0, 2, "占用空间", "占用空间",
+            "font-size: 15px; font-weight: 700;",
+        )
+        add_dataset_meta(
+            1, 2, "文件数", "文件数",
+            f"font-size: 11px; color: {theme.TEXT_SOFT};",
+        )
+        endpoint_grid.setColumnStretch(0, 1)
+        endpoint_grid.setColumnStretch(1, 1)
+        right_layout.addWidget(endpoint)
+
+        path_head = QHBoxLayout()
+        path_head.setSpacing(8)
+        path_title = QLabel("缓存路径")
+        path_title.setObjectName("sectionLabel")
+        path_head.addWidget(path_title)
+        path_head.addStretch(1)
+        self.dataset_path_copy_btn = QPushButton("复制路径")
+        self.dataset_path_copy_btn.setObjectName("compactButton")
+        self.dataset_path_copy_btn.setToolTip("复制完整 datasets 缓存项路径")
+        self.dataset_path_copy_btn.clicked.connect(self._copy_dataset_path)
+        path_head.addWidget(self.dataset_path_copy_btn)
+        self.dataset_folder_btn = QPushButton("打开目录")
+        self.dataset_folder_btn.setObjectName("compactButton")
+        self.dataset_folder_btn.setToolTip(
+            f"{platform_support.open_folder_phrase()}打开该缓存项的目录"
+        )
+        self.dataset_folder_btn.clicked.connect(self._open_dataset_folder)
+        path_head.addWidget(self.dataset_folder_btn)
+        right_layout.addLayout(path_head)
+
+        self.dataset_path_box = QLineEdit()
+        self.dataset_path_box.setReadOnly(True)
+        self.dataset_path_box.setObjectName("valueBox")
+        self.dataset_path_box.setFont(theme.mono_font(11))
+        self.dataset_path_box.setCursorPosition(0)
+        self.dataset_path_box.setStyleSheet(_path_box_style())
+        right_layout.addWidget(self.dataset_path_box)
+
+        splits_head = QHBoxLayout()
+        splits_head.setSpacing(8)
+        splits_title = QLabel("数据分片")
+        splits_title.setObjectName("sectionLabel")
+        splits_head.addWidget(splits_title)
+        self.dataset_splits_count = QLabel("0")
+        self.dataset_splits_count.setStyleSheet(_count_pill_style())
+        splits_head.addWidget(self.dataset_splits_count)
+        splits_head.addStretch(1)
+        right_layout.addLayout(splits_head)
+
+        self.dataset_splits_label = QLabel("—")
+        self.dataset_splits_label.setObjectName("mutedNote")
+        self.dataset_splits_label.setWordWrap(True)
+        self.dataset_splits_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        right_layout.addWidget(self.dataset_splits_label)
+
+        files_head = QHBoxLayout()
+        files_head.setSpacing(8)
+        files_title = QLabel("文件列表")
+        files_title.setObjectName("sectionLabel")
+        files_head.addWidget(files_title)
+        self.dataset_files_count = QLabel("0")
+        self.dataset_files_count.setStyleSheet(_count_pill_style())
+        files_head.addWidget(self.dataset_files_count)
+        files_head.addStretch(1)
+        self.dataset_delete_file_btn = QPushButton("删除所选文件")
+        self.dataset_delete_file_btn.setObjectName("compactDangerButton")
+        self.dataset_delete_file_btn.setToolTip(
+            "删除该缓存项中的单个文件（不可恢复）"
+        )
+        self.dataset_delete_file_btn.clicked.connect(
+            self._confirm_delete_dataset_file
+        )
+        files_head.addWidget(self.dataset_delete_file_btn)
+        right_layout.addLayout(files_head)
+
+        self.dataset_files_table = QTableWidget(0, 2)
+        self._configure_table(
+            self.dataset_files_table,
+            ["文件", "大小"],
+            {1: 92},
+            {0: ALIGN_LEFT, 1: ALIGN_RIGHT},
+            row_height=32,
+            flex_column=0,
+            pill_column=None,
+        )
+        self.dataset_files_table.itemSelectionChanged.connect(
+            self._on_dataset_file_selection_changed
+        )
+        self.dataset_files_table.hide()
+        right_layout.addWidget(self.dataset_files_table)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.dataset_delete_entry_btn = QPushButton("删除整个缓存项")
+        self.dataset_delete_entry_btn.setObjectName("dangerOutlineButton")
+        self.dataset_delete_entry_btn.setToolTip(
+            "删除该缓存项的全部文件（不可恢复）"
+        )
+        self.dataset_delete_entry_btn.clicked.connect(
+            self._confirm_delete_dataset_entry
+        )
+        actions.addWidget(self.dataset_delete_entry_btn)
+        actions.addStretch(1)
+        right_layout.addLayout(actions)
+
+        self.dataset_detail_note = QLabel(DATASETS_HELP)
+        self.dataset_detail_note.setObjectName("mutedNote")
+        self.dataset_detail_note.setWordWrap(True)
+        right_layout.addWidget(self.dataset_detail_note)
+        right_layout.addStretch(1)
+
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([760, 420])
+        configure_splitter(splitter)
+        page_layout.addWidget(splitter, 1)
+        self._clear_dataset_detail()
         return page
 
     def _build_online_tab(self) -> QWidget:
@@ -1530,9 +1939,15 @@ class HFCacheMonitorWidget(QWidget):
             self.path_box.setStyleSheet(_path_box_style())
         if hasattr(self, "online_link_box"):
             self.online_link_box.setStyleSheet(_path_box_style())
+        if hasattr(self, "dataset_dir_box"):
+            self.dataset_dir_box.setStyleSheet(_path_box_style())
+        if hasattr(self, "dataset_path_box"):
+            self.dataset_path_box.setStyleSheet(_path_box_style())
         for label in (
             getattr(self, "revision_count", None),
             getattr(self, "files_count", None),
+            getattr(self, "dataset_splits_count", None),
+            getattr(self, "dataset_files_count", None),
         ):
             if label is not None:
                 label.setStyleSheet(_count_pill_style())
@@ -1548,6 +1963,14 @@ class HFCacheMonitorWidget(QWidget):
                         f"font-size: 11px; color: {theme.TEXT_SOFT};"
                     )
                     widget.setFont(theme.mono_font(11))
+        if hasattr(self, "dataset_meta_labels"):
+            for key, widget in self.dataset_meta_labels.items():
+                if key in ("构建器", "版本", "配置", "最近修改", "文件数"):
+                    widget.setStyleSheet(
+                        f"font-size: 11px; color: {theme.TEXT_SOFT};"
+                    )
+                    if key in ("版本", "最近修改", "文件数"):
+                        widget.setFont(theme.mono_font(11))
         if hasattr(self, "online_meta_labels"):
             widget = self.online_meta_labels.get("最近修改")
             if widget is not None:
@@ -1555,7 +1978,10 @@ class HFCacheMonitorWidget(QWidget):
                     f"font-size: 11px; color: {theme.TEXT_SOFT};"
                 )
                 widget.setFont(theme.mono_font(11))
-        for name in ("action_note", "scan_note", "online_note", "download_status"):
+        for name in (
+            "action_note", "scan_note", "online_note", "download_status",
+            "dataset_action_note", "dataset_scan_note",
+        ):
             label = getattr(self, name, None)
             token = getattr(label, "_note_token", None) if label is not None else None
             if token:
@@ -1564,6 +1990,10 @@ class HFCacheMonitorWidget(QWidget):
             repo = self._selected_repo() if hasattr(self, "table") else None
             self.identity_avatar.setStyleSheet(
                 _avatar_style(repo.repo_type if repo is not None else "unknown")
+            )
+        if hasattr(self, "dataset_identity_avatar"):
+            self.dataset_identity_avatar.setStyleSheet(
+                _avatar_style("dataset")
             )
         if hasattr(self, "online_avatar"):
             online = (
@@ -1576,6 +2006,10 @@ class HFCacheMonitorWidget(QWidget):
             )
         if hasattr(self, "table") and getattr(self, "_snapshot", None) is not None:
             self._rebuild_cache_table(preferred_key=self._selected_repo_key)
+        if hasattr(self, "dataset_table"):
+            self._rebuild_dataset_table(
+                preferred_id=self._selected_dataset_id
+            )
         if hasattr(self, "online_table"):
             self._rebuild_online_table(preferred_key=self._selected_online_key)
 
@@ -1624,7 +2058,11 @@ class HFCacheMonitorWidget(QWidget):
         request_id = self._request_id
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setText("扫描中…")
-        task = _HFCacheScanTask(request_id, self._cache_dir)
+        self.dataset_refresh_btn.setEnabled(False)
+        self.dataset_refresh_btn.setText("扫描中…")
+        task = _HFCacheScanTask(
+            request_id, self._cache_dir, self._datasets_dir
+        )
         task.signals.done.connect(self._on_scan_done)
         self._scan_tasks[request_id] = task
         QThreadPool.globalInstance().start(task)
@@ -1636,13 +2074,16 @@ class HFCacheMonitorWidget(QWidget):
             return
         self._scan_in_flight = False
         self.refresh_btn.setText("刷新")
+        self.dataset_refresh_btn.setText("刷新")
         if isinstance(payload, HFCacheSnapshot):
             self.apply_cache_snapshot(payload)
         elif isinstance(payload, _TaskError):
             self.refresh_btn.setEnabled(True)
+            self.dataset_refresh_btn.setEnabled(True)
             self._show_scan_error(payload.message)
         else:
             self.refresh_btn.setEnabled(True)
+            self.dataset_refresh_btn.setEnabled(True)
             self._show_scan_error("扫描 HuggingFace 缓存失败：返回了未知数据")
         if self._scan_pending:
             self._scan_pending = False
@@ -1660,6 +2101,11 @@ class HFCacheMonitorWidget(QWidget):
             self.table_empty.setText("无法读取 HuggingFace 缓存")
             self.table_empty.set_shown(True)
             self.dir_open_btn.setEnabled(self._cache_dir.is_dir())
+        if self._dataset_snapshot is None:
+            self.dataset_list_note.setText("尚未读取到 datasets 缓存信息")
+            self.dataset_empty.setText("无法读取 datasets 库缓存")
+            self.dataset_empty.set_shown(True)
+            self.dataset_dir_open_btn.setEnabled(self._datasets_dir.is_dir())
 
     def apply_cache_snapshot(self, snapshot: HFCacheSnapshot) -> None:
         """Apply a scan result (also used by offscreen tests)."""
@@ -1714,10 +2160,61 @@ class HFCacheMonitorWidget(QWidget):
             self.incomplete_frame.hide()
 
         self._rebuild_cache_table(preferred_key=self._selected_repo_key)
+        self._apply_datasets_snapshot(snapshot.datasets)
         online_repo = self._selected_online_repo()
         if online_repo is not None:
             self._render_online_detail(online_repo)
         self._update_delete_buttons()
+
+    def _apply_datasets_snapshot(
+        self, snapshot: DatasetsCacheSnapshot | None
+    ) -> None:
+        self._dataset_snapshot = snapshot
+        self._dataset_entries = (
+            list(snapshot.entries) if snapshot is not None else []
+        )
+        if snapshot is None:
+            self._dataset_base_summary = translate(
+                "尚未读取 datasets 缓存信息。"
+            )
+            self.dataset_scan_note.hide()
+        elif snapshot.exists:
+            self._dataset_base_summary = translate(
+                "共 {0} 个缓存项 · {1} 个文件 · 占用 {2} · 扫描于 {3}"
+            ).format(
+                snapshot.entry_count,
+                snapshot.total_files,
+                format_bytes(snapshot.total_bytes),
+                _time_text(snapshot.scanned_at),
+            )
+        else:
+            self._dataset_base_summary = translate(
+                "datasets 缓存目录尚不存在；加载数据集后会自动创建。"
+            )
+        datasets_dir = (
+            snapshot.cache_dir if snapshot is not None else self._datasets_dir
+        )
+        self.dataset_dir_box.setToolTip(str(datasets_dir))
+        self.dataset_dir_box.setText(_short_path(datasets_dir))
+        self.dataset_dir_box.setCursorPosition(0)
+        self.dataset_dir_open_btn.setEnabled(datasets_dir.is_dir())
+        warnings = (
+            [warning for warning in snapshot.warnings if warning]
+            if snapshot is not None else []
+        )
+        if warnings:
+            translated = [translate(warning) for warning in warnings]
+            self._set_note_style(self.dataset_scan_note, "AMBER")
+            self.dataset_scan_note.setText(
+                translate("提示：{0}").format(
+                    join_clauses(translated[:3])
+                )
+            )
+            self.dataset_scan_note.setToolTip(join_clauses(translated))
+            self.dataset_scan_note.show()
+        else:
+            self.dataset_scan_note.hide()
+        self._rebuild_dataset_table(preferred_id=self._selected_dataset_id)
 
     def apply_language(self) -> None:
         """Rebuild data-driven display text after a live language switch."""
@@ -1732,6 +2229,12 @@ class HFCacheMonitorWidget(QWidget):
             self._render_cache_detail(repo)
         else:
             self._clear_cache_detail()
+        self._rebuild_dataset_table(preferred_id=self._selected_dataset_id)
+        dataset_entry = self._selected_dataset_entry()
+        if dataset_entry is not None:
+            self._render_dataset_detail(dataset_entry)
+        else:
+            self._clear_dataset_detail()
         self._rebuild_online_table(preferred_key=self._selected_online_key)
         online_repo = self._selected_online_repo()
         if online_repo is not None:
@@ -1741,6 +2244,7 @@ class HFCacheMonitorWidget(QWidget):
         self._refresh_online_language_texts()
         self._refresh_download_language_texts()
         self._refresh_action_note_language_texts()
+        self._refresh_dataset_action_note_language_texts()
 
     # ----------------------------------------------------------- local cache
     def _visible_repos(self) -> list[CachedRepo]:
@@ -2016,7 +2520,10 @@ class HFCacheMonitorWidget(QWidget):
             and snapshot is not None
             and bool(snapshot.incomplete_files)
         )
-        self.refresh_btn.setEnabled(not self._scan_in_flight and not self._deleting)
+        busy = self._scan_in_flight or self._deleting
+        self.refresh_btn.setEnabled(not busy)
+        self.dataset_refresh_btn.setEnabled(not busy)
+        self._update_dataset_buttons()
 
     def _render_cache_detail(self, repo: CachedRepo) -> None:
         type_display = translate(repo.type_label)
@@ -2332,10 +2839,21 @@ class HFCacheMonitorWidget(QWidget):
         self._deleting = True
         self._delete_request_id += 1
         request_id = self._delete_request_id
-        self._action_note_renderer = None
-        self.action_note.hide()
+        self._delete_scope = (
+            "dataset"
+            if action in ("dataset_entry", "dataset_file") else "hub"
+        )
+        if self._delete_scope == "dataset":
+            self._dataset_action_note_renderer = None
+            self.dataset_action_note.hide()
+        else:
+            self._action_note_renderer = None
+            self.action_note.hide()
         self._update_delete_buttons()
-        task = _HFDeleteTask(request_id, action, payload, self._cache_dir)
+        task = _HFDeleteTask(
+            request_id, action, payload, self._cache_dir,
+            datasets_dir=self._datasets_dir,
+        )
         task.signals.done.connect(self._on_delete_done)
         self._delete_tasks[request_id] = task
         QThreadPool.globalInstance().start(task)
@@ -2346,30 +2864,525 @@ class HFCacheMonitorWidget(QWidget):
         if request_id != self._delete_request_id:
             return
         self._deleting = False
+        is_dataset = getattr(self, "_delete_scope", "hub") == "dataset"
         if isinstance(payload, _TaskError):
             message = payload.message
-            self._set_action_note_state(
-                lambda m=message: translate("删除失败：{0}").format(
-                    _hf_message_text(m)
-                ),
-                error=True,
+            renderer = lambda m=message: translate("删除失败：{0}").format(
+                _hf_message_text(m)
             )
+            if is_dataset:
+                self._set_dataset_action_note_state(renderer, error=True)
+            else:
+                self._set_action_note_state(renderer, error=True)
             self._update_delete_buttons()
             return
         if isinstance(payload, DeleteOutcome):
             outcome_message = payload.message
-            self._set_action_note_state(
-                lambda m=outcome_message: translate(m), error=False
-            )
+            renderer = lambda m=outcome_message: translate(m)
+            if is_dataset:
+                self._set_dataset_action_note_state(renderer, error=False)
+            else:
+                self._set_action_note_state(renderer, error=False)
         else:
-            self._set_action_note_state(
-                lambda: translate("删除完成，但返回了未知结果"), error=True
-            )
+            renderer = lambda: translate("删除完成，但返回了未知结果")
+            if is_dataset:
+                self._set_dataset_action_note_state(renderer, error=True)
+            else:
+                self._set_action_note_state(renderer, error=True)
             self._update_delete_buttons()
             return
         self._update_delete_buttons()
         self.refresh_cache(manual=False)
 
+    # --------------------------------------------------- datasets library cache
+    @staticmethod
+    def _dataset_display(entry: CachedDatasetEntry) -> str:
+        return entry.display_name or entry.entry_id
+
+    @staticmethod
+    def _dataset_splits_text(entry: CachedDatasetEntry) -> str:
+        if not entry.splits:
+            return translate("未提供分片信息")
+        lines: list[str] = []
+        for split in entry.splits:
+            if split.num_examples is not None and split.num_bytes is not None:
+                lines.append(
+                    translate("{0} · {1} 条样本 · {2}").format(
+                        split.name,
+                        f"{split.num_examples:,}",
+                        format_bytes(split.num_bytes),
+                    )
+                )
+            elif split.num_examples is not None:
+                lines.append(
+                    translate("{0} · {1} 条样本").format(
+                        split.name, f"{split.num_examples:,}"
+                    )
+                )
+            elif split.num_bytes is not None:
+                lines.append(
+                    translate("{0} · {1}").format(
+                        split.name, format_bytes(split.num_bytes)
+                    )
+                )
+            else:
+                lines.append(split.name)
+        return "\n".join(lines)
+
+    def _visible_dataset_entries(self) -> list[CachedDatasetEntry]:
+        query = self.dataset_search.text().strip().lower()
+        if not query:
+            return list(self._dataset_entries)
+        visible: list[CachedDatasetEntry] = []
+        for entry in self._dataset_entries:
+            pieces = [
+                entry.entry_id, entry.dataset_name, entry.builder_name,
+                entry.config_name, entry.config_label, entry.version,
+                entry.fingerprint, entry.display_name,
+            ]
+            pieces.extend(split.name for split in entry.splits)
+            pieces.extend(file.relative_path for file in entry.files)
+            if query not in " ".join(pieces).lower():
+                continue
+            visible.append(entry)
+        return visible
+
+    def _on_dataset_search_changed(self, *_args) -> None:
+        self._rebuild_dataset_table()
+
+    def _rebuild_dataset_table(
+        self, *_args, preferred_id: str | None = None
+    ) -> None:
+        if preferred_id is None:
+            preferred_id = self._selected_dataset_id
+        visible = self._visible_dataset_entries()
+        table = self.dataset_table
+        header = table.horizontalHeader()
+        sort_column = header.sortIndicatorSection()
+        sort_order = header.sortIndicatorOrder()
+        table.blockSignals(True)
+        try:
+            table.setSortingEnabled(False)
+            table.setRowCount(0)
+            table.setRowCount(len(visible))
+            for row, entry in enumerate(visible):
+                self._fill_dataset_row(row, entry)
+            table.setSortingEnabled(True)
+            if sort_column >= 0:
+                table.sortItems(sort_column, sort_order)
+        finally:
+            table.blockSignals(False)
+
+        if self._dataset_snapshot is None:
+            if self._snapshot is None:
+                empty_text = "正在读取 datasets 库缓存…"
+            else:
+                empty_text = "尚未读取 datasets 缓存信息"
+        elif not self._dataset_snapshot.exists:
+            empty_text = "datasets 缓存目录尚不存在"
+        elif not self._dataset_entries:
+            empty_text = "尚未缓存任何 datasets 库数据集"
+        else:
+            empty_text = "没有匹配的 datasets 缓存项"
+        self.dataset_empty.setText(empty_text)
+        self.dataset_empty.set_shown(
+            not visible
+            and (self._snapshot is not None or self._dataset_snapshot is not None)
+        )
+
+        visible_ids = {entry.entry_id for entry in visible}
+        target = preferred_id if preferred_id in visible_ids else None
+        if target is None and visible:
+            target = visible[0].entry_id
+        if target is not None:
+            self._selected_dataset_id = target
+            self._select_dataset_id(target)
+            entry = self._selected_dataset_entry()
+            if entry is not None and entry.entry_id == target:
+                self._render_dataset_detail(entry)
+            else:
+                self._clear_dataset_detail()
+        else:
+            self._selected_dataset_id = None
+            table.clearSelection()
+            self._clear_dataset_detail()
+
+        if self._dataset_base_summary:
+            if len(visible) == len(self._dataset_entries):
+                self.dataset_list_note.setText(self._dataset_base_summary)
+            else:
+                self.dataset_list_note.setText(
+                    translate("当前显示 {0} 个 · {1}").format(
+                        len(visible), self._dataset_base_summary
+                    )
+                )
+        self._update_dataset_buttons()
+
+    def _fill_dataset_row(self, row: int, entry: CachedDatasetEntry) -> None:
+        title = self._dataset_display(entry)
+        title_item = make_item(
+            title,
+            sort_value=title.lower(),
+            align=ALIGN_LEFT,
+            tooltip=f"{entry.entry_id}\n{_short_path(entry.cache_path)}",
+        )
+        font = title_item.font()
+        font.setBold(True)
+        title_item.setFont(font)
+        title_item.setData(Qt.ItemDataRole.UserRole, entry.entry_id)
+        builder_item = make_item(
+            entry.builder_name,
+            sort_value=entry.builder_name.lower(),
+            align=ALIGN_CENTER,
+            tooltip=translate("构建器：{0}").format(entry.builder_name),
+        )
+        version_item = make_item(
+            entry.version,
+            sort_value=entry.version,
+            align=ALIGN_RIGHT,
+            color=theme.TEXT_SECONDARY,
+            tooltip=translate("版本：{0}").format(entry.version),
+        )
+        size_item = make_item(
+            format_bytes(entry.size_bytes),
+            sort_value=entry.size_bytes,
+            align=ALIGN_RIGHT,
+            color=theme.TEXT_SECONDARY,
+            tooltip=translate("{0} 字节").format(f"{entry.size_bytes:,}"),
+        )
+        files_item = make_item(
+            str(entry.file_count),
+            sort_value=entry.file_count,
+            align=ALIGN_RIGHT,
+            color=theme.TEXT_SECONDARY,
+            tooltip=translate("{0} 个文件").format(entry.file_count),
+        )
+        full_modified = format_timestamp(entry.last_modified)
+        modified_item = make_item(
+            full_modified,
+            sort_value=entry.last_modified,
+            align=ALIGN_LEFT,
+            color=theme.TEXT_SECONDARY,
+            tooltip=translate("最近修改：{0}").format(full_modified),
+        )
+        for item in (version_item, size_item, files_item, modified_item):
+            item.setFont(theme.mono_font(11))
+        self.dataset_table.setItem(row, 0, title_item)
+        self.dataset_table.setItem(row, 1, builder_item)
+        self.dataset_table.setItem(row, 2, version_item)
+        self.dataset_table.setItem(row, 3, size_item)
+        self.dataset_table.setItem(row, 4, files_item)
+        self.dataset_table.setItem(row, 5, modified_item)
+
+    def _select_dataset_id(self, entry_id: str) -> None:
+        for row in range(self.dataset_table.rowCount()):
+            cell = self.dataset_table.item(row, 0)
+            if cell is not None and cell.data(Qt.ItemDataRole.UserRole) == entry_id:
+                self.dataset_table.selectRow(row)
+                return
+
+    def _selected_dataset_entry(self) -> CachedDatasetEntry | None:
+        if not hasattr(self, "dataset_table"):
+            return None
+        row = self.dataset_table.currentRow()
+        if row < 0:
+            return None
+        cell = self.dataset_table.item(row, 0)
+        if cell is None:
+            return None
+        entry_id = cell.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(entry_id, str):
+            return None
+        return next(
+            (
+                entry for entry in self._dataset_entries
+                if entry.entry_id == entry_id
+            ),
+            None,
+        )
+
+    def _on_dataset_selection_changed(self) -> None:
+        entry = self._selected_dataset_entry()
+        if entry is None:
+            self._selected_dataset_id = None
+            self._clear_dataset_detail()
+            return
+        self._selected_dataset_id = entry.entry_id
+        self._render_dataset_detail(entry)
+
+    def _selected_dataset_file(self) -> CachedFile | None:
+        if not hasattr(self, "dataset_files_table"):
+            return None
+        entry = self._selected_dataset_entry()
+        if entry is None:
+            return None
+        row = self.dataset_files_table.currentRow()
+        if row < 0:
+            return None
+        cell = self.dataset_files_table.item(row, 0)
+        if cell is None:
+            return None
+        relative = cell.data(Qt.ItemDataRole.UserRole)
+        return next(
+            (
+                file for file in entry.files
+                if file.relative_path == relative
+            ),
+            None,
+        )
+
+    def _clear_dataset_detail(self) -> None:
+        self.dataset_detail_title.setText("选择一个 datasets 缓存项")
+        self.dataset_detail_subtitle.setText("从左侧列表选择缓存项查看详情")
+        self.dataset_identity_avatar.setText("D")
+        self.dataset_identity_avatar.setStyleSheet(_avatar_style("dataset"))
+        self.dataset_detail_badges.setText("")
+        for key, widget in self.dataset_meta_labels.items():
+            widget.setText("—")
+            if key in ("构建器", "版本", "配置", "最近修改", "占用空间"):
+                widget.setToolTip("")
+        self.dataset_path_box.clear()
+        self.dataset_path_box.setToolTip("")
+        self.dataset_splits_count.setText("0")
+        self.dataset_splits_label.setText("—")
+        self.dataset_splits_label.setToolTip("")
+        self.dataset_files_table.blockSignals(True)
+        self.dataset_files_table.setRowCount(0)
+        self.dataset_files_table.blockSignals(False)
+        self.dataset_files_table.hide()
+        self.dataset_files_count.setText("0")
+        self.dataset_delete_entry_btn.setEnabled(False)
+        self.dataset_delete_file_btn.setEnabled(False)
+        self.dataset_path_copy_btn.setEnabled(False)
+        self.dataset_folder_btn.setEnabled(False)
+
+    def _update_dataset_buttons(self) -> None:
+        if not hasattr(self, "dataset_delete_entry_btn"):
+            return
+        entry = self._selected_dataset_entry()
+        self.dataset_delete_entry_btn.setEnabled(
+            not self._deleting and entry is not None
+        )
+        self.dataset_delete_file_btn.setEnabled(
+            not self._deleting and self._selected_dataset_file() is not None
+        )
+
+    def _render_dataset_detail(self, entry: CachedDatasetEntry) -> None:
+        title = self._dataset_display(entry)
+        self.dataset_detail_title.setText(title)
+        self.dataset_detail_subtitle.setText(
+            translate("构建器 {0} · 最近修改 {1}").format(
+                entry.builder_name, format_timestamp(entry.last_modified)
+            )
+        )
+        self.dataset_identity_avatar.setText("D")
+        self.dataset_identity_avatar.setStyleSheet(_avatar_style("dataset"))
+        self.dataset_detail_badges.setText(" ".join((
+            _type_badge(translate("datasets 缓存"), "dataset"),
+            _badge(translate("版本 {0}").format(entry.version)),
+            _badge(translate("指纹 {0}").format(entry.short_fingerprint)),
+        )))
+        values = {
+            "构建器": entry.builder_name,
+            "版本": entry.version,
+            "配置": entry.config_label or entry.config_name,
+            "最近修改": format_timestamp(entry.last_modified),
+            "占用空间": format_bytes(entry.size_bytes),
+            "文件数": str(entry.file_count),
+        }
+        for key, text in values.items():
+            _set_text(self.dataset_meta_labels[key], text)
+        self.dataset_meta_labels["配置"].setToolTip(entry.config_name)
+        path_text = str(entry.cache_path)
+        self.dataset_path_box.setText(path_text)
+        self.dataset_path_box.setToolTip(path_text)
+        self.dataset_path_box.setCursorPosition(0)
+        self.dataset_path_copy_btn.setEnabled(True)
+        self.dataset_folder_btn.setEnabled(entry.cache_path.is_dir())
+        self.dataset_splits_count.setText(str(len(entry.splits)))
+        splits_text = self._dataset_splits_text(entry)
+        self.dataset_splits_label.setText(splits_text)
+        self.dataset_splits_label.setToolTip(splits_text)
+        self._render_dataset_files(entry)
+        self._update_dataset_buttons()
+
+    def _render_dataset_files(self, entry: CachedDatasetEntry) -> None:
+        table = self.dataset_files_table
+        table.blockSignals(True)
+        try:
+            table.setRowCount(0)
+            table.setRowCount(len(entry.files))
+            for row, file in enumerate(entry.files):
+                path_item = make_item(
+                    file.relative_path,
+                    sort_value=file.relative_path.lower(),
+                    align=ALIGN_LEFT,
+                    tooltip=file.relative_path,
+                    color=theme.TEXT_SECONDARY,
+                )
+                path_item.setFont(theme.mono_font(11))
+                path_item.setData(
+                    Qt.ItemDataRole.UserRole, file.relative_path
+                )
+                size_item = make_item(
+                    format_bytes(file.size_bytes),
+                    sort_value=file.size_bytes,
+                    align=ALIGN_RIGHT,
+                    tooltip=translate("{0} 字节").format(
+                        f"{file.size_bytes:,}"
+                    ),
+                    color=theme.TEXT_SECONDARY,
+                )
+                size_item.setFont(theme.mono_font(11))
+                table.setItem(row, 0, path_item)
+                table.setItem(row, 1, size_item)
+        finally:
+            table.blockSignals(False)
+        table.clearSelection()
+        self.dataset_files_count.setText(str(len(entry.files)))
+        self._resize_dataset_files_table()
+        self.dataset_delete_file_btn.setEnabled(False)
+
+    def _resize_dataset_files_table(self) -> None:
+        rows = self.dataset_files_table.rowCount()
+        if rows <= 0:
+            self.dataset_files_table.hide()
+            return
+        header_height = (
+            self.dataset_files_table.horizontalHeader().sizeHint().height()
+        )
+        height = header_height + rows * 32 + 4
+        self.dataset_files_table.setFixedHeight(min(max(height, 70), 252))
+        self.dataset_files_table.show()
+
+    def _on_dataset_file_selection_changed(self) -> None:
+        self.dataset_delete_file_btn.setEnabled(
+            not self._deleting and self._selected_dataset_file() is not None
+        )
+
+    def _copy_datasets_dir(self) -> None:
+        QApplication.clipboard().setText(str(self._datasets_dir))
+
+    def _open_datasets_dir(self) -> None:
+        folder = self._datasets_dir
+        if self._dataset_snapshot is not None:
+            folder = self._dataset_snapshot.cache_dir
+        if not folder.is_dir():
+            folder = folder.parent
+        if folder.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _copy_dataset_path(self) -> None:
+        entry = self._selected_dataset_entry()
+        if entry is not None:
+            QApplication.clipboard().setText(str(entry.cache_path))
+
+    def _open_dataset_folder(self) -> None:
+        entry = self._selected_dataset_entry()
+        if entry is not None and entry.cache_path.is_dir():
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(entry.cache_path))
+            )
+
+    def _show_dataset_context_menu(self, position) -> None:
+        row = self.dataset_table.rowAt(position.y())
+        if row >= 0:
+            self.dataset_table.selectRow(row)
+        entry = self._selected_dataset_entry()
+        if entry is None:
+            return
+        menu = QMenu(self)
+        copy_path = menu.addAction("复制缓存路径")
+        copy_path.triggered.connect(self._copy_dataset_path)
+        open_folder = menu.addAction("打开缓存目录")
+        open_folder.setEnabled(entry.cache_path.is_dir())
+        open_folder.triggered.connect(self._open_dataset_folder)
+        menu.addSeparator()
+        delete_entry = menu.addAction("删除整个缓存项…")
+        delete_entry.setEnabled(not self._deleting)
+        delete_entry.triggered.connect(self._confirm_delete_dataset_entry)
+        menu.exec(self.dataset_table.viewport().mapToGlobal(position))
+
+    def _apply_dataset_action_note(
+        self, text: str, *, error: bool = False
+    ) -> None:
+        self.dataset_action_note.setText(text)
+        self.dataset_action_note.setToolTip(text)
+        self._set_note_style(
+            self.dataset_action_note, "RED" if error else "GREEN"
+        )
+        self.dataset_action_note.show()
+
+    def _set_dataset_action_note_state(
+        self, renderer: Callable[[], str], *, error: bool = False
+    ) -> None:
+        self._dataset_action_note_renderer = renderer
+        self._dataset_action_note_error = bool(error)
+        self._apply_dataset_action_note(renderer(), error=error)
+
+    def _refresh_dataset_action_note_language_texts(self) -> None:
+        renderer = getattr(self, "_dataset_action_note_renderer", None)
+        if renderer is None or self.dataset_action_note.isHidden():
+            return
+        self._apply_dataset_action_note(
+            renderer(),
+            error=getattr(self, "_dataset_action_note_error", False),
+        )
+
+    def _confirm_delete_dataset_entry(self) -> None:
+        entry = self._selected_dataset_entry()
+        if entry is None or self._deleting:
+            return
+        message = translate(
+            "确定删除这个 datasets 缓存项吗？\n\n"
+            "{0}\n构建器：{1} · 版本：{2} · 指纹：{3}\n"
+            "将移除 {4} 个文件，释放约 {5}。\n\n此操作不可恢复。"
+        ).format(
+            self._dataset_display(entry),
+            entry.builder_name,
+            entry.version,
+            entry.short_fingerprint,
+            entry.file_count,
+            format_bytes(entry.size_bytes),
+        )
+        answer = QMessageBox.question(
+            self,
+            "删除 datasets 缓存项",
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_delete("dataset_entry", (entry.entry_id,))
+
+    def _confirm_delete_dataset_file(self) -> None:
+        entry = self._selected_dataset_entry()
+        file = self._selected_dataset_file()
+        if entry is None or file is None or self._deleting:
+            return
+        message = translate(
+            "确定删除这个 datasets 缓存文件吗？\n\n"
+            "{0}\n大小：{1} · 缓存项：{2}\n\n"
+            "删除单个文件可能导致该缓存项不完整，下次加载时需要重新生成。"
+            "此操作不可恢复。"
+        ).format(
+            file.relative_path,
+            format_bytes(file.size_bytes),
+            self._dataset_display(entry),
+        )
+        answer = QMessageBox.question(
+            self,
+            "删除 datasets 缓存文件",
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_delete(
+            "dataset_file", (entry.entry_id, file.relative_path)
+        )
 
     # --------------------------------------------------------- online search
     def _on_online_search_requested(self) -> None:

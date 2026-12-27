@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import threading
@@ -11,10 +12,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 from ai_monitor.hf_cache_monitor import (
-    DownloadCancelled, OnlineRepo, delete_cached_file, delete_cached_repo,
+    DownloadCancelled, OnlineRepo, delete_cached_dataset_entry,
+    delete_cached_dataset_file, delete_cached_file, delete_cached_repo,
     delete_incomplete_cache, describe_hf_error, download_hf_repo, format_bytes,
-    format_timestamp, hf_repo_url, normalize_patterns, repo_tag_summary,
-    resolve_hf_token, scan_hf_cache, search_hf_online, split_card_size,
+    format_timestamp, hf_datasets_cache_dir, hf_repo_url, normalize_patterns,
+    repo_tag_summary, resolve_hf_token, scan_hf_cache, scan_hf_datasets_cache,
+    search_hf_online, split_card_size,
 )
 
 
@@ -51,6 +54,35 @@ def _write_repo(
     for name, content in (incomplete or {}).items():
         (blobs / f"{name}.incomplete").write_bytes(content)
     return repo_path
+
+
+def _write_dataset_entry(
+    datasets_dir: Path,
+    builder: str,
+    config_dir: str,
+    version: str,
+    fingerprint: str,
+    *,
+    files: dict[str, bytes],
+    metadata: dict | bytes | None = None,
+    mtime: float = 1_700_000_000,
+) -> Path:
+    entry = datasets_dir / builder / config_dir / version / fingerprint
+    entry.mkdir(parents=True, exist_ok=True)
+    for relative, content in files.items():
+        target = entry / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    if metadata is not None:
+        info = entry / "dataset_info.json"
+        if isinstance(metadata, bytes):
+            info.write_bytes(metadata)
+        else:
+            info.write_text(json.dumps(metadata), encoding="utf-8")
+    for path in sorted(entry.rglob("*"), reverse=True):
+        os.utime(path, (mtime, mtime), follow_symlinks=False)
+    os.utime(entry, (mtime, mtime))
+    return entry
 
 
 class HFCacheMonitorBackendTests(unittest.TestCase):
@@ -151,6 +183,290 @@ class HFCacheMonitorBackendTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             delete_cached_repo("org/missing", "model", self.cache)
+
+    def test_scan_datasets_library_cache_metadata_files_and_warnings(self) -> None:
+        datasets_dir = Path(self.tmp.name) / "datasets"
+        first = _write_dataset_entry(
+            datasets_dir,
+            "json",
+            "default-8d9335",
+            "0.0.0",
+            "a" * 40,
+            files={
+                "data-00000-of-00001.arrow": b"x" * 2048,
+                "extra/state.json": b"{}",
+            },
+            metadata={
+                "builder_name": "json",
+                "dataset_name": "org/demo-json",
+                "config_name": "default",
+                "version": {"version_str": "0.0.0"},
+                "splits": {
+                    "train": {"num_examples": 100, "num_bytes": 2048},
+                    "validation": {"num_examples": 20},
+                },
+            },
+            mtime=1_700_000_500,
+        )
+        # Symlinked files inside an entry are ignored while counting sizes.
+        outside = Path(self.tmp.name) / "outside.bin"
+        outside.write_bytes(b"z" * 4096)
+        os.symlink(outside, first / "linked.arrow")
+        os.utime(first, (1_700_000_500, 1_700_000_500))
+        second = _write_dataset_entry(
+            datasets_dir,
+            "parquet",
+            "default-abc123",
+            "1.2.0",
+            "b" * 40,
+            files={"data.arrow": b"y" * 4096},
+            metadata={
+                "builder_name": "parquet",
+                "config_name": "default",
+                "splits": {"test": {"num_examples": 7, "num_bytes": 12}},
+            },
+            mtime=1_700_000_900,
+        )
+        broken = datasets_dir / "csv" / "default-broken" / "0.0.0" / ("c" * 40)
+        broken.mkdir(parents=True)
+        (broken / "dataset_info.json").write_text("{not json", encoding="utf-8")
+        (broken / "data.arrow").write_bytes(b"q" * 128)
+        # Missing metadata is silent; the entry still falls back to its path.
+        missing_meta = (
+            datasets_dir / "text" / "default-missing" / "0.0.0" / ("d" * 40)
+        )
+        missing_meta.mkdir(parents=True)
+        (missing_meta / "data.arrow").write_bytes(b"m" * 256)
+        # Reserved and hidden directories are not dataset builders.
+        (datasets_dir / "downloads" / "x").mkdir(parents=True)
+        (datasets_dir / ".cache" / "x").mkdir(parents=True)
+
+        snapshot = scan_hf_datasets_cache(datasets_dir)
+        self.assertTrue(snapshot.exists)
+        self.assertEqual(snapshot.entry_count, 4)
+        self.assertEqual(snapshot.total_files, 8)
+        self.assertEqual(len(snapshot.warnings), 1)
+        self.assertIn("无法读取数据集缓存元数据", snapshot.warnings[0])
+        self.assertIn("c" * 40, snapshot.warnings[0])
+        self.assertEqual(
+            [entry.size_bytes for entry in snapshot.entries],
+            sorted((entry.size_bytes for entry in snapshot.entries), reverse=True),
+        )
+        first_entry = snapshot.find_entry(
+            f"json/default-8d9335/0.0.0/{'a' * 40}"
+        )
+        self.assertIsNotNone(first_entry)
+        assert first_entry is not None
+        self.assertEqual(first_entry.builder_name, "json")
+        self.assertEqual(first_entry.config_name, "default-8d9335")
+        self.assertEqual(first_entry.config_label, "default")
+        self.assertEqual(first_entry.dataset_name, "org/demo-json")
+        self.assertEqual(first_entry.version, "0.0.0")
+        self.assertEqual(first_entry.fingerprint, "a" * 40)
+        self.assertEqual(first_entry.short_fingerprint, "a" * 10)
+        self.assertEqual(first_entry.display_name, "org/demo-json / default")
+        self.assertEqual(first_entry.file_count, 3)
+        self.assertEqual(
+            [file.relative_path for file in first_entry.files],
+            ["data-00000-of-00001.arrow", "dataset_info.json", "extra/state.json"],
+        )
+        self.assertEqual(first_entry.size_bytes, 2048 + len((first / "dataset_info.json").read_bytes()) + 2)
+        self.assertNotIn(
+            "linked.arrow", [file.relative_path for file in first_entry.files]
+        )
+        self.assertEqual(
+            [(split.name, split.num_examples, split.num_bytes) for split in first_entry.splits],
+            [("train", 100, 2048), ("validation", 20, None)],
+        )
+        self.assertAlmostEqual(first_entry.last_modified, 1_700_000_500.0)
+        second_entry = snapshot.find_entry(
+            f"parquet/default-abc123/1.2.0/{'b' * 40}"
+        )
+        assert second_entry is not None
+        self.assertEqual(second_entry.display_name, "parquet / default")
+        self.assertEqual(second_entry.size_bytes, 4096 + len((second / "dataset_info.json").read_bytes()))
+        missing_entry = snapshot.find_entry(
+            f"text/default-missing/0.0.0/{'d' * 40}"
+        )
+        assert missing_entry is not None
+        self.assertEqual(missing_entry.dataset_name, "")
+        self.assertEqual(missing_entry.config_label, "")
+        self.assertEqual(missing_entry.display_name, "text / default-missing")
+        self.assertEqual(missing_entry.files[0].relative_path, "data.arrow")
+        self.assertEqual(missing_entry.size_bytes, 256)
+        self.assertEqual(missing_entry.splits, ())
+
+        # scan_hf_cache auto-detects a sibling datasets directory and keeps
+        # the Hub repo counts unchanged.
+        combined = scan_hf_cache(self.cache)
+        self.assertEqual(combined.repo_count, 2)
+        self.assertEqual(combined.dataset_count, 1)
+        self.assertEqual(combined.dataset_cache_count, 4)
+        self.assertEqual(combined.dataset_cache_bytes, snapshot.total_bytes)
+        self.assertEqual(combined.datasets.total_files, 8)
+        missing = scan_hf_datasets_cache(Path(self.tmp.name) / "missing")
+        self.assertFalse(missing.exists)
+        self.assertEqual(missing.entries, ())
+
+    def test_hf_datasets_cache_dir_resolution(self) -> None:
+        base = Path(self.tmp.name)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                hf_datasets_cache_dir(), Path.home() / ".cache" / "huggingface" / "datasets"
+            )
+        with mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": str(base / "xdg")}, clear=True
+        ):
+            self.assertEqual(
+                hf_datasets_cache_dir(), base / "xdg" / "huggingface" / "datasets"
+            )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HF_HOME": str(base / "hfhome"),
+                "XDG_CACHE_HOME": str(base / "xdg"),
+            },
+            clear=True,
+        ):
+            self.assertEqual(
+                hf_datasets_cache_dir(), base / "hfhome" / "datasets"
+            )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HF_DATASETS_CACHE": str(base / "explicit"),
+                "HF_HOME": str(base / "hfhome"),
+            },
+            clear=True,
+        ):
+            self.assertEqual(hf_datasets_cache_dir(), base / "explicit")
+
+    def test_delete_datasets_entry_file_and_prune_parents(self) -> None:
+        datasets_dir = Path(self.tmp.name) / "datasets"
+        first = _write_dataset_entry(
+            datasets_dir,
+            "json",
+            "default-8d9335",
+            "0.0.0",
+            "a" * 40,
+            files={"data.arrow": b"x" * 256, "nested/other.bin": b"y" * 64},
+            metadata={"builder_name": "json", "config_name": "default"},
+        )
+        second = _write_dataset_entry(
+            datasets_dir,
+            "parquet",
+            "default-abc",
+            "0.0.0",
+            "b" * 40,
+            files={"data.arrow": b"z" * 512},
+            metadata={"builder_name": "parquet"},
+        )
+        entry_id = f"json/default-8d9335/0.0.0/{'a' * 40}"
+        outcome = delete_cached_dataset_file(
+            entry_id, "nested/other.bin", datasets_dir
+        )
+        self.assertEqual(outcome.freed_bytes, 64)
+        self.assertEqual(outcome.removed_count, 1)
+        self.assertIn("已删除数据集缓存文件", outcome.message)
+        self.assertFalse((first / "nested" / "other.bin").exists())
+        self.assertTrue((first / "data.arrow").exists())
+
+        remaining_before = scan_hf_datasets_cache(datasets_dir).find_entry(entry_id)
+        assert remaining_before is not None
+        outcome = delete_cached_dataset_entry(entry_id, datasets_dir)
+        self.assertEqual(outcome.removed_count, 1)
+        self.assertEqual(
+            outcome.freed_bytes,
+            remaining_before.size_bytes,
+        )
+        self.assertIn("已删除 datasets 缓存项", outcome.message)
+        self.assertFalse(first.parent.parent.parent.exists())
+        # The sibling builder and the datasets root stay intact.
+        self.assertTrue((second / "data.arrow").exists())
+        self.assertTrue(datasets_dir.is_dir())
+
+        last_id = f"parquet/default-abc/0.0.0/{'b' * 40}"
+        delete_cached_dataset_entry(last_id, datasets_dir)
+        self.assertEqual(list(datasets_dir.iterdir()), [])
+        self.assertTrue(datasets_dir.is_dir())
+        with self.assertRaises(ValueError):
+            delete_cached_dataset_entry(entry_id, datasets_dir)
+
+    def test_delete_datasets_rejects_invalid_symlink_and_outside_paths(self) -> None:
+        datasets_dir = Path(self.tmp.name) / "datasets"
+        entry = _write_dataset_entry(
+            datasets_dir,
+            "json",
+            "default-8d9335",
+            "0.0.0",
+            "a" * 40,
+            files={"data.arrow": b"x" * 128},
+            metadata={"builder_name": "json"},
+        )
+        entry_id = f"json/default-8d9335/0.0.0/{'a' * 40}"
+        outside = Path(self.tmp.name) / "outside"
+        outside.write_bytes(b"keep")
+        outside_dir = Path(self.tmp.name) / "outside_dir"
+        outside_dir.mkdir()
+        (outside_dir / "victim.txt").write_bytes(b"victim")
+
+        invalid_ids = [
+            "",
+            "../outside",
+            str(entry),
+            "json/default-8d9335/0.0.0",
+            f"{entry_id}/extra",
+            f"json/../0.0.0/{'a' * 40}",
+        ]
+        for bad_id in invalid_ids:
+            with self.subTest(entry_id=bad_id):
+                with self.assertRaises(ValueError):
+                    delete_cached_dataset_entry(bad_id, datasets_dir)
+
+        # A symlinked file inside an entry must not be deleted or followed.
+        link = entry / "linked.arrow"
+        os.symlink(outside, link)
+        for bad_path in (
+            "linked.arrow",
+            "../outside",
+            "../../../outside",
+            str(outside),
+            "",
+        ):
+            with self.subTest(file_path=bad_path):
+                with self.assertRaises(ValueError):
+                    delete_cached_dataset_file(entry_id, bad_path, datasets_dir)
+        self.assertTrue(outside.exists())
+        self.assertTrue(link.is_symlink())
+
+        # A symlinked entry directory is rejected and its target is untouched.
+        config_dir = datasets_dir / "csv" / "default-link"
+        (config_dir / "0.0.0").mkdir(parents=True)
+        linked_entry = config_dir / "0.0.0" / ("d" * 40)
+        os.symlink(outside_dir, linked_entry)
+        with self.assertRaises(ValueError):
+            delete_cached_dataset_entry(
+                f"csv/default-link/0.0.0/{'d' * 40}", datasets_dir
+            )
+        self.assertTrue((outside_dir / "victim.txt").exists())
+
+        # A symlink in a parent path component is also rejected.
+        config_link = datasets_dir / "csv" / "default-parent-link"
+        os.symlink(outside_dir, config_link)
+        with self.assertRaises(ValueError):
+            delete_cached_dataset_entry(
+                f"csv/default-parent-link/0.0.0/{'e' * 40}", datasets_dir
+            )
+
+        # Deleting an entry containing a symlink removes the link, not target.
+        delete_cached_dataset_entry(entry_id, datasets_dir)
+        self.assertFalse(entry.exists())
+        self.assertTrue(outside.exists())
+
+        with self.assertRaises(ValueError):
+            delete_cached_dataset_entry(entry_id, Path(self.tmp.name) / "missing")
+        with self.assertRaises(ValueError):
+            delete_cached_dataset_file(entry_id, "data.arrow", datasets_dir)
 
     def test_delete_repo_rejects_outside_cache_paths(self) -> None:
         for repo in scan_hf_cache(self.cache).repos:

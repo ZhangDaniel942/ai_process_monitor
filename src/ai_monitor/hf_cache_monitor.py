@@ -7,9 +7,11 @@ standard ``HF_TOKEN`` / ``HF_HOME`` / ``HF_HUB_CACHE`` environment variables.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -125,6 +127,25 @@ def hf_cache_dir() -> Path:
     return Path.home() / ".cache" / "huggingface" / "hub"
 
 
+def hf_datasets_cache_dir() -> Path:
+    """Resolve the default HuggingFace datasets library cache directory.
+
+    Mirrors the datasets library: explicit ``HF_DATASETS_CACHE``, then
+    ``HF_HOME/datasets``, then the XDG cache fallback, then
+    ``~/.cache/huggingface/datasets``.
+    """
+    env_cache = os.environ.get("HF_DATASETS_CACHE")
+    if env_cache:
+        return _expand_hf_path(env_cache)
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        return _expand_hf_path(hf_home) / "datasets"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache:
+        return _expand_hf_path(xdg_cache) / "huggingface" / "datasets"
+    return Path.home() / ".cache" / "huggingface" / "datasets"
+
+
 def resolve_hf_token(token: str | None = None) -> str | None:
     """Return an explicit token, else HF_TOKEN / HUGGING_FACE_HUB_TOKEN."""
     explicit = (token or "").strip()
@@ -195,6 +216,69 @@ class IncompleteFile:
 
 
 @dataclass(frozen=True)
+class DatasetSplit:
+    name: str
+    num_examples: int | None = None
+    num_bytes: int | None = None
+
+
+@dataclass(frozen=True)
+class CachedDatasetEntry:
+    """One processed Arrow cache entry under ``datasets/``.
+
+    Layout: ``<builder>/<config-hash>/<version>/<fingerprint>/``.
+    """
+
+    entry_id: str
+    builder_name: str
+    config_name: str
+    version: str
+    fingerprint: str
+    dataset_name: str
+    config_label: str
+    cache_path: Path
+    size_bytes: int
+    file_count: int
+    files: tuple[CachedFile, ...]
+    splits: tuple[DatasetSplit, ...]
+    last_modified: float
+
+    @property
+    def display_name(self) -> str:
+        dataset = self.dataset_name or self.builder_name or "dataset"
+        config = self.config_label or self.config_name
+        return f"{dataset} / {config}" if config else dataset
+
+    @property
+    def short_fingerprint(self) -> str:
+        return self.fingerprint[:10] if self.fingerprint else "—"
+
+
+@dataclass(frozen=True)
+class DatasetsCacheSnapshot:
+    cache_dir: Path
+    entries: tuple[CachedDatasetEntry, ...]
+    total_bytes: int
+    warnings: tuple[str, ...]
+    exists: bool
+    scanned_at: float
+
+    @property
+    def entry_count(self) -> int:
+        return len(self.entries)
+
+    @property
+    def total_files(self) -> int:
+        return sum(entry.file_count for entry in self.entries)
+
+    def find_entry(self, entry_id: str) -> CachedDatasetEntry | None:
+        return next(
+            (entry for entry in self.entries if entry.entry_id == entry_id),
+            None,
+        )
+
+
+@dataclass(frozen=True)
 class HFCacheSnapshot:
     cache_dir: Path
     repos: tuple[CachedRepo, ...]
@@ -203,6 +287,7 @@ class HFCacheSnapshot:
     warnings: tuple[str, ...]
     exists: bool
     scanned_at: float
+    datasets: DatasetsCacheSnapshot | None = None
 
     @property
     def repo_count(self) -> int:
@@ -215,6 +300,14 @@ class HFCacheSnapshot:
     @property
     def dataset_count(self) -> int:
         return sum(1 for repo in self.repos if repo.repo_type == "dataset")
+
+    @property
+    def dataset_cache_count(self) -> int:
+        return self.datasets.entry_count if self.datasets is not None else 0
+
+    @property
+    def dataset_cache_bytes(self) -> int:
+        return self.datasets.total_bytes if self.datasets is not None else 0
 
     @property
     def incomplete_bytes(self) -> int:
@@ -241,15 +334,408 @@ def _raw_cache_dir(cache_dir: str | Path | None) -> Path:
     return Path(cache_dir).expanduser()
 
 
+def _raw_datasets_dir(datasets_dir: str | Path | None) -> Path:
+    if datasets_dir is None:
+        return hf_datasets_cache_dir()
+    return Path(datasets_dir).expanduser()
+
+
+_DATASETS_RESERVED_DIRS = {"downloads", "extracted"}
+
+
+def _optional_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def _read_dataset_info(
+    entry_path: Path,
+    entry_id: str,
+    warnings: list[str],
+) -> tuple[str, str, tuple[DatasetSplit, ...]]:
+    info_path = entry_path / "dataset_info.json"
+    metadata_error = (
+        f"无法读取数据集缓存元数据：{entry_id}/dataset_info.json"
+    )
+    try:
+        if info_path.is_symlink() or not info_path.is_file():
+            return "", "", ()
+        if info_path.stat().st_size > 2 * 1024 * 1024:
+            raise ValueError("metadata too large")
+        payload = json.loads(info_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        warnings.append(metadata_error)
+        return "", "", ()
+    if not isinstance(payload, dict):
+        warnings.append(metadata_error)
+        return "", "", ()
+    dataset_name = str(
+        payload.get("dataset_name") or payload.get("builder_name") or ""
+    ).strip()
+    config_label = str(payload.get("config_name") or "").strip()
+    splits: list[DatasetSplit] = []
+    raw_splits = payload.get("splits")
+    if isinstance(raw_splits, dict):
+        for name, raw in raw_splits.items():
+            split_name = str(name).strip()
+            if not split_name:
+                continue
+            if isinstance(raw, dict):
+                examples = _optional_int(raw.get("num_examples"))
+                num_bytes = _optional_int(raw.get("num_bytes"))
+            else:
+                examples = None
+                num_bytes = None
+            splits.append(DatasetSplit(split_name, examples, num_bytes))
+    splits.sort(key=lambda split: split.name.lower())
+    return dataset_name, config_label, tuple(splits)
+
+
+def _collect_dataset_files(
+    entry_path: Path,
+) -> tuple[tuple[CachedFile, ...], int, float]:
+    files: list[CachedFile] = []
+    total = 0
+    try:
+        latest = float(entry_path.stat().st_mtime)
+    except OSError:
+        latest = 0.0
+    for current, dirs, names in os.walk(entry_path, topdown=True, followlinks=False):
+        current_path = Path(current)
+        dirs[:] = [
+            name for name in dirs
+            if not (current_path / name).is_symlink()
+        ]
+        for name in names:
+            file_path = current_path / name
+            try:
+                if file_path.is_symlink():
+                    continue
+                file_stat = file_path.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(file_stat.st_mode):
+                continue
+            size = int(file_stat.st_size)
+            files.append(
+                CachedFile(file_path.relative_to(entry_path).as_posix(), size)
+            )
+            total += size
+            if file_stat.st_mtime > latest:
+                latest = float(file_stat.st_mtime)
+    files.sort(key=lambda item: (-item.size_bytes, item.relative_path))
+    return tuple(files), total, latest
+
+
+def scan_hf_datasets_cache(
+    datasets_dir: str | Path | None = None,
+) -> DatasetsCacheSnapshot:
+    """Scan the local HuggingFace ``datasets`` library Arrow cache.
+
+    Expected layout:
+    ``<builder>/<config-name>-<hash>/<version>/<fingerprint>/dataset_info.json``
+    plus Arrow files.  Only regular files are counted; symlinks are ignored.
+    """
+    root = _raw_datasets_dir(datasets_dir)
+    started = time.time()
+    if not root.exists() or not root.is_dir():
+        return DatasetsCacheSnapshot(
+            cache_dir=root,
+            entries=(),
+            total_bytes=0,
+            warnings=(),
+            exists=False,
+            scanned_at=started,
+        )
+    warnings: list[str] = []
+    entries: list[CachedDatasetEntry] = []
+    try:
+        builders = sorted(root.iterdir(), key=lambda path: path.name.lower())
+    except OSError:
+        return DatasetsCacheSnapshot(
+            cache_dir=root,
+            entries=(),
+            total_bytes=0,
+            warnings=(f"无法读取 datasets 缓存目录：{root}",),
+            exists=True,
+            scanned_at=time.time(),
+        )
+    for builder_path in builders:
+        if (
+            builder_path.name.startswith(".")
+            or builder_path.name in _DATASETS_RESERVED_DIRS
+            or builder_path.is_symlink()
+            or not builder_path.is_dir()
+        ):
+            continue
+        try:
+            config_dirs = sorted(
+                builder_path.iterdir(), key=lambda path: path.name.lower()
+            )
+        except OSError:
+            if len(warnings) < 8:
+                warnings.append(
+                    f"无法读取 datasets 缓存目录：{builder_path}"
+                )
+            continue
+        for config_dir in config_dirs:
+            if (
+                config_dir.name.startswith(".")
+                or config_dir.is_symlink()
+                or not config_dir.is_dir()
+            ):
+                continue
+            try:
+                version_dirs = sorted(
+                    config_dir.iterdir(), key=lambda path: path.name.lower()
+                )
+            except OSError:
+                if len(warnings) < 8:
+                    warnings.append(
+                        f"无法读取 datasets 缓存目录：{config_dir}"
+                    )
+                continue
+            for version_dir in version_dirs:
+                if (
+                    version_dir.name.startswith(".")
+                    or version_dir.is_symlink()
+                    or not version_dir.is_dir()
+                ):
+                    continue
+                try:
+                    entry_dirs = sorted(
+                        version_dir.iterdir(), key=lambda path: path.name.lower()
+                    )
+                except OSError:
+                    if len(warnings) < 8:
+                        warnings.append(
+                            f"无法读取 datasets 缓存目录：{version_dir}"
+                        )
+                    continue
+                for entry_path in entry_dirs:
+                    if (
+                        entry_path.name.startswith(".")
+                        or entry_path.is_symlink()
+                        or not entry_path.is_dir()
+                    ):
+                        continue
+                    entry_id = entry_path.relative_to(root).as_posix()
+                    dataset_name, config_label, splits = _read_dataset_info(
+                        entry_path, entry_id, warnings
+                    )
+                    files, size_bytes, last_modified = _collect_dataset_files(
+                        entry_path
+                    )
+                    entries.append(
+                        CachedDatasetEntry(
+                            entry_id=entry_id,
+                            builder_name=builder_path.name,
+                            config_name=config_dir.name,
+                            version=version_dir.name,
+                            fingerprint=entry_path.name,
+                            dataset_name=dataset_name,
+                            config_label=config_label,
+                            cache_path=entry_path,
+                            size_bytes=size_bytes,
+                            file_count=len(files),
+                            files=files,
+                            splits=splits,
+                            last_modified=last_modified,
+                        )
+                    )
+    entries.sort(key=lambda entry: (-entry.size_bytes, entry.entry_id.lower()))
+    return DatasetsCacheSnapshot(
+        cache_dir=root,
+        entries=tuple(entries),
+        total_bytes=sum(entry.size_bytes for entry in entries),
+        warnings=tuple(warnings[:8]),
+        exists=True,
+        scanned_at=time.time(),
+    )
+
+
+def _validate_dataset_entry_id(entry_id: str) -> tuple[str, ...]:
+    raw = str(entry_id or "").strip()
+    invalid = f"无效的数据集缓存项：{entry_id}"
+    if not raw or "\\" in raw or "\x00" in raw:
+        raise ValueError(invalid)
+    path = Path(raw)
+    if path.is_absolute():
+        raise ValueError(invalid)
+    parts = path.parts
+    if (
+        len(parts) != 4
+        or any(
+            part in ("", ".", "..")
+            or ":" in part
+            or part.startswith("~")
+            for part in parts
+        )
+    ):
+        raise ValueError(invalid)
+    return parts
+
+
+def _assert_dataset_entry_dir_allowed(
+    entry_path: Path, datasets_root: Path
+) -> Path:
+    root = datasets_root.expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"datasets 缓存目录不存在：{datasets_root}")
+    candidate = entry_path if entry_path.is_absolute() else root / entry_path
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError:
+        raise ValueError(
+            f"拒绝删除数据集缓存目录之外的路径：{entry_path}"
+        ) from None
+    if len(relative.parts) != 4 or any(
+        part in ("", ".", "..") for part in relative.parts
+    ):
+        raise ValueError(f"拒绝删除非标准数据集缓存路径：{entry_path}")
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"拒绝删除符号链接路径：{current}")
+    resolved = current.resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise ValueError(
+            f"拒绝删除数据集缓存目录之外的路径：{entry_path}"
+        )
+    if len(resolved.relative_to(root).parts) != 4:
+        raise ValueError(f"拒绝删除非标准数据集缓存路径：{entry_path}")
+    if not current.is_dir():
+        raise ValueError(f"未找到数据集缓存项：{entry_path}")
+    return current
+
+
+def _dataset_entry_dir(root: Path, entry_id: str) -> Path:
+    parts = _validate_dataset_entry_id(entry_id)
+    resolved_root = root.expanduser().resolve()
+    if not resolved_root.is_dir():
+        raise ValueError(f"datasets 缓存目录不存在：{root}")
+    return _assert_dataset_entry_dir_allowed(
+        Path(*parts), resolved_root
+    )
+
+
+def _validate_dataset_file_path(relative_path: str) -> tuple[str, ...]:
+    raw = str(relative_path or "").strip()
+    invalid = f"无效的数据集缓存文件路径：{relative_path}"
+    if not raw or "\\" in raw or "\x00" in raw:
+        raise ValueError(invalid)
+    path = Path(raw)
+    if path.is_absolute():
+        raise ValueError(invalid)
+    parts = path.parts
+    if (
+        not parts
+        or any(
+            part in ("", ".", "..")
+            or ":" in part
+            or part.startswith("~")
+            for part in parts
+        )
+    ):
+        raise ValueError(invalid)
+    return parts
+
+
+def _assert_dataset_file_allowed(
+    entry_path: Path, relative_path: str
+) -> Path:
+    parts = _validate_dataset_file_path(relative_path)
+    entry_resolved = entry_path.resolve()
+    current = entry_resolved
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"拒绝删除符号链接路径：{current}")
+    resolved = current.resolve()
+    if resolved == entry_resolved or not resolved.is_relative_to(entry_resolved):
+        raise ValueError(
+            f"拒绝删除数据集缓存项之外的路径：{current}"
+        )
+    if not current.is_file():
+        raise ValueError(f"未找到数据集缓存文件：{relative_path}")
+    return current
+
+
+def _prune_empty_dataset_parents(entry_path: Path, datasets_root: Path) -> None:
+    root = datasets_root.expanduser().resolve()
+    parent = entry_path.parent
+    while parent != root and parent.is_relative_to(root):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def delete_cached_dataset_entry(
+    entry_id: str,
+    datasets_dir: str | Path | None = None,
+) -> DeleteOutcome:
+    """Delete one processed Arrow cache entry under ``datasets/``."""
+    root = _raw_datasets_dir(datasets_dir)
+    entry_path = _dataset_entry_dir(root, entry_id)
+    _files, freed, _last_modified = _collect_dataset_files(entry_path)
+    shutil.rmtree(entry_path, ignore_errors=False)
+    _prune_empty_dataset_parents(entry_path, root)
+    return DeleteOutcome(
+        freed_bytes=int(freed),
+        removed_count=1,
+        message=f"已删除 datasets 缓存项 {entry_id}，释放 {format_bytes(freed)}",
+    )
+
+
+def delete_cached_dataset_file(
+    entry_id: str,
+    relative_path: str,
+    datasets_dir: str | Path | None = None,
+) -> DeleteOutcome:
+    """Delete one file from a processed Arrow cache entry."""
+    root = _raw_datasets_dir(datasets_dir)
+    entry_path = _dataset_entry_dir(root, entry_id)
+    target = _assert_dataset_file_allowed(entry_path, relative_path)
+    freed = int(target.lstat().st_size)
+    target.unlink()
+    return DeleteOutcome(
+        freed_bytes=freed,
+        removed_count=1,
+        message=(
+            f"已删除数据集缓存文件 {relative_path}，释放 {format_bytes(freed)}"
+        ),
+    )
+
+
 def _scan_raw(cache_dir: str | Path | None = None):
     from huggingface_hub import scan_cache_dir
 
     return scan_cache_dir(cache_dir=_raw_cache_dir(cache_dir))
 
 
-def scan_hf_cache(cache_dir: str | Path | None = None) -> HFCacheSnapshot:
-    """Scan the local HuggingFace Hub cache into plain data objects."""
+def scan_hf_cache(
+    cache_dir: str | Path | None = None,
+    datasets_dir: str | Path | None = None,
+) -> HFCacheSnapshot:
+    """Scan the local HuggingFace Hub and datasets library caches."""
     cache_path = _raw_cache_dir(cache_dir)
+    if datasets_dir is None:
+        datasets_path = (
+            hf_datasets_cache_dir()
+            if cache_dir is None
+            else cache_path.parent / "datasets"
+        )
+    else:
+        datasets_path = Path(datasets_dir).expanduser()
+    datasets_snapshot = scan_hf_datasets_cache(datasets_path)
     started = time.time()
     if not cache_path.exists() or not cache_path.is_dir():
         return HFCacheSnapshot(
@@ -260,6 +746,7 @@ def scan_hf_cache(cache_dir: str | Path | None = None) -> HFCacheSnapshot:
             warnings=(),
             exists=False,
             scanned_at=started,
+            datasets=datasets_snapshot,
         )
     try:
         info = _scan_raw(cache_path)
@@ -273,6 +760,7 @@ def scan_hf_cache(cache_dir: str | Path | None = None) -> HFCacheSnapshot:
                 warnings=(),
                 exists=False,
                 scanned_at=started,
+                datasets=datasets_snapshot,
             )
         raise
 
@@ -331,6 +819,7 @@ def scan_hf_cache(cache_dir: str | Path | None = None) -> HFCacheSnapshot:
         warnings=warnings,
         exists=True,
         scanned_at=time.time(),
+        datasets=datasets_snapshot,
     )
 
 

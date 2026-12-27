@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import threading
@@ -17,9 +18,10 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QHeaderView, QMessageBox, QSplitter
 
 from ai_monitor.hf_cache_monitor import (
-    DownloadCancelled, DownloadProgress, DownloadResult, OnlineRepo,
-    scan_hf_cache,
+    DeleteOutcome, DownloadCancelled, DownloadProgress, DownloadResult,
+    OnlineRepo, format_bytes, scan_hf_cache,
 )
+import ai_monitor.i18n as i18n
 import ai_monitor.hf_cache_ui as ui_module
 from ai_monitor.hf_cache_ui import HFCacheMonitorWidget
 from ai_monitor.theme import apply_theme
@@ -60,6 +62,32 @@ def _write_repo(
     return repo_path
 
 
+def _write_dataset_entry(
+    datasets_dir: Path,
+    builder: str,
+    config_dir: str,
+    version: str,
+    fingerprint: str,
+    *,
+    files: dict[str, bytes],
+    metadata: dict,
+    mtime: float = 1_700_000_000,
+) -> Path:
+    entry = datasets_dir / builder / config_dir / version / fingerprint
+    entry.mkdir(parents=True, exist_ok=True)
+    for relative, content in files.items():
+        target = entry / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    (entry / "dataset_info.json").write_text(
+        json.dumps(metadata), encoding="utf-8"
+    )
+    for path in sorted(entry.rglob("*"), reverse=True):
+        os.utime(path, (mtime, mtime))
+    os.utime(entry, (mtime, mtime))
+    return entry
+
+
 class HFCacheMonitorUITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -92,6 +120,47 @@ class HFCacheMonitorUITests(unittest.TestCase):
             "dataset",
             "org/demo-dataset",
             [("c" * 40, {"train.csv": b"id\n1\n"}, "main")],
+        )
+        self.datasets = Path(self.tmp.name) / "datasets"
+        self.dataset_small = _write_dataset_entry(
+            self.datasets,
+            "json",
+            "default-8d9335",
+            "0.0.0",
+            "a" * 40,
+            files={
+                "data.arrow": b"x" * 512,
+                "nested/extra.bin": b"y" * 8,
+            },
+            metadata={
+                "builder_name": "json",
+                "dataset_name": "org/demo-json",
+                "config_name": "default",
+                "version": {"version_str": "0.0.0"},
+                "splits": {
+                    "train": {"num_examples": 100, "num_bytes": 512},
+                },
+            },
+            mtime=1_700_000_100,
+        )
+        self.dataset_large = _write_dataset_entry(
+            self.datasets,
+            "parquet",
+            "default-abc123",
+            "1.0.0",
+            "b" * 40,
+            files={"data.arrow": b"z" * 4096},
+            metadata={
+                "builder_name": "parquet",
+                "dataset_name": "org/demo-parquet",
+                "config_name": "default",
+                "version": {"version_str": "1.0.0"},
+                "splits": {
+                    "train": {"num_examples": 1000, "num_bytes": 4096},
+                    "test": {"num_examples": 50},
+                },
+            },
+            mtime=1_700_000_200,
         )
         self.snapshot = scan_hf_cache(self.cache)
 
@@ -287,8 +356,12 @@ class HFCacheMonitorUITests(unittest.TestCase):
         widget.show()
         self.app.processEvents()
 
-        tables = ((widget.table, 6), (widget.online_table, 7))
-        for tab_index, (table, column_count) in enumerate(tables):
+        tables = (
+            (widget.table, 6, 0),
+            (widget.dataset_table, 6, 1),
+            (widget.online_table, 7, 2),
+        )
+        for table, column_count, tab_index in tables:
             widget.sub_tabs.setCurrentIndex(tab_index)
             self.app.processEvents()
             header = table.horizontalHeader()
@@ -414,6 +487,329 @@ class HFCacheMonitorUITests(unittest.TestCase):
         self.assertFalse(incomplete_path.exists())
         self.assertTrue(widget.incomplete_frame.isHidden())
         self.assertIn("已清理", widget.action_note.text())
+        widget.close()
+
+    def test_datasets_cache_tab_list_search_and_detail(self) -> None:
+        widget = self._widget()
+        self.assertEqual(widget.sub_tabs.count(), 3)
+        self.assertEqual(widget.sub_tabs.tabText(0), "本地缓存")
+        self.assertEqual(widget.sub_tabs.tabText(1), "datasets 缓存")
+        self.assertEqual(widget.sub_tabs.tabText(2), "在线搜索与下载")
+        widget.sub_tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertEqual(widget.dataset_table.columnCount(), 6)
+        self.assertEqual(widget.dataset_table.rowCount(), 2)
+        self.assertEqual(
+            [
+                widget.dataset_table.horizontalHeaderItem(column).text()
+                for column in range(6)
+            ],
+            ["数据集", "构建器", "版本", "大小", "文件", "最近修改"],
+        )
+        # Entries are sorted by descending size and include metadata files.
+        self.assertEqual(
+            widget.dataset_table.item(0, 0).text(), "org/demo-parquet / default"
+        )
+        self.assertEqual(widget.dataset_table.item(0, 1).text(), "parquet")
+        self.assertEqual(widget.dataset_table.item(0, 2).text(), "1.0.0")
+        self.assertEqual(widget.dataset_table.item(0, 4).text(), "2")
+        self.assertEqual(
+            widget.dataset_table.item(1, 0).text(), "org/demo-json / default"
+        )
+        self.assertEqual(widget.dataset_table.item(1, 4).text(), "3")
+        self.assertRegex(
+            widget.dataset_table.item(0, 5).text(),
+            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$",
+        )
+        self.assertIn("共 2 个缓存项", widget.dataset_list_note.text())
+        self.assertIn("5 个文件", widget.dataset_list_note.text())
+        self.assertEqual(widget.dataset_dir_box.text(), str(self.datasets))
+
+        self.assertEqual(
+            widget.dataset_detail_title.text(), "org/demo-parquet / default"
+        )
+        self.assertIn("构建器 parquet", widget.dataset_detail_subtitle.text())
+        self.assertIn("版本 1.0.0", widget.dataset_detail_badges.text())
+        self.assertIn("指纹 bbbbbbbbbb", widget.dataset_detail_badges.text())
+        self.assertIn("datasets 缓存", widget.dataset_detail_badges.text())
+        self.assertEqual(widget.dataset_meta_labels["构建器"].text(), "parquet")
+        self.assertEqual(widget.dataset_meta_labels["版本"].text(), "1.0.0")
+        self.assertEqual(widget.dataset_meta_labels["配置"].text(), "default")
+        self.assertEqual(widget.dataset_meta_labels["文件数"].text(), "2")
+        exact_size = format_bytes(
+            4096 + (self.dataset_large / "dataset_info.json").stat().st_size
+        )
+        self.assertEqual(widget.dataset_meta_labels["占用空间"].text(), exact_size)
+        self.assertTrue(
+            widget.dataset_path_box.text().endswith(
+                f"parquet/default-abc123/1.0.0/{'b' * 40}"
+            )
+        )
+        self.assertEqual(widget.dataset_splits_count.text(), "2")
+        splits_text = widget.dataset_splits_label.text()
+        self.assertIn("train · 1,000 条样本 · 4.0 KB", splits_text)
+        self.assertIn("test · 50 条样本", splits_text)
+        self.assertEqual(widget.dataset_files_count.text(), "2")
+        self.assertEqual(widget.dataset_files_table.rowCount(), 2)
+        self.assertEqual(
+            widget.dataset_files_table.item(0, 0).text(), "data.arrow"
+        )
+        widget.dataset_files_table.selectRow(0)
+        self.app.processEvents()
+        self.assertTrue(widget.dataset_delete_file_btn.isEnabled())
+
+        widget.dataset_dir_copy_btn.click()
+        self.assertEqual(QApplication.clipboard().text(), str(self.datasets))
+        widget.dataset_path_copy_btn.click()
+        self.assertEqual(
+            QApplication.clipboard().text(), str(self.dataset_large)
+        )
+        with mock.patch.object(
+            ui_module.QDesktopServices, "openUrl"
+        ) as open_url:
+            widget.dataset_folder_btn.click()
+            open_url.assert_called_once()
+            self.assertEqual(
+                open_url.call_args.args[0].toLocalFile(),
+                str(self.dataset_large),
+            )
+
+        widget.dataset_search.setText("demo-json")
+        self.app.processEvents()
+        self.assertEqual(widget.dataset_table.rowCount(), 1)
+        self.assertEqual(
+            widget.dataset_detail_title.text(), "org/demo-json / default"
+        )
+        self.assertEqual(widget.dataset_meta_labels["版本"].text(), "0.0.0")
+        self.assertEqual(widget.dataset_splits_count.text(), "1")
+        self.assertIn("train · 100 条样本", widget.dataset_splits_label.text())
+        self.assertEqual(widget.dataset_files_table.rowCount(), 3)
+
+        widget.dataset_search.setText("nested/extra.bin")
+        self.app.processEvents()
+        self.assertEqual(widget.dataset_table.rowCount(), 1)
+        self.assertEqual(
+            widget.dataset_detail_title.text(), "org/demo-json / default"
+        )
+        widget.dataset_search.setText("data.arrow")
+        self.app.processEvents()
+        self.assertEqual(widget.dataset_table.rowCount(), 2)
+        widget.dataset_search.setText("no-such-entry")
+        self.app.processEvents()
+        self.assertEqual(widget.dataset_table.rowCount(), 0)
+        self.assertIn("没有匹配的 datasets 缓存项", widget.dataset_empty.text())
+        self.assertFalse(widget.dataset_empty.isHidden())
+        widget.dataset_search.clear()
+        self.app.processEvents()
+        self.assertEqual(widget.dataset_table.rowCount(), 2)
+        widget.close()
+
+    def test_datasets_cache_delete_file_and_entry(self) -> None:
+        widget = self._widget()
+        widget.sub_tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        large_row = self._row_for(
+            widget.dataset_table, 0, "org/demo-parquet / default"
+        )
+        widget.dataset_table.selectRow(large_row)
+        self.app.processEvents()
+
+        with mock.patch.object(
+            QMessageBox, "question",
+            return_value=QMessageBox.StandardButton.No,
+        ):
+            widget._confirm_delete_dataset_entry()
+        self.assertTrue(self.dataset_large.exists())
+
+        data_row = self._row_for(widget.dataset_files_table, 0, "data.arrow")
+        widget.dataset_files_table.selectRow(data_row)
+        self.app.processEvents()
+        with mock.patch.object(
+            QMessageBox, "question",
+            return_value=QMessageBox.StandardButton.No,
+        ):
+            widget._confirm_delete_dataset_file()
+        self.assertTrue((self.dataset_large / "data.arrow").exists())
+
+        with mock.patch.object(
+            QMessageBox, "question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            widget._confirm_delete_dataset_file()
+        self.assertTrue(
+            self._wait(
+                lambda: not widget._deleting and not widget._scan_in_flight
+            )
+        )
+        self.app.processEvents()
+        self.assertFalse((self.dataset_large / "data.arrow").exists())
+        self.assertTrue((self.dataset_large / "dataset_info.json").exists())
+        self.assertIn("已删除数据集缓存文件", widget.dataset_action_note.text())
+        self.assertFalse(widget.dataset_action_note.isHidden())
+        self.assertEqual(
+            widget.dataset_detail_title.text(), "org/demo-parquet / default"
+        )
+        self.assertEqual(widget.dataset_files_table.rowCount(), 1)
+        self.assertFalse(widget.dataset_delete_file_btn.isEnabled())
+
+        large_row = self._row_for(
+            widget.dataset_table, 0, "org/demo-parquet / default"
+        )
+        widget.dataset_table.selectRow(large_row)
+        self.app.processEvents()
+        with mock.patch.object(
+            QMessageBox, "question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            widget._confirm_delete_dataset_entry()
+        self.assertTrue(
+            self._wait(
+                lambda: not widget._deleting and not widget._scan_in_flight
+            )
+        )
+        self.app.processEvents()
+        self.assertFalse(self.dataset_large.exists())
+        self.assertFalse(self.dataset_large.parent.parent.parent.exists())
+        self.assertEqual(widget.dataset_table.rowCount(), 1)
+        self.assertEqual(
+            widget.dataset_table.item(0, 0).text(), "org/demo-json / default"
+        )
+        self.assertIn("已删除 datasets 缓存项", widget.dataset_action_note.text())
+        self.assertEqual(
+            widget.dataset_detail_title.text(), "org/demo-json / default"
+        )
+
+        with mock.patch.object(
+            QMessageBox, "question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            widget._confirm_delete_dataset_entry()
+        self.assertTrue(
+            self._wait(
+                lambda: not widget._deleting and not widget._scan_in_flight
+            )
+        )
+        self.app.processEvents()
+        self.assertFalse(self.dataset_small.exists())
+        self.assertEqual(widget.dataset_table.rowCount(), 0)
+        self.assertIn(
+            "尚未缓存任何 datasets 库数据集", widget.dataset_empty.text()
+        )
+        self.assertFalse(widget.dataset_empty.isHidden())
+        widget.close()
+
+    def test_datasets_cache_missing_directory_and_warning(self) -> None:
+        missing = Path(self.tmp.name) / "missing-datasets"
+        snapshot = scan_hf_cache(self.cache, datasets_dir=missing)
+        widget = self._widget()
+        widget.apply_cache_snapshot(snapshot)
+        widget.sub_tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertEqual(widget.dataset_table.rowCount(), 0)
+        self.assertIn("尚不存在", widget.dataset_empty.text())
+        self.assertIn("尚不存在", widget.dataset_list_note.text())
+        self.assertFalse(widget.dataset_dir_open_btn.isEnabled())
+
+        broken_dir = Path(self.tmp.name) / "broken-datasets"
+        broken = (
+            broken_dir / "csv" / "default-broken" / "0.0.0" / ("c" * 40)
+        )
+        broken.mkdir(parents=True)
+        (broken / "dataset_info.json").write_text("{broken", encoding="utf-8")
+        (broken / "data.arrow").write_bytes(b"q" * 128)
+        broken_snapshot = scan_hf_cache(self.cache, datasets_dir=broken_dir)
+        widget.apply_cache_snapshot(broken_snapshot)
+        self.app.processEvents()
+        self.assertEqual(widget.dataset_table.rowCount(), 1)
+        self.assertFalse(widget.dataset_scan_note.isHidden())
+        self.assertIn(
+            "无法读取数据集缓存元数据", widget.dataset_scan_note.text()
+        )
+        self.assertTrue(widget.dataset_dir_open_btn.isEnabled())
+        widget.close()
+
+    def test_datasets_cache_switches_language_live(self) -> None:
+        self.addCleanup(i18n.set_language, "zh", retranslate=False)
+        widget = self._widget()
+        widget.sub_tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertEqual(widget.sub_tabs.tabText(1), "datasets 缓存")
+        self.assertEqual(
+            widget.dataset_table.horizontalHeaderItem(1).text(), "构建器"
+        )
+        with mock.patch.object(widget, "refresh_cache"):
+            widget._delete_scope = "dataset"
+            widget._delete_request_id = 1
+            widget._deleting = True
+            widget._on_delete_done(
+                1,
+                DeleteOutcome(
+                    1024,
+                    1,
+                    "已删除 datasets 缓存项 "
+                    "json/default-8d9335/0.0.0/" + "a" * 40 + "，释放 1.0 KB",
+                ),
+            )
+        self.app.processEvents()
+        self.assertIn("已删除 datasets 缓存项", widget.dataset_action_note.text())
+        i18n.set_language("en")
+        widget.apply_language()
+        self.app.processEvents()
+        self.assertEqual(
+            widget.dataset_action_note.text(),
+            "Deleted datasets cache entry "
+            "json/default-8d9335/0.0.0/" + "a" * 40 + ", freed 1.0 KB",
+        )
+        self.assertEqual(widget.sub_tabs.tabText(1), "datasets cache")
+        self.assertEqual(
+            widget.dataset_table.horizontalHeaderItem(1).text(), "Builder"
+        )
+        self.assertEqual(
+            widget.dataset_table.horizontalHeaderItem(2).text(), "Version"
+        )
+        self.assertEqual(
+            widget.dataset_detail_title.text(), "org/demo-parquet / default"
+        )
+        self.assertIn(
+            "Builder parquet", widget.dataset_detail_subtitle.text()
+        )
+        self.assertIn("Version 1.0.0", widget.dataset_detail_badges.text())
+        self.assertIn(
+            "Fingerprint bbbbbbbbbb", widget.dataset_detail_badges.text()
+        )
+        self.assertIn(
+            "train · 1,000 rows · 4.0 KB", widget.dataset_splits_label.text()
+        )
+        self.assertEqual(
+            widget.dataset_delete_entry_btn.text(), "Delete entire cache entry"
+        )
+        self.assertTrue(
+            widget.dataset_detail_note.text().startswith(
+                "Inspect the Arrow cache"
+            )
+        )
+        self.assertIn(
+            "datasets library cache is generated automatically",
+            widget.dataset_detail_note.text(),
+        )
+        self.assertIn("cache entries", widget.dataset_list_note.text())
+        self.assertIn("files", widget.dataset_list_note.text())
+        self.assertIn("Builder: parquet", widget.dataset_table.item(0, 1).toolTip())
+
+        i18n.set_language("zh")
+        widget.apply_language()
+        self.app.processEvents()
+        self.assertEqual(widget.sub_tabs.tabText(1), "datasets 缓存")
+        self.assertIn(
+            "构建器 parquet", widget.dataset_detail_subtitle.text()
+        )
+        self.assertIn(
+            "train · 1,000 条样本 · 4.0 KB", widget.dataset_splits_label.text()
+        )
+        self.assertEqual(
+            widget.dataset_delete_entry_btn.text(), "删除整个缓存项"
+        )
+        self.assertIn("已删除 datasets 缓存项", widget.dataset_action_note.text())
         widget.close()
 
     def test_online_search_and_download_progress(self) -> None:
@@ -612,7 +1008,7 @@ class HFCacheMonitorUITests(unittest.TestCase):
 
         widget.resize(1200, 760)
         widget.show()
-        widget.sub_tabs.setCurrentIndex(1)
+        widget.sub_tabs.setCurrentIndex(2)
         widget.online_search.setText("demo")
         self.app.processEvents()
         with mock.patch.object(
