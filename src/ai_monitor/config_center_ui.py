@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import time
+import weakref
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -28,13 +29,13 @@ from .config_center import (
     display_content, discover_configs, format_mode, format_size, format_time,
     infer_change_source, is_system_config_path, make_diff, read_bytes_limited,
     redact_text, restore_version, should_mask_path, write_file_admin,
-    write_file_atomic,
+    write_file_atomic, _FULL_MASK_PLACEHOLDER,
 )
-from . import platform_support
+from . import i18n, platform_support, theme
 from .dialogs import PasswordDialog
-from .theme import (
-    ACCENT, ACCENT_SOFT, AMBER, BLUE, GREEN, RED, SLATE, TEXT,
-    TEXT_MUTED, TEXT_SECONDARY, VIOLET, category_color, mono_font,
+from .i18n import (
+    RAW_ROLE, colon_separator, combo_source_text, join_clauses, join_list,
+    parenthetical, set_html_raw, set_plain_text_source, translate as tr,
 )
 from .logos import logo_key_for_category
 from .widgets import (
@@ -265,44 +266,51 @@ class ConfigHighlighter(QSyntaxHighlighter):
     def __init__(self, document, fmt: str):
         super().__init__(document)
         self.rules: list[tuple[re.Pattern, QTextCharFormat]] = []
+        self._fmt = fmt
         self._build(fmt)
+
+    def apply_app_theme(self) -> None:
+        self._build(self._fmt)
+        self.rehighlight()
 
     def _add(self, pattern: str, color: str, *, flags=0, bold=False, italic=False):
         self.rules.append((re.compile(pattern, flags), _fmt(color, bold=bold, italic=italic)))
 
     def _build(self, fmt: str) -> None:
-        comment = _fmt("#94A3B8", italic=True)
-        string = _fmt("#059669")
-        number = _fmt("#D97706")
-        keyword = _fmt("#1D4ED8", bold=True)
-        key = _fmt("#1D4ED8", bold=True)
-        purple = _fmt("#7C3AED")
+        self.rules.clear()
+        self._fmt = fmt
+        comment = _fmt(theme.TEXT_MUTED, italic=True)
+        string = _fmt(theme.GREEN)
+        number = _fmt(theme.AMBER)
+        keyword = _fmt(theme.ACCENT_HOVER, bold=True)
+        key = _fmt(theme.ACCENT_HOVER, bold=True)
+        purple = _fmt(theme.VIOLET)
         base = fmt.lower()
         if base in {"json", "jsonc"}:
-            self._add(r'"(?:\\.|[^"\\])*"(?=\s*:)', "#1D4ED8", bold=True)
-            self._add(r'"(?:\\.|[^"\\])*"', "#059669")
-            self._add(r"-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b", "#D97706")
-            self._add(r"\b(?:true|false|null)\b", "#7C3AED")
+            self._add(r'"(?:\\.|[^"\\])*"(?=\s*:)', theme.ACCENT_HOVER, bold=True)
+            self._add(r'"(?:\\.|[^"\\])*"', theme.GREEN)
+            self._add(r"-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b", theme.AMBER)
+            self._add(r"\b(?:true|false|null)\b", theme.VIOLET)
             if base == "jsonc":
                 self.rules.append((re.compile(r"//.*"), comment))
                 self.rules.append((re.compile(r"/\*.*?\*/"), comment))
         elif base in {"toml", "ini", "keyvalue", "gitconfig"}:
             self.rules.append((re.compile(r"[#;].*"), comment))
-            self._add(r"^\s*\[[^\]]+\]", "#1D4ED8", bold=True)
-            self._add(r"^\s*[\w.-]+\s*(?==|:)", "#1D4ED8", bold=True)
-            self._add(r'"(?:\\.|[^"\\])*"', "#059669")
-            self._add(r"'[^']*'", "#059669")
-            self._add(r"-?\b\d+(?:\.\d+)?\b", "#D97706")
-            self._add(r"\b(?:true|false)\b", "#7C3AED")
+            self._add(r"^\s*\[[^\]]+\]", theme.ACCENT_HOVER, bold=True)
+            self._add(r"^\s*[\w.-]+\s*(?==|:)", theme.ACCENT_HOVER, bold=True)
+            self._add(r'"(?:\\.|[^"\\])*"', theme.GREEN)
+            self._add(r"'[^']*'", theme.GREEN)
+            self._add(r"-?\b\d+(?:\.\d+)?\b", theme.AMBER)
+            self._add(r"\b(?:true|false)\b", theme.VIOLET)
         elif base == "yaml":
             self.rules.append((re.compile(r"#.*"), comment))
-            self._add(r"^\s*-\s*[\w.-]+\s*(?=:)", "#1D4ED8", bold=True)
-            self._add(r"^\s*[\w.-]+\s*(?=:)", "#1D4ED8", bold=True)
-            self._add(r'"(?:\\.|[^"\\])*"', "#059669")
-            self._add(r"'[^']*'", "#059669")
-            self._add(r"-?\b\d+(?:\.\d+)?\b", "#D97706")
-            self._add(r"\b(?:true|false|null|yes|no)\b", "#7C3AED")
-            self._add(r"^\s*-\s+", "#2563EB")
+            self._add(r"^\s*-\s*[\w.-]+\s*(?=:)", theme.ACCENT_HOVER, bold=True)
+            self._add(r"^\s*[\w.-]+\s*(?=:)", theme.ACCENT_HOVER, bold=True)
+            self._add(r'"(?:\\.|[^"\\])*"', theme.GREEN)
+            self._add(r"'[^']*'", theme.GREEN)
+            self._add(r"-?\b\d+(?:\.\d+)?\b", theme.AMBER)
+            self._add(r"\b(?:true|false|null|yes|no)\b", theme.VIOLET)
+            self._add(r"^\s*-\s+", theme.ACCENT)
         elif base in {"shell", "ssh", "powershell"}:
             self.rules.append((re.compile(r"#.*"), comment))
             shell_words = (
@@ -314,44 +322,44 @@ class ConfigHighlighter(QSyntaxHighlighter):
                     r"|param|begin|process|end|foreach|while|switch|try|catch|"
                     r"finally|throw|using|class|enum"
                 )
-            self._add(rf"\b(?:{shell_words})\b", "#1D4ED8", bold=True)
+            self._add(rf"\b(?:{shell_words})\b", theme.ACCENT_HOVER, bold=True)
             if base == "powershell":
-                self._add(r"\$env:[A-Za-z_][A-Za-z0-9_]*", "#7C3AED")
-            self._add(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", "#7C3AED")
-            self._add(r'"(?:\\.|[^"\\])*"', "#059669")
-            self._add(r"'[^']*'", "#059669")
-            self._add(r"-?\b\d+(?:\.\d+)?\b", "#D97706")
+                self._add(r"\$env:[A-Za-z_][A-Za-z0-9_]*", theme.VIOLET)
+            self._add(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", theme.VIOLET)
+            self._add(r'"(?:\\.|[^"\\])*"', theme.GREEN)
+            self._add(r"'[^']*'", theme.GREEN)
+            self._add(r"-?\b\d+(?:\.\d+)?\b", theme.AMBER)
             if base == "ssh":
                 self._add(r"^\s*(?:Host|HostName|User|Port|IdentityFile|ProxyJump|"
                           r"ForwardAgent|ServerAliveInterval|AddKeysToAgent)\b",
-                          "#1D4ED8", bold=True)
+                          theme.ACCENT_HOVER, bold=True)
         elif base == "hosts":
             self.rules.append((re.compile(r"#.*"), comment))
-            self._add(r"^\s*(?:\d{1,3}\.){3}\d{1,3}", "#1D4ED8", bold=True)
-            self._add(r"^\s*(?:[0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F:]+", "#1D4ED8", bold=True)
+            self._add(r"^\s*(?:\d{1,3}\.){3}\d{1,3}", theme.ACCENT_HOVER, bold=True)
+            self._add(r"^\s*(?:[0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F:]+", theme.ACCENT_HOVER, bold=True)
         elif base == "markdown":
-            self._add(r"^#{1,6}\s.*$", "#1D4ED8", bold=True)
-            self._add(r"\*\*[^*]+\*\*", "#7C3AED", bold=True)
-            self._add(r"`[^`]+`", "#059669")
-            self._add(r"\[[^\]]+\]\([^)]+\)", "#7C3AED")
-            self._add(r"^\s*[-*+]\s+", "#2563EB", bold=True)
-            self._add(r"^```.*$", "#94A3B8", italic=True)
-            self._add(r"^>\s+.*$", "#64748B", italic=True)
+            self._add(r"^#{1,6}\s.*$", theme.ACCENT_HOVER, bold=True)
+            self._add(r"\*\*[^*]+\*\*", theme.VIOLET, bold=True)
+            self._add(r"`[^`]+`", theme.GREEN)
+            self._add(r"\[[^\]]+\]\([^)]+\)", theme.VIOLET)
+            self._add(r"^\s*[-*+]\s+", theme.ACCENT, bold=True)
+            self._add(r"^```.*$", theme.TEXT_MUTED, italic=True)
+            self._add(r"^>\s+.*$", theme.TEXT_SECONDARY, italic=True)
         elif base == "python":
             self.rules.append((re.compile(r"#.*"), comment))
             self._add(r"\b(?:def|class|import|from|as|if|elif|else|for|while|in|"
                       r"try|except|finally|with|return|yield|pass|lambda|None|True|False|"
-                      r"and|or|not|is|async|await)\b", "#1D4ED8", bold=True)
-            self._add(r'"""(?:.|\n)*?"""', "#059669")
-            self._add(r"'''[^']*'''", "#059669")
-            self._add(r'"(?:\\.|[^"\\])*"', "#059669")
-            self._add(r"'[^']*'", "#059669")
-            self._add(r"@\w+", "#7C3AED")
-            self._add(r"^\s*#.*", "#94A3B8", italic=True)
+                      r"and|or|not|is|async|await)\b", theme.ACCENT_HOVER, bold=True)
+            self._add(r'"""(?:.|\n)*?"""', theme.GREEN)
+            self._add(r"'''[^']*'''", theme.GREEN)
+            self._add(r'"(?:\\.|[^"\\])*"', theme.GREEN)
+            self._add(r"'[^']*'", theme.GREEN)
+            self._add(r"@\w+", theme.VIOLET)
+            self._add(r"^\s*#.*", theme.TEXT_MUTED, italic=True)
         else:
             self.rules.append((re.compile(r"#.*"), comment))
-            self._add(r"^\s*[\w.-]+\s*(?==|:)", "#1D4ED8", bold=True)
-            self._add(r"\b(?:true|false|null)\b", "#7C3AED")
+            self._add(r"^\s*[\w.-]+\s*(?==|:)", theme.ACCENT_HOVER, bold=True)
+            self._add(r"\b(?:true|false|null)\b", theme.VIOLET)
 
     def highlightBlock(self, text: str) -> None:
         for pattern, fmt in self.rules:
@@ -363,54 +371,124 @@ class ConfigHighlighter(QSyntaxHighlighter):
 # Diff dialog
 # --------------------------------------------------------------------------
 
+def _bind_language(widget, callback) -> None:
+    """Re-run a dialog's dynamic text composition on live language switches."""
+    ref = weakref.ref(widget)
+
+    def listener(_language: str) -> None:
+        target = ref()
+        if target is None:
+            i18n.remove_language_listener(listener)
+            return
+        try:
+            callback(target)
+        except RuntimeError:
+            pass
+
+    i18n.add_language_listener(listener)
+
+
 class DiffDialog(QDialog):
     def __init__(self, title: str, old_text: str, new_text: str,
                  old_label: str = "历史版本", new_label: str = "当前内容",
                  parent=None):
         super().__init__(parent)
-        self.setWindowTitle(title)
+        self._title_source = title
+        self._old_text = old_text
+        self._new_text = new_text
+        self._old_label_source = old_label
+        self._new_label_source = new_label
         self.resize(940, 640)
         layout = QVBoxLayout(self)
-        diff = make_diff(old_text, new_text, old_label, new_label)
-        view = QTextBrowser()
-        view.setLineWrapMode(QTextBrowser.LineWrapMode.NoWrap)
-        view.setStyleSheet(
-            "QTextBrowser { background: #FBFCFE; border: 1px solid #E4E8F0; "
-            "border-radius: 10px; padding: 8px; font-size: 12px; }"
+        self.view = QTextBrowser()
+        self.view.setLineWrapMode(QTextBrowser.LineWrapMode.NoWrap)
+        layout.addWidget(self.view, 1)
+        self._close_btn = QPushButton("关闭")
+        self._close_btn.clicked.connect(self.accept)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(self._close_btn)
+        layout.addLayout(row)
+        self._apply_language()
+        self.apply_app_theme()
+        _bind_language(self, lambda dialog: dialog._apply_language())
+        theme.bind_widget_theme(self, lambda dialog: dialog.apply_app_theme())
+
+    def _render_diff(self) -> None:
+        diff = make_diff(
+            self._old_text,
+            self._new_text,
+            tr(self._old_label_source),
+            tr(self._new_label_source),
         )
         if not diff.strip():
             html_text = (
-                "<div style='color:#64748B; padding:16px;'>两段内容完全相同，没有差异。</div>"
+                f"<div style='color:{theme.TEXT_SECONDARY}; padding:16px;'>"
+                f"{html.escape(tr('两段内容完全相同，没有差异。'))}</div>"
             )
         else:
             rows: list[str] = []
             for line in diff.splitlines():
                 escaped = html.escape(line).replace(" ", "&nbsp;")
                 if line.startswith("+++") or line.startswith("---"):
-                    style = "color:#475569;font-weight:700;"
+                    style = f"color:{theme.TEXT_SOFT};font-weight:700;"
                 elif line.startswith("@@"):
-                    style = "background:#EFF6FF;color:#1D4ED8;font-weight:700;"
+                    style = (
+                        f"background:{theme.ACCENT_SOFT};"
+                        f"color:{theme.ACCENT_HOVER};font-weight:700;"
+                    )
                 elif line.startswith("+"):
-                    style = "background:#ECFDF5;color:#047857;"
+                    fg, bg, _border = theme.tone("green")
+                    style = f"background:{bg};color:{fg};"
                 elif line.startswith("-"):
-                    style = "background:#FEF2F2;color:#B91C1C;"
+                    fg, bg, _border = theme.tone("red")
+                    style = f"background:{bg};color:{fg};"
                 else:
-                    style = "color:#334155;"
-                rows.append(f"<div style='{style}white-space:pre;font-family:Menlo,monospace;'>{escaped}</div>")
+                    style = f"color:{theme.TEXT_BODY};"
+                rows.append(
+                    f"<div style='{style}white-space:pre;font-family:monospace;'>"
+                    f"{escaped}</div>"
+                )
             html_text = "".join(rows)
-        view.setHtml(html_text)
-        layout.addWidget(view, 1)
-        close = QPushButton("关闭")
-        close.clicked.connect(self.accept)
-        row = QHBoxLayout()
-        row.addStretch(1)
-        row.addWidget(close)
-        layout.addLayout(row)
+        # Diff lines are user data: render verbatim (never run text-node
+        # translation over file contents).
+        set_html_raw(self.view, html_text)
+
+    def _apply_language(self) -> None:
+        self.setWindowTitle(self._title_source)
+        self._close_btn.setText("关闭")
+        self._render_diff()
+
+    def apply_app_theme(self) -> None:
+        self.view.setStyleSheet(
+            f"QTextBrowser {{ background: {theme.SURFACE_EDITOR};"
+            f" border: 1px solid {theme.BORDER};"
+            "border-radius: 10px; padding: 8px; font-size: 12px; }"
+        )
+        self._render_diff()
 
 
 # --------------------------------------------------------------------------
 # Main Configuration Center widget
 # --------------------------------------------------------------------------
+
+
+def _analysis_text(text: str) -> str:
+    """Translate an analysis/issue message while keeping user data intact."""
+    prefix = "与以下配置内容完全相同（重复配置）："
+    if text.startswith(prefix):
+        names = text[len(prefix):]
+        return tr(prefix + "{0}").format(join_list(names.split("、")))
+    return tr(text)
+
+
+def _event_source_text(source: str) -> str:
+    prefix = "外部修改："
+    if source.startswith(prefix):
+        names = source[len(prefix):]
+        return tr("外部修改：") + join_list(names.split("、"))
+    return tr(source)
+
 
 class ConfigCenterWidget(QWidget):
     """Discover, monitor, inspect, edit, backup and restore config files."""
@@ -683,11 +761,8 @@ class ConfigCenterWidget(QWidget):
         self.editor = QPlainTextEdit()
         self.editor.setReadOnly(True)
         self.editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.editor.setFont(mono_font(12))
-        self.editor.setStyleSheet(
-            "QPlainTextEdit { background: #FBFCFE; border: 1px solid #E4E8F0; "
-            "border-radius: 10px; padding: 10px 12px; color: #1E293B; font-size: 12px; }"
-        )
+        self.editor.setFont(theme.mono_font(12))
+        self._apply_editor_theme()
         content_layout.addWidget(self.editor, 1)
         self.detail_tabs.addTab(content_tab, "文件内容")
         # analysis
@@ -964,10 +1039,12 @@ class ConfigCenterWidget(QWidget):
         risky = sum(1 for e in existing if e.analysis and e.analysis.risk)
         unbacked = sum(1 for e in existing if not e.has_backup)
         stamp = time.strftime("%H:%M:%S")
-        prefix = "扫描完成" if manual else "监控中"
+        prefix = tr("扫描完成" if manual else "监控中")
         self.list_note.setText(
-            f"{prefix} · 共 {len(existing)} 个配置 · 有风险 {risky} · 未备份 {unbacked} · "
-            f"最近扫描 {stamp} · 每 2 秒检测变化"
+            tr(
+                "{0} · 共 {1} 个配置 · 有风险 {2} · 未备份 {3} · "
+                "最近扫描 {4} · 每 2 秒检测变化"
+            ).format(prefix, len(existing), risky, unbacked, stamp)
         )
 
     def _all_display_entries(self) -> list[ConfigEntry]:
@@ -975,22 +1052,22 @@ class ConfigCenterWidget(QWidget):
 
     def _update_filter_options(self) -> None:
         tools = sorted({config_tool(e) for e in self._all_display_entries()}, key=str.lower)
-        current_tool = self.tool_filter.currentText()
+        current_tool = combo_source_text(self.tool_filter)
         if [self.tool_filter.itemText(i) for i in range(1, self.tool_filter.count())] != tools:
             self.tool_filter.blockSignals(True)
             self.tool_filter.clear()
             self.tool_filter.addItem("全部工具")
             self.tool_filter.addItems(tools)
-            idx = self.tool_filter.findText(current_tool)
+            idx = self.tool_filter.findData(current_tool, RAW_ROLE)
             self.tool_filter.setCurrentIndex(idx if idx >= 0 else 0)
             self.tool_filter.blockSignals(False)
 
     def _filtered_entries(self) -> list[ConfigEntry]:
         query = self.search.text().strip().lower()
-        status = self.status_filter.currentText()
-        category = self.category_filter.currentText()
-        tool = self.tool_filter.currentText()
-        fmt = self.format_filter.currentText()
+        status = combo_source_text(self.status_filter)
+        category = combo_source_text(self.category_filter)
+        tool = combo_source_text(self.tool_filter)
+        fmt = combo_source_text(self.format_filter)
         result: list[ConfigEntry] = []
         for entry in self._all_display_entries():
             tool_name = config_tool(entry)
@@ -1036,7 +1113,9 @@ class ConfigCenterWidget(QWidget):
             tags.append("有风险")
         if entry.generated:
             tags.append("自动生成")
-        return " · ".join(tags) if tags else "正常"
+        if not tags:
+            return tr("正常")
+        return " · ".join(tr(tag) for tag in tags)
 
     def _risk_issue_text(self, entry: ConfigEntry) -> tuple[str, int, str]:
         if not entry.analysis:
@@ -1044,7 +1123,9 @@ class ConfigCenterWidget(QWidget):
         issues = [i for i in entry.analysis.issues if i.severity in ("error", "warn")]
         if not issues:
             return "—", 0, ""
-        tooltip = "\n".join(f"[{i.kind}] {i.message}" for i in issues[:12])
+        tooltip = "\n".join(
+            f"[{tr(i.kind)}] {_analysis_text(i.message)}" for i in issues[:12]
+        )
         return str(len(issues)), len(issues), tooltip
 
     def _table_signature(self) -> tuple:
@@ -1183,8 +1264,10 @@ class ConfigCenterWidget(QWidget):
     def _rebuild_table(self, *_args, force: bool = False, preserve_selection: bool = True) -> None:
         sig = (
             self._table_signature(), self.search.text(),
-            self.category_filter.currentText(), self.tool_filter.currentText(),
-            self.format_filter.currentText(), self.status_filter.currentText(),
+            combo_source_text(self.category_filter),
+            combo_source_text(self.tool_filter),
+            combo_source_text(self.format_filter),
+            combo_source_text(self.status_filter),
         )
         if not force and sig == self._tree_sig:
             return
@@ -1232,9 +1315,9 @@ class ConfigCenterWidget(QWidget):
                     font = item.font(0)
                     font.setBold(True)
                     item.setFont(0, font)
-                    item.setForeground(0, QColor(TEXT_SECONDARY))
-                    item.setForeground(2, QColor(TEXT_MUTED))
-                    item.setForeground(4, QColor(TEXT_MUTED))
+                    item.setForeground(0, QColor(theme.TEXT_SECONDARY))
+                    item.setForeground(2, QColor(theme.TEXT_MUTED))
+                    item.setForeground(4, QColor(theme.TEXT_MUTED))
                     item.setToolTip(0, folder_path)
                     item.setToolTip(4, folder_path)
                     if parent_item is None:
@@ -1248,24 +1331,37 @@ class ConfigCenterWidget(QWidget):
         for entry in entries:
             folder_item = ensure_folder(self._folder_chain_for(entry))
             tool_name = config_tool(entry)
+            tool_display = tr(tool_name)
             fmt_label = FORMAT_LABELS.get(entry.fmt, entry.fmt.upper())
             directory = config_directory(entry)
             status_text = self._entry_status_text(entry)
             issue_text, issue_count, issue_tip = self._risk_issue_text(entry)
-            backup_text = "已备份" if entry.has_backup else ("—" if entry.deleted else "未备份")
-            file_label = Path(entry.path).name + ("（已删除）" if entry.deleted else "")
+            backup_text = (
+                tr("已备份") if entry.has_backup
+                else ("—" if entry.deleted else tr("未备份"))
+            )
+            base_name = Path(entry.path).name
+            file_label = base_name + (tr("（已删除）") if entry.deleted else "")
+            file_tip = entry.path + (
+                tr("\n已删除，可从历史版本恢复") if entry.deleted else ""
+            )
             cells = [
-                (file_label, (Path(entry.path).name or "").lower(), ALIGN_LEFT,
-                 entry.path + ("\n已删除，可从历史版本恢复" if entry.deleted else "")),
-                (tool_name, tool_name.lower(), ALIGN_CENTER, f"所属工具标识：{tool_name}"),
-                (tool_name, tool_name.lower(), ALIGN_LEFT, f"所属工具：{tool_name}"),
-                (fmt_label, fmt_label, ALIGN_LEFT, f"格式：{entry.fmt}"),
+                (file_label, base_name.lower(), ALIGN_LEFT, file_tip),
+                (tool_display, tool_name.lower(), ALIGN_CENTER,
+                 tr("所属工具标识：{0}").format(tool_display)),
+                (tool_display, tool_name.lower(), ALIGN_LEFT,
+                 tr("所属工具：{0}").format(tool_display)),
+                (fmt_label, fmt_label, ALIGN_LEFT,
+                 tr("格式：{0}").format(entry.fmt)),
                 (directory, directory.lower(), ALIGN_LEFT, str(Path(entry.path).parent)),
                 (status_text, status_text, ALIGN_LEFT, status_text),
-                (issue_text, issue_count, ALIGN_RIGHT, issue_tip or "未发现异常"),
+                (issue_text, issue_count, ALIGN_RIGHT,
+                 issue_tip or tr("未发现异常")),
                 (backup_text, 1 if entry.has_backup else 0, ALIGN_LEFT,
-                 "已有历史备份" if entry.has_backup else "尚无历史备份；保存修改前会自动备份"),
-                (format_size(entry.size), entry.size, ALIGN_RIGHT, f"{entry.size} 字节"),
+                 tr("已有历史备份") if entry.has_backup
+                 else tr("尚无历史备份；保存修改前会自动备份")),
+                (format_size(entry.size), entry.size, ALIGN_RIGHT,
+                 tr("{0} 字节").format(entry.size)),
                 (format_time(entry.mtime), float(entry.mtime or 0), ALIGN_LEFT,
                  format_time(entry.mtime)),
             ]
@@ -1284,19 +1380,19 @@ class ConfigCenterWidget(QWidget):
                 else Qt.CheckState.Unchecked,
             )
             if entry.deleted:
-                item.setForeground(0, QColor(TEXT_MUTED))
+                item.setForeground(0, QColor(theme.TEXT_MUTED))
             if entry.analysis and entry.analysis.risk:
-                item.setForeground(5, QColor(RED))
+                item.setForeground(5, QColor(theme.RED))
             elif entry.sensitive or entry.read_only:
-                item.setForeground(5, QColor(AMBER))
+                item.setForeground(5, QColor(theme.AMBER))
             elif entry.editable:
-                item.setForeground(5, QColor(GREEN))
+                item.setForeground(5, QColor(theme.GREEN))
             if issue_count:
-                item.setForeground(6, QColor(RED))
+                item.setForeground(6, QColor(theme.RED))
             if not entry.has_backup and not entry.deleted:
-                item.setForeground(7, QColor(AMBER))
+                item.setForeground(7, QColor(theme.AMBER))
             elif entry.has_backup:
-                item.setForeground(7, QColor("#0369A1"))
+                item.setForeground(7, QColor(theme.tone("sky")[0]))
             if folder_item is None:
                 tree.addTopLevelItem(item)
             else:
@@ -1491,11 +1587,11 @@ class ConfigCenterWidget(QWidget):
             count += 1
         self._tree_sig = None
         self.refresh_scan(manual=False, force=True)
-        self._show_notice(
-            f"批量备份完成：已备份 {count} 个配置"
-            + (f"，跳过 {skipped} 个（已删除或无法读取）" if skipped else ""),
-            warn=False,
-        )
+        if skipped:
+            message = f"批量备份完成：已备份 {count} 个配置，跳过 {skipped} 个（已删除或无法读取）"
+        else:
+            message = f"批量备份完成：已备份 {count} 个配置"
+        self._show_notice(message, warn=False)
 
     def _open_target_folders(self) -> None:
         paths = self._target_paths()
@@ -1687,21 +1783,22 @@ class ConfigCenterWidget(QWidget):
             badges.append("已备份")
         else:
             badges.append("未备份")
-        colors = {
-            "可编辑": ("#047857", "#ECFDF5", "#A7F3D0"),
-            "需管理员": ("#1D4ED8", "#EFF6FF", "#BFDBFE"),
-            "只读": ("#475569", "#F1F5F9", "#E2E8F0"),
-            "敏感": ("#B45309", "#FFFBEB", "#FDE68A"),
-            "有风险": ("#B91C1C", "#FEF2F2", "#FECACA"),
-            "已备份": ("#0369A1", "#F0F9FF", "#BAE6FD"),
-            "未备份": ("#92400E", "#FFFBEB", "#FDE68A"),
-            "已删除": ("#B91C1C", "#FEF2F2", "#FECACA"),
+        tones = {
+            "可编辑": "green",
+            "需管理员": "blue",
+            "只读": "slate",
+            "敏感": "amber",
+            "有风险": "red",
+            "已备份": "sky",
+            "未备份": "amber",
+            "已删除": "red",
         }
         badge_html = " ".join(
-            f"<span style='color:{colors.get(b, ('#475569', '#F1F5F9', '#E2E8F0'))[0]};"
-            f"background:{colors.get(b, ('#475569', '#F1F5F9', '#E2E8F0'))[1]};"
-            f"border:1px solid {colors.get(b, ('#475569', '#F1F5F9', '#E2E8F0'))[2]};"
-            f"border-radius:9px;padding:2px 8px;font-size:11px;font-weight:600;'>{html.escape(b)}</span>"
+            "<span style='color:{0};background:{1};border:1px solid {2};"
+            "border-radius:9px;padding:2px 8px;font-size:11px;font-weight:600;'>"
+            "{3}</span>".format(
+                *theme.source_tone(tones.get(b, "slate")), html.escape(tr(b))
+            )
             for b in badges
         )
         self.detail_badges.setText(badge_html)
@@ -1713,20 +1810,28 @@ class ConfigCenterWidget(QWidget):
         self.meta_labels["最后修改"].setText(format_time(entry.mtime))
         self.meta_labels["监控"].setText("是" if entry.exists else "文件已删除")
         self.meta_labels["备份"].setText("是" if entry.has_backup else "否（保存修改前会自动备份）")
-        self.meta_labels["所属工具"].setText(config_tool(entry))
+        self.meta_labels["所属工具"].setText(tr(config_tool(entry)))
         self.meta_labels["类别 / 格式"].setText(
-            f"{entry.category} · {FORMAT_LABELS.get(entry.fmt, entry.fmt)}"
+            f"{tr(entry.category)} · {FORMAT_LABELS.get(entry.fmt, entry.fmt)}"
         )
 
         self._set_action_state(entry)
         if not keep_editor:
             self._set_editor_format(entry.fmt)
             if entry.deleted:
-                self.editor.setPlainText("[文件已删除] 请切换到「历史版本」标签页恢复历史备份。")
-            else:
-                self.editor.setPlainText(
-                    display_content(entry, reveal_sensitive=self._reveal_sensitive)
+                set_plain_text_source(
+                    self.editor,
+                    "[文件已删除] 请切换到「历史版本」标签页恢复历史备份。",
                 )
+            else:
+                content_text = display_content(
+                    entry, reveal_sensitive=self._reveal_sensitive
+                )
+                if (entry.binary or entry.content is None
+                        or content_text == _FULL_MASK_PLACEHOLDER):
+                    set_plain_text_source(self.editor, content_text)
+                else:
+                    self.editor.setPlainText(content_text)
             self.editor.setReadOnly(True)
             if entry.sensitive and not self._reveal_sensitive:
                 self._show_notice(
@@ -1741,6 +1846,36 @@ class ConfigCenterWidget(QWidget):
                 self.notice_label.hide()
         self._populate_analysis(entry)
         self._populate_history(entry)
+
+    def apply_app_theme(self) -> None:
+        if hasattr(self, "editor"):
+            self._apply_editor_theme()
+        if hasattr(self, "notice_label"):
+            self._apply_notice_theme()
+        if self._highlighter is not None:
+            self._highlighter.apply_app_theme()
+        if hasattr(self, "tree"):
+            self._rebuild_table(force=True)
+            if self._selected_path:
+                self._populate_detail(self._selected_path, keep_editor=True)
+
+    def apply_language(self) -> None:
+        if not hasattr(self, "list_note"):
+            return
+        self._update_filter_options()
+        self._update_list_note()
+        self._rebuild_table(force=True)
+        self._refresh_events_table()
+        if self._selected_path:
+            self._populate_detail(self._selected_path, keep_editor=True)
+
+    def _apply_editor_theme(self) -> None:
+        self.editor.setStyleSheet(
+            f"QPlainTextEdit {{ background: {theme.SURFACE_EDITOR};"
+            f" border: 1px solid {theme.BORDER};"
+            "border-radius: 10px; padding: 10px 12px;"
+            f" color: {theme.TEXT}; font-size: 12px; }}"
+        )
 
     def _set_editor_format(self, fmt: str) -> None:
         if self._highlighter is not None:
@@ -1785,111 +1920,210 @@ class ConfigCenterWidget(QWidget):
 
     def _show_notice(self, message: str, *, warn: bool = False) -> None:
         self.notice_label.setText(message)
+        self.notice_label._notice_warn = warn
+        self._apply_notice_theme()
+        self.notice_label.show()
+
+    def _apply_notice_theme(self) -> None:
+        warn = bool(getattr(self.notice_label, "_notice_warn", False))
+        if warn:
+            fg, bg, border = (
+                theme.WARN_FG, theme.WARN_BG, theme.WARN_BORDER
+            )
+        else:
+            fg, bg, border = (
+                theme.TEXT_SOFT, theme.SURFACE_ALT, theme.BORDER
+            )
         self.notice_label.setStyleSheet(
-            "color:#B45309; background:#FFFBEB; border:1px solid #FDE68A; "
-            "border-radius:8px; padding:6px 10px; font-size:11px;"
-            if warn else
-            "color:#475569; background:#F8FAFC; border:1px solid #E4E8F0; "
+            f"color:{fg}; background:{bg}; border:1px solid {border}; "
             "border-radius:8px; padding:6px 10px; font-size:11px;"
         )
-        self.notice_label.show()
 
     # ------------------------------------------------------------------ analysis
     def _populate_analysis(self, entry: ConfigEntry) -> None:
         an = entry.analysis or self._analyses.get(entry.path) or analyze_entry(entry)
         parts: list[str] = []
         color = {
-            "error": "#B91C1C", "warn": "#B45309", "info": "#475569",
+            "error": theme.source_color("DANGER_FG"),
+            "warn": theme.source_color("WARN_FG"),
+            "info": theme.source_color("TEXT_SOFT"),
         }
-        label = {"error": "错误", "warn": "警告", "info": "提示"}
+        label = {"error": tr("错误"), "warn": tr("警告"), "info": tr("提示")}
 
         # health issues
-        parts.append("<h3 style='margin:4px 0 8px 0;'>配置健康检查</h3>")
+        parts.append(
+            "<h3 style='margin:4px 0 8px 0;'>" + tr("配置健康检查") + "</h3>"
+        )
         if an.issues:
             rows = []
             for issue in an.issues:
                 rows.append(
-                    f"<li style='margin:3px 0;color:{color.get(issue.severity, '#475569')};'>"
-                    f"<b>[{label.get(issue.severity, issue.severity)}] {html.escape(issue.kind)}</b>："
-                    f"{html.escape(issue.message)}</li>"
+                    f"<li style='margin:3px 0;color:{color.get(issue.severity, theme.source_color('TEXT_SOFT'))};'>"
+                    f"<b>[{label.get(issue.severity, issue.severity)}] "
+                    f"{html.escape(tr(issue.kind))}</b>{html.escape(colon_separator())}"
+                    f"{html.escape(_analysis_text(issue.message))}</li>"
                 )
-            parts.append("<ul style='margin:0 0 10px 16px;padding:0;'>" + "".join(rows) + "</ul>")
+            parts.append(
+                "<ul style='margin:0 0 10px 16px;padding:0;'>"
+                + "".join(rows)
+                + "</ul>"
+            )
         else:
-            parts.append("<div style='color:#047857;margin-bottom:10px;'>✓ 未发现明显问题</div>")
+            parts.append(
+                f"<div style='color:{theme.source_tone('green', 0)};margin-bottom:10px;'>"
+                + tr("✓ 未发现明显问题")
+                + "</div>"
+            )
 
         # syntax
-        parts.append("<h3 style='margin:10px 0 6px 0;'>语法检查</h3>")
+        parts.append(
+            "<h3 style='margin:10px 0 6px 0;'>" + tr("语法检查") + "</h3>"
+        )
         if an.syntax_ok:
-            parts.append("<div style='color:#047857;'>✓ 语法有效（" + html.escape(entry.fmt) + "）</div>")
+            parts.append(
+                f"<div style='color:{theme.source_tone('green', 0)};'>"
+                + tr("✓ 语法有效（{0}）").format(entry.fmt)
+                + "</div>"
+            )
         else:
-            parts.append("<div style='color:#B91C1C;'>✗ "
-                         + html.escape("；".join(an.syntax_errors) or "语法错误") + "</div>")
+            syntax_text = join_clauses(
+                [tr(err) for err in an.syntax_errors]
+            ) or tr("语法错误")
+            parts.append(
+                f"<div style='color:{theme.source_color('DANGER_FG')};'>✗ "
+                + html.escape(syntax_text)
+                + "</div>"
+            )
 
         # sensitive
-        parts.append("<h3 style='margin:12px 0 6px 0;'>敏感信息</h3>")
+        parts.append(
+            "<h3 style='margin:12px 0 6px 0;'>" + tr("敏感信息") + "</h3>"
+        )
         if entry.sensitive and an.sensitive_hits:
-            rows = [f"<li>第 {ln} 行：{html.escape(kind)}</li>" for ln, kind in an.sensitive_hits[:12]]
-            parts.append("<ul style='margin:0 0 8px 16px;padding:0;color:#B45309;'>"
-                         + "".join(rows) + "</ul>")
+            rows = [
+                "<li>"
+                + html.escape(tr("第 {0} 行：{1}").format(ln, tr(kind)))
+                + "</li>"
+                for ln, kind in an.sensitive_hits[:12]
+            ]
+            parts.append(
+                f"<ul style='margin:0 0 8px 16px;padding:0;color:{theme.source_color('WARN_FG')};'>"
+                + "".join(rows)
+                + "</ul>"
+            )
         elif entry.sensitive:
-            parts.append("<div style='color:#B45309;'>该文件按敏感文件规则脱敏（私钥 / 凭据 / 历史等）。</div>")
+            parts.append(
+                f"<div style='color:{theme.source_color('WARN_FG')};'>"
+                + tr("该文件按敏感文件规则脱敏（私钥 / 凭据 / 历史等）。")
+                + "</div>"
+            )
         else:
-            parts.append("<div style='color:#64748B;'>未检测到明显敏感凭据</div>")
+            parts.append(
+                f"<div style='color:{theme.source_color('TEXT_SECONDARY')};'>"
+                + tr("未检测到明显敏感凭据")
+                + "</div>"
+            )
 
         # recognized env vars
-        parts.append("<h3 style='margin:12px 0 6px 0;'>识别到的环境变量</h3>")
+        parts.append(
+            "<h3 style='margin:12px 0 6px 0;'>"
+            + tr("识别到的环境变量")
+            + "</h3>"
+        )
         if an.env_vars:
             rows = []
             for key, val in list(an.env_vars.items())[:30]:
-                descr = an.env_var_descriptions.get(key, "环境变量")
+                descr = tr(an.env_var_descriptions.get(key, "环境变量"))
                 masked_val = val if key.upper() not in {"OPENAI_API_KEY", "ANTHROPIC_API_KEY",
                                                           "DEEPSEEK_API_KEY", "TOKEN"} else "••••••"
                 rows.append(
-                    f"<tr><td style='padding:2px 10px 2px 0;color:#1D4ED8;font-weight:600;'>"
+                    f"<tr><td style='padding:2px 10px 2px 0;color:{theme.source_color('ACCENT_HOVER')};font-weight:600;'>"
                     f"{html.escape(key)}</td>"
-                    f"<td style='padding:2px 10px 2px 0;color:#64748B;'>{html.escape(descr)}</td>"
-                    f"<td style='padding:2px 0;color:#334155;'>{html.escape(masked_val[:120])}</td></tr>"
+                    f"<td style='padding:2px 10px 2px 0;color:{theme.source_color('TEXT_SECONDARY')};'>{html.escape(descr)}</td>"
+                    f"<td style='padding:2px 0;color:{theme.source_color('TEXT_BODY')};'>{html.escape(masked_val[:120])}</td></tr>"
                 )
-            parts.append("<table style='border-collapse:collapse;margin-bottom:8px;'>"
-                         + "".join(rows) + "</table>")
+            parts.append(
+                "<table style='border-collapse:collapse;margin-bottom:8px;'>"
+                + "".join(rows)
+                + "</table>"
+            )
             if any(k in an.env_vars for k in ("PATH", "HTTP_PROXY", "HTTPS_PROXY")):
                 keys = [k for k in ("PATH", "HTTP_PROXY", "HTTPS_PROXY") if k in an.env_vars]
-                parts.append("<div style='color:#475569;margin-bottom:8px;'>重点识别："
-                             + "、".join(f"{k}（{an.env_var_descriptions.get(k, '环境变量')}）"
-                                        for k in keys) + "</div>")
+                parts.append(
+                    f"<div style='color:{theme.source_color('TEXT_SOFT')};margin-bottom:8px;'>"
+                    + tr("重点识别：")
+                    + join_list(
+                        parenthetical(
+                            k,
+                            tr(an.env_var_descriptions.get(k, "环境变量")),
+                        )
+                        for k in keys
+                    )
+                    + "</div>"
+                )
         else:
-            parts.append("<div style='color:#64748B;'>未识别到 KEY=VALUE 形式的环境变量</div>")
+            parts.append(
+                f"<div style='color:{theme.source_color('TEXT_SECONDARY')};'>"
+                + tr("未识别到 KEY=VALUE 形式的环境变量")
+                + "</div>"
+            )
 
         # duplicates
         if an.duplicates:
-            parts.append("<h3 style='margin:12px 0 6px 0;'>重复配置</h3>")
-            parts.append("<ul style='margin:0 0 8px 16px;padding:0;color:#B45309;'>"
-                         + "".join(f"<li>{html.escape(d)}</li>" for d in an.duplicates)
-                         + "</ul>")
+            parts.append(
+                "<h3 style='margin:12px 0 6px 0;'>" + tr("重复配置") + "</h3>"
+            )
+            parts.append(
+                f"<ul style='margin:0 0 8px 16px;padding:0;color:{theme.source_color('WARN_FG')};'>"
+                + "".join(
+                    f"<li>{html.escape(_analysis_text(d))}</li>"
+                    for d in an.duplicates
+                )
+                + "</ul>"
+            )
 
         # relations
-        parts.append("<h3 style='margin:12px 0 6px 0;'>配置文件关联关系</h3>")
+        parts.append(
+            "<h3 style='margin:12px 0 6px 0;'>"
+            + tr("配置文件关联关系")
+            + "</h3>"
+        )
         if an.relations:
             rows = []
             for other_path, kind in an.relations[:30]:
                 other = self._get_entry(other_path)
-                label = other.display_name if other is not None else other_path
+                name = other.display_name if other is not None else other_path
                 href = "cfg:" + quote(other_path)
                 rows.append(
-                    f"<li style='margin:3px 0;'><a href='{href}' style='color:#2563EB;'>"
-                    f"{html.escape(label)}</a> "
-                    f"<span style='color:#64748B;'>· {html.escape(kind)}</span></li>"
+                    f"<li style='margin:3px 0;'><a href='{href}' style='color:{theme.source_color('ACCENT')};'>"
+                    f"{html.escape(name)}</a> "
+                    f"<span style='color:{theme.source_color('TEXT_SECONDARY')};'>· {html.escape(tr(kind))}</span></li>"
                 )
-            parts.append("<ul style='margin:0 0 8px 16px;padding:0;'>" + "".join(rows) + "</ul>")
+            parts.append(
+                "<ul style='margin:0 0 8px 16px;padding:0;'>"
+                + "".join(rows)
+                + "</ul>"
+            )
         else:
-            parts.append("<div style='color:#64748B;'>未发现与其他配置文件的引用或共享关系</div>")
+            parts.append(
+                f"<div style='color:{theme.source_color('TEXT_SECONDARY')};'>"
+                + tr("未发现与其他配置文件的引用或共享关系")
+                + "</div>"
+            )
 
         if an.sensitive_hits:
-            parts.append("<h3 style='margin:12px 0 6px 0;'>脱敏预览</h3>")
+            parts.append(
+                "<h3 style='margin:12px 0 6px 0;'>" + tr("脱敏预览") + "</h3>"
+            )
             preview = redact_text(entry.text or "")[:3000]
-            parts.append("<pre style='white-space:pre-wrap;background:#F8FAFC;padding:8px;"
-                         "border:1px solid #E4E8F0;border-radius:8px;font-size:11px;'>"
-                         + html.escape(preview) + "</pre>")
+            parts.append(
+                "<pre style='white-space:pre-wrap;background:"
+                f"{theme.source_color('SURFACE_ALT')};padding:8px;"
+                f"border:1px solid {theme.source_color('BORDER')};"
+                "border-radius:8px;font-size:11px;'>"
+                + html.escape(preview)
+                + "</pre>"
+            )
         self.analysis_view.setHtml("".join(parts))
 
     def _on_analysis_link(self, url: QUrl) -> None:
@@ -1939,10 +2173,14 @@ class ConfigCenterWidget(QWidget):
             item.setToolTip(path)
             item.setData(Qt.ItemDataRole.UserRole, path)
             self.events_table.setItem(row, 1, item)
-            self.events_table.setItem(row, 2, QTableWidgetItem(ev.get("change", "")))
-            detail = ev.get("source", "")
-            if ev.get("detail"):
-                detail = f"{detail} · {ev['detail']}" if detail else ev.get("detail", "")
+            change_text = tr(ev.get("change", ""))
+            self.events_table.setItem(row, 2, QTableWidgetItem(change_text))
+            source_text = _event_source_text(ev.get("source", ""))
+            detail_text = tr(ev.get("detail", "")) if ev.get("detail") else ""
+            if source_text and detail_text:
+                detail = f"{source_text} · {detail_text}"
+            else:
+                detail = source_text or detail_text
             self.events_table.setItem(row, 3, QTableWidgetItem(detail))
 
     # ------------------------------------------------------------------ editing
@@ -1959,11 +2197,13 @@ class ConfigCenterWidget(QWidget):
             )
             return
         if entry.read_only or entry.sensitive:
-            reason = "只读目录" if entry.read_only else "敏感信息"
+            reason = tr("只读目录" if entry.read_only else "敏感信息")
             ret = QMessageBox.warning(
                 self, "确认编辑敏感 / 只读配置",
-                f"该配置文件被标记为「{reason}」：\n{entry.path}\n\n"
-                "继续编辑需要再次确认；保存前会自动备份当前内容。\n是否继续？",
+                tr(
+                    "该配置文件被标记为「{0}」：\n{1}\n\n"
+                    "继续编辑需要再次确认；保存前会自动备份当前内容。\n是否继续？"
+                ).format(reason, entry.path),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -2053,10 +2293,12 @@ class ConfigCenterWidget(QWidget):
         )
         probe_analysis = analyze_entry(probe)
         if not probe_analysis.syntax_ok:
-            detail = "；".join(probe_analysis.syntax_errors[:3]) or "语法检查未通过"
+            detail = join_clauses(
+                [tr(err) for err in probe_analysis.syntax_errors[:3]]
+            ) or tr("语法检查未通过")
             ret = QMessageBox.question(
-                self, "语法检查未通过",
-                f"检测到配置语法问题：\n{detail}\n\n仍要保存吗？",
+                self, tr("语法检查未通过"),
+                tr("检测到配置语法问题：\n{0}\n\n仍要保存吗？").format(detail),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -2104,9 +2346,13 @@ class ConfigCenterWidget(QWidget):
             except OSError as exc:
                 QMessageBox.critical(self, "保存失败", f"写入配置文件失败：{exc}")
                 return
+        saved_size = format_size(len(new_bytes))
+        if needs_admin:
+            saved_message = f"已保存（{saved_size}） · 管理员写入"
+        else:
+            saved_message = f"已保存（{saved_size}）"
         self.store.add_event(entry.path, "保存配置", "配置中心编辑",
-                             f"已保存（{format_size(len(new_bytes))}）"
-                             + (" · 管理员写入" if needs_admin else ""))
+                             saved_message)
         self._editing = False
         self._reveal_sensitive = False
         # Update caches so the watcher does not report this as an external change
@@ -2189,10 +2435,10 @@ class ConfigCenterWidget(QWidget):
         except OSError:
             current_bytes = entry.content or b""
         dialog = DiffDialog(
-            f"与上次备份对比 — {entry.name}",
+            "与上次备份对比 — {0}".format(entry.name),
             old_bytes.decode("utf-8", errors="replace"),
             current_bytes.decode("utf-8", errors="replace"),
-            f"历史版本 {latest.time_text()}", "当前内容", self,
+            "历史版本 {0}".format(latest.time_text()), "当前内容", self,
         )
         dialog.exec()
 
@@ -2222,15 +2468,18 @@ class ConfigCenterWidget(QWidget):
         version = next((v for v in versions if v.id == version_id), None)
         if version is None:
             return
-        msg = (
-            f"确定要将 {entry.name} 恢复到以下历史版本吗？\n\n"
-            f"时间：{version.time_text()}\n原因：{version.reason}\n大小：{version.size_text()}\n\n"
+        msg = tr(
+            "确定要将 {0} 恢复到以下历史版本吗？\n\n"
+            "时间：{1}\n原因：{2}\n大小：{3}\n\n"
             "恢复前会自动备份当前内容。"
+        ).format(
+            entry.name, version.time_text(), tr(version.reason),
+            version.size_text(),
         )
         if entry.sensitive or entry.read_only:
-            msg += "\n\n注意：该配置为敏感 / 只读配置，请再次确认。"
+            msg += tr("\n\n注意：该配置为敏感 / 只读配置，请再次确认。")
         if entry.requires_admin and not platform_support.is_windows():
-            msg += "\n\n注意：这是系统配置文件，恢复时需要输入管理员密码。"
+            msg += tr("\n\n注意：这是系统配置文件，恢复时需要输入管理员密码。")
         ret = QMessageBox.question(
             self, "恢复历史版本", msg,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -2275,7 +2524,10 @@ class ConfigCenterWidget(QWidget):
         self._reveal_sensitive = False
         self.refresh_scan(manual=False, force=True)
         self._populate_detail(entry.path)
-        self._show_notice(f"{message}（{version.time_text()}）", warn=False)
+        self._show_notice(
+            tr("已恢复历史版本（{0}）").format(version.time_text()),
+            warn=False,
+        )
 
     def _compare_selected_version(self) -> None:
         if not self._selected_path:
@@ -2295,10 +2547,10 @@ class ConfigCenterWidget(QWidget):
         except OSError:
             current_bytes = entry.content or b""
         dialog = DiffDialog(
-            f"版本对比 — {entry.name}",
+            "版本对比 — {0}".format(entry.name),
             old_bytes.decode("utf-8", errors="replace"),
             current_bytes.decode("utf-8", errors="replace"),
-            f"历史版本 {version.time_text()}", "当前内容", self,
+            "历史版本 {0}".format(version.time_text()), "当前内容", self,
         )
         dialog.exec()
 

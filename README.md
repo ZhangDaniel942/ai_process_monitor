@@ -29,6 +29,7 @@ macOS and Windows desktop monitor for AI-related processes, process trees, liste
 - Every process is marked as a **system** or **user** process (macOS: root or reserved `_` accounts; Windows: SYSTEM, LOCAL SERVICE, NETWORK SERVICE and protected system directories), so you know before killing; system processes also trigger an extra warning.
 - Every termination asks for confirmation and refuses PID 1, the monitor itself, and reused PIDs. Permission errors from processes owned by other users are reported without changing anything else.
 - **Configurable refresh interval:** choose 1, 2.5 (default), 5, 10, 30, or 60 seconds from the **刷新间隔** selector in the toolbar. The setting takes effect immediately, persists across restarts, and remains in effect across menu-bar pause/resume.
+- **Settings tab:** a dedicated **设置** tab between Environment and About centralizes the display language (简体中文 default / English, switches the whole UI live and persists), light/dark theme (light default, live switch), process refresh interval, pause auto refresh, close-window behavior (stay in the menu bar / system tray), and port monitor auto refresh / interval. Changes apply immediately, stay in sync with the process/port tabs and tray menu, and persist locally (macOS native preferences; Windows `%LOCALAPPDATA%\AIProcessMonitor\settings.ini`) without being uploaded. No additional runtime dependency is required and the SQLite schema and history stay compatible.
 - SQLite resource history sampled every 15 seconds; keeps the most recent 7 days.
 - Resource history chart with 1-hour, 6-hour, and 24-hour ranges and per-tool filtering.
 - **Agent sessions:** one durable session per AI root process identity (PID + OS start time).
@@ -216,6 +217,7 @@ macOS 与 Windows 桌面端 AI 相关进程、进程树、监听端口、资源�
 - 每个进程都会标注为 **系统 / 用户** 进程（macOS 为 root 或保留的 `_` 账户；Windows 为 SYSTEM、LOCAL SERVICE、NETWORK SERVICE 及受保护系统目录），结束前可据此判断；结束系统进程时还会额外弹出警告。
 - 每次结束操作都会二次确认；始终拒绝结束 PID 1、监控程序自身以及已被复用的 PID。遇到其他用户进程的权限错误时会如实提示，不会改动其他进程。
 - **可配置刷新间隔：** 工具栏的 **刷新间隔** 下拉框支持 1、2.5（默认）、5、10、30、60 秒。修改后立即生效并自动保存，重启后保持；在菜单栏暂停后再恢复也会沿用已设置的间隔。
+- **设置页：** 在「环境配置」与「说明」之间新增「设置」页，集中管理界面语言（默认简体中文，可切换 English 并实时生效、持久化）、配色主题（默认浅色 / 深色，实时切换）、进程刷新间隔、暂停自动刷新、关闭窗口时驻留菜单栏 / 系统托盘、端口监控自动刷新与刷新间隔等配置；与各页面及托盘菜单双向同步，修改立即生效并自动保存。设置仅保存在本机（macOS 使用系统偏好设置，Windows 保存在 `%LOCALAPPDATA%\AIProcessMonitor\settings.ini`），不会上传；不新增运行时依赖，SQLite 表结构与历史数据保持兼容。
 - SQLite 资源历史每 15 秒采样一次，保留最近 7 天。
 - 资源历史趋势图支持最近 1 小时、6 小时、24 小时以及按工具筛选。
 - **Agent 会话：** 每个 AI 主进程身份（PID + 系统启动时间）对应一个持久化会话。

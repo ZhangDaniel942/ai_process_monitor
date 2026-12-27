@@ -140,12 +140,14 @@ def services_last_header() -> str:
 def terminate_action_label(force: bool, include_children: bool = False) -> str:
     if is_windows():
         if include_children:
-            return "强制结束进程树" if force else "结束进程树"
-        return "强制结束" if force else "结束进程"
+            return _tr("强制结束进程树" if force else "结束进程树")
+        return _tr("强制结束" if force else "结束进程")
     signal_name = "SIGKILL" if force else "SIGTERM"
     if include_children:
-        return f"强制结束进程树（{signal_name}）" if force else f"结束进程树（{signal_name}）"
-    return f"强制结束（{signal_name}）" if force else f"结束进程（{signal_name}）"
+        template = "强制结束进程树（{0}）" if force else "结束进程树（{0}）"
+    else:
+        template = "强制结束（{0}）" if force else "结束进程（{0}）"
+    return _tr(template).format(signal_name)
 
 
 def terminate_tooltip() -> str:
@@ -154,81 +156,91 @@ def terminate_tooltip() -> str:
     return "结束该进程：SIGTERM、SIGKILL 或结束整个进程树"
 
 
+def _tr(text: str) -> str:
+    from .i18n import translate
+
+    return translate(text)
+
+
 def kill_warning(force: bool, include_children: bool, child_count: int) -> str:
     """Warning shown before terminating a single process / tree."""
     if is_windows():
         scope = (
-            f"该进程及其 {child_count} 个子进程"
-            if include_children else "该进程"
+            _tr("该进程及其 {0} 个子进程").format(child_count)
+            if include_children else _tr("该进程")
         )
         if force:
-            return (
-                f"将立即强制结束{scope}。Windows 上结束操作会直接终止进程，"
+            return _tr(
+                "将立即强制结束{0}。Windows 上结束操作会直接终止进程，"
                 "不会给进程优雅退出的机会；未保存的内容会丢失，此操作不可撤销。"
-            )
-        return (
-            f"将结束{scope}。Windows 上结束进程会直接终止进程，"
+            ).format(scope)
+        return _tr(
+            "将结束{0}。Windows 上结束进程会直接终止进程，"
             "不会执行优雅清理；未保存的内容可能丢失，此操作不可撤销。"
             "如需同时结束其子进程，请选择结束进程树。"
-        )
+        ).format(scope)
     signal_name = "SIGKILL" if force else "SIGTERM"
     if force:
         if include_children:
-            return (
-                f"将立即向该进程及其 {child_count} 个子进程发送 SIGKILL 强制结束。"
+            return _tr(
+                "将立即向该进程及其 {0} 个子进程发送 SIGKILL 强制结束。"
                 "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
-            )
-        return (
+            ).format(child_count)
+        return _tr(
             "将立即向该进程发送 SIGKILL 强制结束。"
             "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
         )
     if include_children:
-        return (
-            f"将向该进程及其 {child_count} 个子进程发送 {signal_name} 结束信号，允许它们清理后退出。"
+        return _tr(
+            "将向该进程及其 {0} 个子进程发送 {1} 结束信号，允许它们清理后退出。"
             "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
-        )
-    return (
-        f"将向该进程发送 {signal_name} 结束信号，允许它清理后退出。"
+        ).format(child_count, signal_name)
+    return _tr(
+        "将向该进程发送 {0} 结束信号，允许它清理后退出。"
         "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
-    )
+    ).format(signal_name)
 
 
 def kill_batch_warning(
     force: bool, include_children: bool, row_count: int, child_count: int
 ) -> str:
+    from .i18n import is_english
+
     if is_windows():
         scope = (
-            f" {row_count} 个进程及其 {child_count} 个子进程"
-            if include_children else f" {row_count} 个进程"
+            _tr(" {0} 个进程及其 {1} 个子进程").format(row_count, child_count)
+            if include_children else _tr(" {0} 个进程").format(row_count)
         )
+        if is_english():
+            scope = scope.lstrip()
         if force:
-            return (
-                f"将立即强制结束{scope}。Windows 上结束操作会直接终止进程，"
+            return _tr(
+                "将立即强制结束{0}。Windows 上结束操作会直接终止进程，"
                 "未保存的内容会丢失，此操作不可撤销。"
-            )
-        return (
-            f"将结束{scope}。Windows 上结束进程会直接终止进程，"
+            ).format(scope)
+        return _tr(
+            "将结束{0}。Windows 上结束进程会直接终止进程，"
             "不会执行优雅清理；未保存的内容可能丢失，此操作不可撤销。"
-        )
+        ).format(scope)
     if force:
         if include_children:
-            return (
-                f"将立即向 {row_count} 个进程及其 {child_count} 个子进程发送 SIGKILL 强制结束。"
+            return _tr(
+                "将立即向 {0} 个进程及其 {1} 个子进程发送 SIGKILL 强制结束。"
                 "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
-            )
-        return (
-            f"将立即向 {row_count} 个进程发送 SIGKILL 强制结束。"
+            ).format(row_count, child_count)
+        return _tr(
+            "将立即向 {0} 个进程发送 SIGKILL 强制结束。"
             "进程无法执行清理或保存数据，未保存的内容会丢失，此操作不可撤销。"
-        )
+        ).format(row_count)
     if include_children:
-        return (
-            f"将向 {row_count} 个进程及其 {child_count} 个子进程发送 SIGTERM 结束信号，允许它们清理后退出。"
+        return _tr(
+            "将向 {0} 个进程及其 {1} 个子进程发送 SIGTERM 结束信号，允许它们清理后退出。"
             "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
-        )
-    return (
-        f"将向 {row_count} 个进程发送 SIGTERM 结束信号，允许它们清理后退出。"
+        ).format(row_count, child_count)
+    return _tr(
+        "将向 {0} 个进程发送 SIGTERM 结束信号，允许它们清理后退出。"
         "未保存的内容可能丢失；如果进程没有退出，可再次选择强制结束。"
-    )
+    ).format(row_count)
 
 
 def shorten_home(path: str | os.PathLike[str]) -> str:

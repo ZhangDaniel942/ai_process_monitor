@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt, QTimer
@@ -11,9 +12,48 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import platform_support
-from .theme import ACCENT_HOVER, TEXT_SECONDARY, mono_font
-from .widgets import PILL_STYLES, format_idle_duration, process_status_text
+from . import i18n, platform_support, theme
+from .i18n import (
+    key_question, parenthetical, with_question,
+)
+from .i18n import translate as tr
+from .widgets import format_idle_duration, pill_style, process_status_text
+
+
+def _bind_language(widget: QDialog, callback: Callable[[QDialog], None]) -> None:
+    """Re-run a dialog's dynamic text composition on live language switches."""
+    ref = weakref.ref(widget)
+
+    def listener(_language: str) -> None:
+        target = ref()
+        if target is None:
+            i18n.remove_language_listener(listener)
+            return
+        try:
+            callback(target)
+        except RuntimeError:
+            pass
+
+    i18n.add_language_listener(listener)
+
+
+def _process_role_text(row) -> str:
+    if row.pid == row.root_pid:
+        return tr("进程组主进程") if row.ai_related else tr("独立进程")
+    if row.ai_related:
+        return tr("子进程 · 归属主进程 PID {0}").format(row.root_pid)
+    return tr("子进程")
+
+
+def _process_subtitle_text(row) -> str:
+    parts = [
+        f"PID {row.pid}",
+        tr(row.category) if row.category else tr("未分类"),
+        _process_role_text(row),
+    ]
+    if getattr(row, "is_system", False):
+        parts.append(tr("系统进程"))
+    return "  ·  ".join(parts)
 
 
 def _field(label: str, value: str) -> QWidget:
@@ -31,6 +71,7 @@ def _field(label: str, value: str) -> QWidget:
     text.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
     layout.addWidget(caption)
     layout.addWidget(text)
+    box.value_label = text
     return box
 
 
@@ -60,6 +101,8 @@ class ProcessDetailDialog(QDialog):
     ):
         super().__init__(parent)
         self._row = row
+        self._child_count = child_count
+        self._refresh_interval_text = refresh_interval_text
         self._on_kill: Callable[[bool, bool], bool] | None = on_kill
         self.setWindowTitle(f"进程详情 - {row.name} [{row.pid}]")
         self.resize(820, 660)
@@ -84,26 +127,17 @@ class ProcessDetailDialog(QDialog):
         title.setObjectName("dialogTitle")
         name_row.addWidget(title)
 
-        status = process_status_text(row.status)
-        fg, bg, border = PILL_STYLES.get(status, ("#475569", "#F1F5F9", "#E2E8F0"))
-        pill = QLabel(f"●  {status}")
-        pill.setStyleSheet(
-            f"color: {fg}; background: {bg}; border: 1px solid {border};"
-            "border-radius: 10px; padding: 2px 9px; font-size: 11px; font-weight: 700;"
-        )
+        self._status_text = process_status_text(row.status)
+        self._pill_label = QLabel(f"●  {tr(self._status_text)}")
+        self.apply_app_theme()
+        pill = self._pill_label
         name_row.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
         name_row.addStretch(1)
         header.addLayout(name_row)
 
-        if row.pid == row.root_pid:
-            role = "进程组主进程" if row.ai_related else "独立进程"
-        elif row.ai_related:
-            role = f"子进程 · 归属主进程 PID {row.root_pid}"
-        else:
-            role = "子进程"
-        system_mark = " · 系统进程" if getattr(row, "is_system", False) else ""
-        subtitle = QLabel(f"PID {row.pid}  ·  {row.category or '未分类'}  ·  {role}{system_mark}")
+        subtitle = QLabel(_process_subtitle_text(row))
         subtitle.setObjectName("dialogSubtitle")
+        self._subtitle_label = subtitle
         header.addWidget(subtitle)
         layout.addLayout(header)
 
@@ -121,12 +155,15 @@ class ProcessDetailDialog(QDialog):
             ("进程组 CPU", f"{row.total_cpu:.1f}%" if is_root else "—"),
             ("进程组内存", f"{row.total_memory_mb:,.1f} MB" if is_root else "—"),
             ("启动时间", row.started),
-            ("状态", status),
+            ("状态", self._status_text),
             ("AI 工具分类", row.category or "—"),
             ("父进程", f"{row.parent_name} [{row.ppid}]" if row.parent_name else f"PPID {row.ppid}"),
         ]
         for i, (label, value) in enumerate(res_fields):
-            res_grid.addWidget(_field(label, value), i // 4, i % 4)
+            field_box = _field(label, value)
+            if label == "空闲时长":
+                self._idle_label = field_box.value_label
+            res_grid.addWidget(field_box, i // 4, i % 4)
         for col in range(4):
             res_grid.setColumnStretch(col, 1)
         res_layout.addLayout(res_grid)
@@ -162,7 +199,7 @@ class ProcessDetailDialog(QDialog):
         layout.addWidget(command_title)
         self.command = QPlainTextEdit(row.command or "—")
         self.command.setReadOnly(True)
-        self.command.setFont(mono_font(12))
+        self.command.setFont(theme.mono_font(12))
         self.command.setFixedHeight(92)
         self.command.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         layout.addWidget(self.command)
@@ -170,9 +207,8 @@ class ProcessDetailDialog(QDialog):
         # Footer
         footer = QHBoxLayout()
         footer.setSpacing(10)
-        hint = QLabel(
-            f"提示：信息为打开对话框时的快照，列表每 {refresh_interval_text}自动刷新。"
-        )
+        hint = QLabel("")
+        self._hint_label = hint
         hint.setObjectName("mutedNote")
         footer.addWidget(hint)
         footer.addStretch(1)
@@ -220,6 +256,31 @@ class ProcessDetailDialog(QDialog):
         close_button.clicked.connect(self.accept)
         footer.addWidget(close_button)
         layout.addLayout(footer)
+        self._apply_language()
+        _bind_language(self, lambda dialog: dialog._apply_language())
+        theme.bind_widget_theme(self, lambda dialog: dialog.apply_app_theme())
+
+    def _apply_language(self) -> None:
+        self._pill_label.setText(f"●  {tr(self._status_text)}")
+        self._subtitle_label.setText(_process_subtitle_text(self._row))
+        self._hint_label.setText(
+            tr(
+                "提示：信息为打开对话框时的快照，列表每 {0}自动刷新。"
+            ).format(tr(self._refresh_interval_text))
+        )
+        self._idle_label.setText(
+            format_idle_duration(getattr(self._row, "idle_seconds", None))
+        )
+
+    def apply_app_theme(self) -> None:
+        pill = getattr(self, "_pill_label", None)
+        if pill is None:
+            return
+        fg, bg, border = pill_style(getattr(self, "_status_text", ""))
+        pill.setStyleSheet(
+            f"color: {fg}; background: {bg}; border: 1px solid {border};"
+            "border-radius: 10px; padding: 2px 9px; font-size: 11px; font-weight: 700;"
+        )
 
     def _request_kill(self, force: bool, include_children: bool) -> None:
         if self._on_kill is None:
@@ -252,6 +313,9 @@ class KillConfirmDialog(QDialog):
     ):
         super().__init__(parent)
         self._row = row
+        self._force = bool(force)
+        self._include_children = bool(include_children)
+        self._child_count = child_count
         self.setModal(True)
         self.setWindowTitle("强制结束进程" if force else "结束进程")
         self.setMinimumWidth(540)
@@ -265,19 +329,14 @@ class KillConfirmDialog(QDialog):
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(12)
 
-        if include_children:
-            action = "强制结束进程树" if force else "结束进程树"
-        else:
-            action = "强制结束进程" if force else "结束进程"
-        title = QLabel(f"{action}：{row.name}？")
+        title = QLabel("")
+        self._title_label = title
         title.setObjectName("dialogTitle")
         title.setWordWrap(True)
         layout.addWidget(title)
 
-        subtitle = QLabel(
-            f"PID {row.pid}  ·  {row.category or '未分类'}"
-            + (f"  ·  将同时处理 {child_count} 个子进程" if include_children else "")
-        )
+        subtitle = QLabel("")
+        self._subtitle_label = subtitle
         subtitle.setObjectName("dialogSubtitle")
         layout.addWidget(subtitle)
 
@@ -286,7 +345,7 @@ class KillConfirmDialog(QDialog):
         layout.addWidget(command_title)
         command = QPlainTextEdit(row.command or "—")
         command.setReadOnly(True)
-        command.setFont(mono_font(12))
+        command.setFont(theme.mono_font(12))
         command.setFixedHeight(78)
         command.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         layout.addWidget(command)
@@ -295,7 +354,8 @@ class KillConfirmDialog(QDialog):
         warning.setObjectName("dangerBox")
         warn_layout = QVBoxLayout(warning)
         warn_layout.setContentsMargins(12, 10, 12, 10)
-        warn_text = QLabel(_kill_warning(force, include_children, child_count))
+        warn_text = QLabel("")
+        self._warning_label = warn_text
         warn_text.setObjectName("dangerText")
         warn_text.setWordWrap(True)
         warn_layout.addWidget(warn_text)
@@ -318,6 +378,32 @@ class KillConfirmDialog(QDialog):
         footer.addWidget(confirm_button)
         layout.addLayout(footer)
         cancel_button.setFocus()
+        self._apply_language()
+        _bind_language(self, lambda dialog: dialog._apply_language())
+
+    def _action_source(self) -> str:
+        if self._include_children:
+            return "强制结束进程树" if self._force else "结束进程树"
+        return "强制结束进程" if self._force else "结束进程"
+
+    def _apply_language(self) -> None:
+        self._title_label.setText(
+            key_question(tr(self._action_source()), self._row.name)
+        )
+        parts = [
+            f"PID {self._row.pid}",
+            tr(self._row.category) if self._row.category else tr("未分类"),
+        ]
+        if self._include_children:
+            parts.append(
+                tr("将同时处理 {0} 个子进程").format(self._child_count)
+            )
+        self._subtitle_label.setText("  ·  ".join(parts))
+        self._warning_label.setText(
+            _kill_warning(
+                self._force, self._include_children, self._child_count
+            )
+        )
 
 
 class KillBatchConfirmDialog(QDialog):
@@ -333,6 +419,10 @@ class KillBatchConfirmDialog(QDialog):
         parent=None,
     ):
         super().__init__(parent)
+        self._rows = list(rows)
+        self._force = bool(force)
+        self._include_children = bool(include_children)
+        self._child_count = child_count
         self.setModal(True)
         self.setWindowTitle("强制结束进程" if force else "结束进程")
         self.setMinimumWidth(540)
@@ -346,19 +436,14 @@ class KillBatchConfirmDialog(QDialog):
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(12)
 
-        if include_children:
-            action = "强制结束进程树" if force else "结束进程树"
-        else:
-            action = "强制结束进程" if force else "结束进程"
-        title = QLabel(f"{action}（{len(rows)} 个进程）？")
+        title = QLabel("")
+        self._title_label = title
         title.setObjectName("dialogTitle")
         title.setWordWrap(True)
         layout.addWidget(title)
 
-        summary_lines = [f"共 {len(rows)} 个进程"]
-        for row in rows:
-            summary_lines.append(f"PID {row.pid}  ·  {row.name}")
-        subtitle = QLabel("\n".join(summary_lines))
+        subtitle = QLabel("")
+        self._subtitle_label = subtitle
         subtitle.setObjectName("dialogSubtitle")
         subtitle.setWordWrap(True)
         layout.addWidget(subtitle)
@@ -368,14 +453,15 @@ class KillBatchConfirmDialog(QDialog):
         layout.addWidget(command_title)
         command = QPlainTextEdit("\n".join(row.command or "—" for row in rows))
         command.setReadOnly(True)
-        command.setFont(mono_font(12))
+        command.setFont(theme.mono_font(12))
         layout.addWidget(command)
 
         warning = QFrame()
         warning.setObjectName("dangerBox")
         warn_layout = QVBoxLayout(warning)
         warn_layout.setContentsMargins(12, 10, 12, 10)
-        warn_text = QLabel(_kill_batch_warning(force, include_children, len(rows), child_count))
+        warn_text = QLabel("")
+        self._warning_label = warn_text
         warn_text.setObjectName("dangerText")
         warn_text.setWordWrap(True)
         warn_layout.addWidget(warn_text)
@@ -398,6 +484,33 @@ class KillBatchConfirmDialog(QDialog):
         footer.addWidget(confirm_button)
         layout.addLayout(footer)
         cancel_button.setFocus()
+        self._apply_language()
+        _bind_language(self, lambda dialog: dialog._apply_language())
+
+    def _action_source(self) -> str:
+        if self._include_children:
+            return "强制结束进程树" if self._force else "结束进程树"
+        return "强制结束进程" if self._force else "结束进程"
+
+    def _apply_language(self) -> None:
+        self._title_label.setText(
+            with_question(
+                parenthetical(
+                    tr(self._action_source()),
+                    tr("{0} 个进程").format(len(self._rows)),
+                )
+            )
+        )
+        summary_lines = [tr("共 {0} 个进程").format(len(self._rows))]
+        for row in self._rows:
+            summary_lines.append(f"PID {row.pid}  ·  {row.name}")
+        self._subtitle_label.setText("\n".join(summary_lines))
+        self._warning_label.setText(
+            _kill_batch_warning(
+                self._force, self._include_children,
+                len(self._rows), self._child_count,
+            )
+        )
 
 
 def _kill_warning(force: bool, include_children: bool, child_count: int) -> str:

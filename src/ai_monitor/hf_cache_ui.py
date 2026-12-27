@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import threading
 from dataclasses import dataclass
+from typing import Callable
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -26,12 +27,11 @@ from .hf_cache_monitor import (
     hf_cache_dir, hf_repo_url, repo_matches_task, repo_tag_summary,
     scan_hf_cache, search_hf_online, split_card_size,
 )
-from . import platform_support
-from .menubar import create_settings
-from .theme import (
-    ACCENT, AMBER, BLUE, BORDER, GREEN, RED, SLATE, TEAL, TEXT, TEXT_MUTED,
-    TEXT_SECONDARY, VIOLET, mono_font,
+from . import platform_support, theme
+from .i18n import (
+    join_clauses, key_value, parenthetical, translate,
 )
+from .menubar import create_settings
 from .widgets import (
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, EmptyOverlay, MetricCard,
     PillDelegate, SortableTableItem, StyledComboBox, configure_splitter,
@@ -85,23 +85,34 @@ TYPE_FILTER_OPTIONS = (
     ("数据集", "dataset"),
     ("Space", "space"),
 )
-REPO_TYPE_COLORS = {
-    "model": (BLUE, "#EFF6FF", "#BFDBFE"),
-    "dataset": (VIOLET, "#F5F3FF", "#DDD6FE"),
-    "space": (TEAL, "#F0FDFA", "#99F6E4"),
+REPO_TYPE_TONES = {
+    "model": "blue",
+    "dataset": "violet",
+    "space": "teal",
 }
 AVATAR_STYLE = (
     "background: {bg}; color: {fg}; border: 1px solid {border};"
     "border-radius: 11px; font-size: 16px; font-weight: 700;"
 )
-PATH_BOX_STYLE = (
-    "background: #F8FAFC; border: 1px solid #E8EDF5;"
-    "border-radius: 8px; padding: 7px 9px;"
-)
-COUNT_PILL_STYLE = (
-    "background: #EFF6FF; color: #1D4ED8; border: 1px solid #DBEAFE;"
-    "border-radius: 9px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
-)
+
+
+def _type_colors(repo_type: str) -> tuple[str, str, str]:
+    return theme.tone(REPO_TYPE_TONES.get(repo_type, "slate"))
+
+
+def _path_box_style() -> str:
+    return (
+        f"background: {theme.SURFACE_ALT}; border: 1px solid {theme.BORDER_CARD};"
+        "border-radius: 8px; padding: 7px 9px;"
+    )
+
+
+def _count_pill_style() -> str:
+    return (
+        f"background: {theme.ACCENT_SOFT}; color: {theme.ACCENT_HOVER};"
+        f" border: 1px solid {theme.ACCENT_SOFT_BORDER};"
+        "border-radius: 9px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
+    )
 
 CACHE_HELP = "仅读取本机 HuggingFace 缓存；删除操作需要明确确认，不会修改线上仓库。"
 ONLINE_HELP = (
@@ -110,7 +121,9 @@ ONLINE_HELP = (
 )
 
 
-def _badge(text: str, fg: str = SLATE) -> str:
+def _badge(text: str, fg: str = "") -> str:
+    # Canonical light-theme colours; the display hook maps them per theme.
+    fg = fg or theme.source_color("SLATE")
     return (
         f"<span style='color:{fg};background:#F8FAFC;border:1px solid #E2E8F0;"
         "border-radius:9px;padding:2px 8px;font-size:11px;font-weight:600;'>"
@@ -119,7 +132,8 @@ def _badge(text: str, fg: str = SLATE) -> str:
 
 
 def _type_badge(text: str, repo_type: str) -> str:
-    fg, bg, border = REPO_TYPE_COLORS.get(repo_type, (SLATE, "#F1F5F9", "#E2E8F0"))
+    tone = REPO_TYPE_TONES.get(repo_type, "slate")
+    fg, bg, border = (theme.source_tone(tone, slot) for slot in range(3))
     return (
         f"<span style='color:{fg};background:{bg};border:1px solid {border};"
         "border-radius:9px;padding:2px 8px;font-size:11px;font-weight:600;'>"
@@ -128,13 +142,75 @@ def _type_badge(text: str, repo_type: str) -> str:
 
 
 def _avatar_style(repo_type: str) -> str:
-    fg, bg, border = REPO_TYPE_COLORS.get(repo_type, (SLATE, "#F1F5F9", "#E2E8F0"))
+    fg, bg, border = _type_colors(repo_type)
     return AVATAR_STYLE.format(bg=bg, fg=fg, border=border)
 
 
 def _set_text(widget: QWidget, text: str) -> None:
     widget.setText(text)
     widget.setToolTip(text)
+
+
+def _refs_display(revision: CachedRevision) -> str:
+    return ", ".join(revision.refs) if revision.refs else translate("未标记分支")
+
+
+def _hf_message_text(message: str) -> str:
+    """Translate app-generated HF error text; arbitrary user text passes through."""
+    return translate(message)
+
+
+def _online_searching_text(query: str, task_filter: str) -> str:
+    if query and task_filter:
+        return translate("正在搜索「{0}」 · 任务 {1}…").format(query, task_filter)
+    if query:
+        return translate("正在搜索「{0}」…").format(query)
+    if task_filter:
+        return translate("正在获取下载量最高的公共仓库 · 任务 {0}…").format(task_filter)
+    return translate("正在获取下载量最高的公共仓库…")
+
+
+def _online_error_text(message: str, *, unknown: bool = False) -> str:
+    if unknown or not message:
+        return translate("搜索失败：返回了未知数据")
+    return translate("搜索失败：{0}").format(_hf_message_text(message))
+
+
+def _online_results_summary(
+    query: str,
+    task: str,
+    results: list[OnlineRepo],
+    truncated: bool,
+) -> str:
+    models = sum(1 for repo in results if repo.repo_type == "model")
+    datasets = sum(1 for repo in results if repo.repo_type == "dataset")
+    prefix_parts: list[str] = []
+    if query:
+        prefix_parts.append(translate("关键词「{0}」").format(query))
+    if task:
+        prefix_parts.append(translate("任务 {0}").format(task))
+    prefix = " · ".join(prefix_parts)
+    if results:
+        lead = (
+            translate("已加载前 {0} 个结果").format(len(results))
+            if truncated else translate("找到 {0} 个结果").format(len(results))
+        )
+        if prefix:
+            return translate(
+                "{0} · {1} · 模型 {2} / 数据集 {3} · 按下载量排序"
+            ).format(prefix, lead, models, datasets)
+        return translate(
+            "{0} · 模型 {1} / 数据集 {2} · 按下载量排序"
+        ).format(lead, models, datasets)
+    if query and task:
+        return translate(
+            "没有找到同时匹配「{0}」与任务 {1} 的在线仓库。"
+        ).format(query, task)
+    if query:
+        return translate("没有找到匹配「{0}」的在线仓库。").format(query)
+    if task:
+        return translate("没有找到任务为 {0} 的在线仓库。").format(task)
+    return translate("没有找到在线仓库。")
 
 
 def _short_path(path: str | Path) -> str:
@@ -479,6 +555,17 @@ class HFCacheMonitorWidget(QWidget):
         self._download_repo_id = ""
         self._download_cancel: threading.Event | None = None
         self._download_task: _HFDownloadTask | None = None
+        self._download_status_renderer: Callable[[], str] | None = None
+        self._download_status_token: str | None = None
+        self._download_done_path: str | None = None
+        self._action_note_renderer: Callable[[], str] | None = None
+        self._action_note_error = False
+        self._online_note_mode = "help"
+        self._online_searching_meta: tuple[str, str, str] | None = None
+        self._online_results_query = ""
+        self._online_results_task = ""
+        self._online_error_message = ""
+        self._online_error_unknown = False
 
         self._build_ui()
         self._load_preferences()
@@ -499,16 +586,16 @@ class HFCacheMonitorWidget(QWidget):
         cards = QHBoxLayout()
         cards.setSpacing(12)
         self.card_repos = MetricCard(
-            "缓存仓库", accent=BLUE, unit="个", caption="本地已缓存仓库",
+            "缓存仓库", accent="BLUE", unit="个", caption="本地已缓存仓库",
         )
         self.card_size = MetricCard(
-            "占用空间", accent=VIOLET, unit="", caption="缓存目录磁盘占用",
+            "占用空间", accent="VIOLET", unit="", caption="缓存目录磁盘占用",
         )
         self.card_models = MetricCard(
-            "模型", accent=GREEN, unit="个", caption="已缓存的模型仓库",
+            "模型", accent="GREEN", unit="个", caption="已缓存的模型仓库",
         )
         self.card_datasets = MetricCard(
-            "数据集", accent=AMBER, unit="个", caption="已缓存的数据集仓库",
+            "数据集", accent="AMBER", unit="个", caption="已缓存的数据集仓库",
         )
         for card in (
             self.card_repos, self.card_size, self.card_models, self.card_datasets
@@ -649,11 +736,8 @@ class HFCacheMonitorWidget(QWidget):
         self.cache_dir_box = QLineEdit()
         self.cache_dir_box.setReadOnly(True)
         self.cache_dir_box.setObjectName("valueBox")
-        self.cache_dir_box.setFont(mono_font(10))
-        self.cache_dir_box.setStyleSheet(
-            "background: #F8FAFC; border: 1px solid #E8EDF5;"
-            "border-radius: 8px; padding: 5px 8px;"
-        )
+        self.cache_dir_box.setFont(theme.mono_font(10))
+        self.cache_dir_box.setStyleSheet(_path_box_style())
         self.cache_dir_box.setToolTip(str(self._cache_dir))
         self.cache_dir_box.setText(_short_path(self._cache_dir))
         self.cache_dir_box.setCursorPosition(0)
@@ -838,11 +922,11 @@ class HFCacheMonitorWidget(QWidget):
         )
         add_meta(
             0, 1, "文件数", "文件数",
-            "font-family: Menlo; font-size: 11px; color: #475569;",
+            f"font-size: 11px; color: {theme.TEXT_SOFT};",
         )
         add_meta(
             1, 1, "最近修改", "最近修改",
-            "font-family: Menlo; font-size: 11px; color: #475569;",
+            f"font-size: 11px; color: {theme.TEXT_SOFT};",
         )
         endpoint_grid.setColumnStretch(0, 1)
         endpoint_grid.setColumnStretch(1, 1)
@@ -871,9 +955,9 @@ class HFCacheMonitorWidget(QWidget):
         self.path_box = QLineEdit()
         self.path_box.setReadOnly(True)
         self.path_box.setObjectName("valueBox")
-        self.path_box.setFont(mono_font(11))
+        self.path_box.setFont(theme.mono_font(11))
         self.path_box.setCursorPosition(0)
-        self.path_box.setStyleSheet(PATH_BOX_STYLE)
+        self.path_box.setStyleSheet(_path_box_style())
         self.meta_labels["缓存路径"] = self.path_box
         right_layout.addWidget(self.path_box)
 
@@ -883,7 +967,7 @@ class HFCacheMonitorWidget(QWidget):
         rev_title.setObjectName("sectionLabel")
         rev_head.addWidget(rev_title)
         self.revision_count = QLabel("0")
-        self.revision_count.setStyleSheet(COUNT_PILL_STYLE)
+        self.revision_count.setStyleSheet(_count_pill_style())
         rev_head.addWidget(self.revision_count)
         rev_head.addStretch(1)
         self.revision_combo = StyledComboBox()
@@ -909,7 +993,7 @@ class HFCacheMonitorWidget(QWidget):
         files_title.setObjectName("sectionLabel")
         files_head.addWidget(files_title)
         self.files_count = QLabel("0")
-        self.files_count.setStyleSheet(COUNT_PILL_STYLE)
+        self.files_count.setStyleSheet(_count_pill_style())
         files_head.addWidget(self.files_count)
         files_head.addStretch(1)
         self.delete_file_btn = QPushButton("删除所选文件")
@@ -1198,7 +1282,7 @@ class HFCacheMonitorWidget(QWidget):
         add_online_meta(0, 0, "作者", "作者")
         add_online_meta(
             1, 0, "最近修改", "最近修改",
-            "font-family: Menlo; font-size: 11px; color: #475569;",
+            f"font-size: 11px; color: {theme.TEXT_SOFT};",
         )
         add_online_meta(
             0, 1, "下载量", "下载量",
@@ -1226,7 +1310,7 @@ class HFCacheMonitorWidget(QWidget):
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         self.online_tags.setStyleSheet(
-            f"color: {TEXT_SECONDARY}; font-size: 12px;"
+            f"color: {theme.TEXT_SECONDARY}; font-size: 12px;"
         )
         right_layout.addWidget(self.online_tags)
 
@@ -1255,8 +1339,8 @@ class HFCacheMonitorWidget(QWidget):
         self.online_link_box = QLineEdit()
         self.online_link_box.setReadOnly(True)
         self.online_link_box.setObjectName("valueBox")
-        self.online_link_box.setFont(mono_font(11))
-        self.online_link_box.setStyleSheet(PATH_BOX_STYLE)
+        self.online_link_box.setFont(theme.mono_font(11))
+        self.online_link_box.setStyleSheet(_path_box_style())
         self.online_link_box.setMinimumWidth(0)
         self.online_link_box.setPlaceholderText(
             "选择仓库后显示 HuggingFace Hub 原链接"
@@ -1435,8 +1519,65 @@ class HFCacheMonitorWidget(QWidget):
     def _token_for(repo_type: str, repo_id: str) -> str:
         return f"{repo_type}:{repo_id.lower()}"
 
-    def _set_note_style(self, label: QLabel, color: str) -> None:
-        label.setStyleSheet(f"color: {color}; font-size: 11px;")
+    def _set_note_style(self, label: QLabel, token: str) -> None:
+        label._note_token = token
+        label.setStyleSheet(f"color: {theme.color(token)}; font-size: 11px;")
+
+    def apply_app_theme(self) -> None:
+        if hasattr(self, "cache_dir_box"):
+            self.cache_dir_box.setStyleSheet(_path_box_style())
+        if hasattr(self, "path_box"):
+            self.path_box.setStyleSheet(_path_box_style())
+        if hasattr(self, "online_link_box"):
+            self.online_link_box.setStyleSheet(_path_box_style())
+        for label in (
+            getattr(self, "revision_count", None),
+            getattr(self, "files_count", None),
+        ):
+            if label is not None:
+                label.setStyleSheet(_count_pill_style())
+        if hasattr(self, "online_tags"):
+            self.online_tags.setStyleSheet(
+                f"color: {theme.TEXT_SECONDARY}; font-size: 12px;"
+            )
+        if hasattr(self, "meta_labels"):
+            for key in ("文件数", "最近修改"):
+                widget = self.meta_labels.get(key)
+                if widget is not None:
+                    widget.setStyleSheet(
+                        f"font-size: 11px; color: {theme.TEXT_SOFT};"
+                    )
+                    widget.setFont(theme.mono_font(11))
+        if hasattr(self, "online_meta_labels"):
+            widget = self.online_meta_labels.get("最近修改")
+            if widget is not None:
+                widget.setStyleSheet(
+                    f"font-size: 11px; color: {theme.TEXT_SOFT};"
+                )
+                widget.setFont(theme.mono_font(11))
+        for name in ("action_note", "scan_note", "online_note", "download_status"):
+            label = getattr(self, name, None)
+            token = getattr(label, "_note_token", None) if label is not None else None
+            if token:
+                label.setStyleSheet(f"color: {theme.color(token)}; font-size: 11px;")
+        if hasattr(self, "identity_avatar"):
+            repo = self._selected_repo() if hasattr(self, "table") else None
+            self.identity_avatar.setStyleSheet(
+                _avatar_style(repo.repo_type if repo is not None else "unknown")
+            )
+        if hasattr(self, "online_avatar"):
+            online = (
+                self._selected_online_repo()
+                if hasattr(self, "online_table")
+                else None
+            )
+            self.online_avatar.setStyleSheet(
+                _avatar_style(online.repo_type if online is not None else "unknown")
+            )
+        if hasattr(self, "table") and getattr(self, "_snapshot", None) is not None:
+            self._rebuild_cache_table(preferred_key=self._selected_repo_key)
+        if hasattr(self, "online_table"):
+            self._rebuild_online_table(preferred_key=self._selected_online_key)
 
     # ------------------------------------------------------------- scanning
     def _is_active(self) -> bool:
@@ -1510,7 +1651,7 @@ class HFCacheMonitorWidget(QWidget):
             self._update_delete_buttons()
 
     def _show_scan_error(self, message: str) -> None:
-        self._set_note_style(self.scan_note, AMBER)
+        self._set_note_style(self.scan_note, "AMBER")
         self.scan_note.setText(message)
         self.scan_note.setToolTip(message)
         self.scan_note.show()
@@ -1531,32 +1672,41 @@ class HFCacheMonitorWidget(QWidget):
         self.card_datasets.set_value(str(snapshot.dataset_count))
 
         if snapshot.exists:
-            self._base_summary = (
-                f"共 {snapshot.repo_count} 个仓库 · "
-                f"模型 {snapshot.model_count} / 数据集 {snapshot.dataset_count} · "
-                f"占用 {format_bytes(snapshot.total_bytes)} · "
-                f"扫描于 {_time_text(snapshot.scanned_at)}"
+            self._base_summary = translate(
+                "共 {0} 个仓库 · 模型 {1} / 数据集 {2} · 占用 {3} · 扫描于 {4}"
+            ).format(
+                snapshot.repo_count, snapshot.model_count,
+                snapshot.dataset_count, format_bytes(snapshot.total_bytes),
+                _time_text(snapshot.scanned_at),
             )
         else:
-            self._base_summary = (
+            self._base_summary = translate(
                 "缓存目录尚不存在；下载仓库后会自动创建。"
             )
         self.dir_open_btn.setEnabled(self._cache_dir.is_dir())
 
         warnings = [warning for warning in snapshot.warnings if warning]
         if warnings:
-            shown = "；".join(warnings[:3])
-            self._set_note_style(self.scan_note, AMBER)
-            self.scan_note.setText(f"提示：{shown}")
-            self.scan_note.setToolTip("；".join(warnings))
+            translated = [translate(warning) for warning in warnings]
+            self._set_note_style(self.scan_note, "AMBER")
+            self.scan_note.setText(
+                translate("提示：{0}").format(
+                    join_clauses(translated[:3])
+                )
+            )
+            self.scan_note.setToolTip(join_clauses(translated))
             self.scan_note.show()
         else:
             self.scan_note.hide()
 
         if snapshot.incomplete_files:
             self.incomplete_label.setText(
-                f"发现 {len(snapshot.incomplete_files)} 个未完成下载文件，"
-                f"占用约 {format_bytes(snapshot.incomplete_bytes)}"
+                translate(
+                    "发现 {0} 个未完成下载文件，占用约 {1}"
+                ).format(
+                    len(snapshot.incomplete_files),
+                    format_bytes(snapshot.incomplete_bytes),
+                )
             )
             self.incomplete_frame.show()
         else:
@@ -1568,6 +1718,29 @@ class HFCacheMonitorWidget(QWidget):
         if online_repo is not None:
             self._render_online_detail(online_repo)
         self._update_delete_buttons()
+
+    def apply_language(self) -> None:
+        """Rebuild data-driven display text after a live language switch."""
+        if not hasattr(self, "table"):
+            return
+        if self._snapshot is not None:
+            self.apply_cache_snapshot(self._snapshot)
+        else:
+            self._rebuild_cache_table(preferred_key=self._selected_repo_key)
+        repo = self._selected_repo()
+        if repo is not None:
+            self._render_cache_detail(repo)
+        else:
+            self._clear_cache_detail()
+        self._rebuild_online_table(preferred_key=self._selected_online_key)
+        online_repo = self._selected_online_repo()
+        if online_repo is not None:
+            self._render_online_detail(online_repo)
+        else:
+            self._clear_online_detail()
+        self._refresh_online_language_texts()
+        self._refresh_download_language_texts()
+        self._refresh_action_note_language_texts()
 
     # ----------------------------------------------------------- local cache
     def _visible_repos(self) -> list[CachedRepo]:
@@ -1655,7 +1828,9 @@ class HFCacheMonitorWidget(QWidget):
                 self.list_note.setText(self._base_summary)
             else:
                 self.list_note.setText(
-                    f"当前显示 {len(visible)} 个 · {self._base_summary}"
+                    translate("当前显示 {0} 个 · {1}").format(
+                        len(visible), self._base_summary
+                    )
                 )
 
     def _fill_cache_row(self, row: int, repo: CachedRepo) -> None:
@@ -1671,35 +1846,37 @@ class HFCacheMonitorWidget(QWidget):
         repo_item.setFont(font)
         repo_item.setData(Qt.ItemDataRole.UserRole, token)
 
+        type_display = translate(repo.type_label)
         type_item = make_item(
-            repo.type_label,
+            type_display,
             sort_value=repo.type_label,
             align=ALIGN_CENTER,
-            tooltip=f"{repo.type_label}（{repo.repo_type}）",
+            tooltip=parenthetical(type_display, repo.repo_type),
         )
         size_item = make_item(
             format_bytes(repo.size_bytes),
             sort_value=repo.size_bytes,
             align=ALIGN_RIGHT,
-            color=TEXT_SECONDARY,
-            tooltip=f"{repo.size_bytes:,} 字节",
+            color=theme.TEXT_SECONDARY,
+            tooltip=translate("{0} 字节").format(f"{repo.size_bytes:,}"),
         )
         files_item = make_item(
             str(repo.file_count),
             sort_value=repo.file_count,
             align=ALIGN_RIGHT,
-            color=TEXT_SECONDARY,
-            tooltip=f"{repo.file_count} 个文件",
+            color=theme.TEXT_SECONDARY,
+            tooltip=translate("{0} 个文件").format(repo.file_count),
         )
-        rev_tip = "最新修订：\n" + "\n".join(
-            f"{rev.short_hash} · {rev.refs_text} · {format_bytes(rev.size_bytes)}"
+        rev_lines = [
+            f"{rev.short_hash} · {_refs_display(rev)} · {format_bytes(rev.size_bytes)}"
             for rev in repo.revisions[:6]
-        )
+        ]
+        rev_tip = translate("最新修订：\n{0}").format("\n".join(rev_lines))
         revs_item = make_item(
             str(len(repo.revisions)),
             sort_value=len(repo.revisions),
             align=ALIGN_RIGHT,
-            color=TEXT_SECONDARY,
+            color=theme.TEXT_SECONDARY,
             tooltip=rev_tip,
         )
         full_modified = format_timestamp(repo.last_modified)
@@ -1707,11 +1884,11 @@ class HFCacheMonitorWidget(QWidget):
             full_modified,
             sort_value=repo.last_modified,
             align=ALIGN_LEFT,
-            color=TEXT_SECONDARY,
-            tooltip=f"最近修改：{full_modified}",
+            color=theme.TEXT_SECONDARY,
+            tooltip=translate("最近修改：{0}").format(full_modified),
         )
         for item in (size_item, files_item, revs_item, modified_item):
-            item.setFont(mono_font(11))
+            item.setFont(theme.mono_font(11))
         self.table.setItem(row, 0, repo_item)
         self.table.setItem(row, 1, type_item)
         self.table.setItem(row, 2, size_item)
@@ -1842,19 +2019,22 @@ class HFCacheMonitorWidget(QWidget):
         self.refresh_btn.setEnabled(not self._scan_in_flight and not self._deleting)
 
     def _render_cache_detail(self, repo: CachedRepo) -> None:
+        type_display = translate(repo.type_label)
         self.detail_title.setText(repo.repo_id)
         self.detail_subtitle.setText(
-            f"{repo.type_label}仓库 · 最近修改 {format_timestamp(repo.last_modified)}"
+            translate("{0}仓库 · 最近修改 {1}").format(
+                type_display, format_timestamp(repo.last_modified)
+            )
         )
         self.identity_avatar.setText(repo.avatar)
         self.identity_avatar.setStyleSheet(_avatar_style(repo.repo_type))
         self.detail_badges.setText(" ".join((
-            _type_badge(repo.type_label, repo.repo_type),
-            _badge(f"{len(repo.revisions)} 个修订"),
-            _badge("已缓存", GREEN),
+            _type_badge(type_display, repo.repo_type),
+            _badge(translate("{0} 个修订").format(len(repo.revisions))),
+            _badge(translate("已缓存"), theme.source_color("GREEN")),
         )))
         values = {
-            "类型": repo.type_label,
+            "类型": type_display,
             "占用空间": format_bytes(repo.size_bytes),
             "文件数": str(repo.file_count),
             "最近修改": format_timestamp(repo.last_modified),
@@ -1875,15 +2055,19 @@ class HFCacheMonitorWidget(QWidget):
         combo.clear()
         target_index = 0
         for index, revision in enumerate(repo.revisions):
+            refs = _refs_display(revision)
             combo.addItem(
-                f"{revision.short_hash} · {revision.refs_text}",
+                f"{revision.short_hash} · {refs}",
                 revision.commit_hash,
             )
             combo.setItemData(
                 index,
-                f"提交 {revision.commit_hash}\n{revision.refs_text}\n"
-                f"{format_bytes(revision.size_bytes)} · "
-                f"修改于 {format_timestamp(revision.last_modified)}",
+                translate("提交 {0}\n{1}\n{2} · 修改于 {3}").format(
+                    revision.commit_hash,
+                    refs,
+                    format_bytes(revision.size_bytes),
+                    format_timestamp(revision.last_modified),
+                ),
                 Qt.ItemDataRole.ToolTipRole,
             )
             if revision.commit_hash == self._selected_revision_hash:
@@ -1930,9 +2114,9 @@ class HFCacheMonitorWidget(QWidget):
                     sort_value=file.relative_path.lower(),
                     align=ALIGN_LEFT,
                     tooltip=file.relative_path,
-                    color=TEXT_SECONDARY,
+                    color=theme.TEXT_SECONDARY,
                 )
-                path_item.setFont(mono_font(11))
+                path_item.setFont(theme.mono_font(11))
                 path_item.setData(
                     Qt.ItemDataRole.UserRole, file.relative_path
                 )
@@ -1940,21 +2124,26 @@ class HFCacheMonitorWidget(QWidget):
                     format_bytes(file.size_bytes),
                     sort_value=file.size_bytes,
                     align=ALIGN_RIGHT,
-                    tooltip=f"{file.size_bytes:,} 字节",
-                    color=TEXT_SECONDARY,
+                    tooltip=translate("{0} 字节").format(
+                        f"{file.size_bytes:,}"
+                    ),
+                    color=theme.TEXT_SECONDARY,
                 )
-                size_item.setFont(mono_font(11))
+                size_item.setFont(theme.mono_font(11))
                 table.setItem(row, 0, path_item)
                 table.setItem(row, 1, size_item)
         finally:
             table.blockSignals(False)
         table.clearSelection()
         self.files_count.setText(str(len(revision.files)))
-        info = (
-            f"提交 {revision.commit_hash} · {revision.refs_text} · "
-            f"{len(revision.files)} 个文件 · "
-            f"{format_bytes(revision.size_bytes)} · "
-            f"修改于 {format_timestamp(revision.last_modified)}"
+        info = translate(
+            "提交 {0} · {1} · {2} 个文件 · {3} · 修改于 {4}"
+        ).format(
+            revision.commit_hash,
+            _refs_display(revision),
+            len(revision.files),
+            format_bytes(revision.size_bytes),
+            format_timestamp(revision.last_modified),
         )
         self.revision_info.setText(info)
         self.revision_info.setToolTip(info)
@@ -2025,22 +2214,45 @@ class HFCacheMonitorWidget(QWidget):
         delete_repo.triggered.connect(self._confirm_delete_repo)
         menu.exec(self.table.viewport().mapToGlobal(position))
 
-    def _show_action_note(self, text: str, *, error: bool = False) -> None:
+    def _apply_action_note(self, text: str, *, error: bool = False) -> None:
         self.action_note.setText(text)
         self.action_note.setToolTip(text)
-        self._set_note_style(self.action_note, RED if error else GREEN)
+        self._set_note_style(self.action_note, "RED" if error else "GREEN")
         self.action_note.show()
+
+    def _show_action_note(self, text: str, *, error: bool = False) -> None:
+        self._action_note_renderer = None
+        self._action_note_error = bool(error)
+        self._apply_action_note(text, error=error)
+
+    def _set_action_note_state(
+        self, renderer: Callable[[], str], *, error: bool = False
+    ) -> None:
+        self._action_note_renderer = renderer
+        self._action_note_error = bool(error)
+        self._apply_action_note(renderer(), error=error)
+
+    def _refresh_action_note_language_texts(self) -> None:
+        renderer = getattr(self, "_action_note_renderer", None)
+        if renderer is None or self.action_note.isHidden():
+            return
+        self._apply_action_note(
+            renderer(), error=getattr(self, "_action_note_error", False)
+        )
 
     # ------------------------------------------------------------- deleting
     def _confirm_delete_repo(self) -> None:
         repo = self._selected_repo()
         if repo is None or self._deleting:
             return
-        message = (
+        message = translate(
             "确定删除整个本地缓存仓库吗？\n\n"
-            f"{repo.repo_id}（{repo.type_label}）\n"
-            f"将移除 {len(repo.revisions)} 个修订、{repo.file_count} 个文件，"
-            f"释放约 {format_bytes(repo.size_bytes)}。\n\n此操作不可恢复。"
+            "{0}（{1}）\n"
+            "将移除 {2} 个修订、{3} 个文件，释放约 {4}。\n\n此操作不可恢复。"
+        ).format(
+            repo.repo_id, translate(repo.type_label),
+            len(repo.revisions), repo.file_count,
+            format_bytes(repo.size_bytes),
         )
         answer = QMessageBox.question(
             self,
@@ -2062,13 +2274,14 @@ class HFCacheMonitorWidget(QWidget):
             or self._deleting
         ):
             return
-        message = (
+        message = translate(
             "确定删除这个缓存文件吗？\n\n"
-            f"{file.relative_path}\n"
-            f"大小：{format_bytes(file.size_bytes)} · 仓库：{repo.repo_id} · "
-            f"修订：{revision.short_hash}\n\n"
+            "{0}\n大小：{1} · 仓库：{2} · 修订：{3}\n\n"
             "如果该文件仍被其他修订或仓库引用，对应的共享 blob 会继续保留。"
             "此操作不可恢复。"
+        ).format(
+            file.relative_path, format_bytes(file.size_bytes),
+            repo.repo_id, revision.short_hash,
         )
         answer = QMessageBox.question(
             self,
@@ -2094,11 +2307,13 @@ class HFCacheMonitorWidget(QWidget):
             or self._deleting
         ):
             return
-        message = (
+        message = translate(
             "确定清理未完成下载文件吗？\n\n"
-            f"将删除 {len(snapshot.incomplete_files)} 个 .incomplete 残留文件，"
-            f"释放约 {format_bytes(snapshot.incomplete_bytes)}。\n"
+            "将删除 {0} 个 .incomplete 残留文件，释放约 {1}。\n"
             "不会影响已完成的缓存仓库。此操作不可恢复。"
+        ).format(
+            len(snapshot.incomplete_files),
+            format_bytes(snapshot.incomplete_bytes),
         )
         answer = QMessageBox.question(
             self,
@@ -2117,6 +2332,7 @@ class HFCacheMonitorWidget(QWidget):
         self._deleting = True
         self._delete_request_id += 1
         request_id = self._delete_request_id
+        self._action_note_renderer = None
         self.action_note.hide()
         self._update_delete_buttons()
         task = _HFDeleteTask(request_id, action, payload, self._cache_dir)
@@ -2131,15 +2347,24 @@ class HFCacheMonitorWidget(QWidget):
             return
         self._deleting = False
         if isinstance(payload, _TaskError):
-            self._show_action_note(
-                f"删除失败：{payload.message}", error=True
+            message = payload.message
+            self._set_action_note_state(
+                lambda m=message: translate("删除失败：{0}").format(
+                    _hf_message_text(m)
+                ),
+                error=True,
             )
             self._update_delete_buttons()
             return
         if isinstance(payload, DeleteOutcome):
-            self._show_action_note(payload.message, error=False)
+            outcome_message = payload.message
+            self._set_action_note_state(
+                lambda m=outcome_message: translate(m), error=False
+            )
         else:
-            self._show_action_note("删除完成，但返回了未知结果", error=True)
+            self._set_action_note_state(
+                lambda: translate("删除完成，但返回了未知结果"), error=True
+            )
             self._update_delete_buttons()
             return
         self._update_delete_buttons()
@@ -2167,15 +2392,11 @@ class HFCacheMonitorWidget(QWidget):
         self._online_request_id += 1
         request_id = self._online_request_id
         self._online_request_meta[request_id] = (query, kind, task_filter)
+        self._online_note_mode = "searching"
+        self._online_searching_meta = (query, kind, task_filter)
         self._update_online_controls()
-        self._set_note_style(self.online_note, TEXT_MUTED)
-        if query:
-            text = f"正在搜索「{query}」"
-        else:
-            text = "正在获取下载量最高的公共仓库"
-        if task_filter:
-            text += f" · 任务 {task_filter}"
-        text += "…"
+        self._set_note_style(self.online_note, "TEXT_MUTED")
+        text = _online_searching_text(query, task_filter)
         self.online_note.setText(text)
         self.online_note.setToolTip(text)
         worker = _HFSearchTask(
@@ -2195,12 +2416,17 @@ class HFCacheMonitorWidget(QWidget):
             return
         self._online_searching = False
         if isinstance(payload, _TaskError):
-            self._set_note_style(self.online_note, AMBER)
-            message = f"搜索失败：{payload.message}"
+            self._set_note_style(self.online_note, "AMBER")
+            self._online_note_mode = "error"
+            self._online_error_message = payload.message
+            self._online_error_unknown = False
+            message = _online_error_text(payload.message)
             self.online_note.setText(message)
             self.online_note.setToolTip(message)
             if not self._online_results:
-                self.online_empty.setText("搜索失败，请检查网络或代理后重试")
+                self.online_empty.setText(
+                    translate("搜索失败，请检查网络或代理后重试")
+                )
                 self.online_empty.set_shown(True)
         elif isinstance(payload, (list, tuple)):
             results = [
@@ -2211,8 +2437,11 @@ class HFCacheMonitorWidget(QWidget):
                 results, query, kind, task_filter
             )
         else:
-            self._set_note_style(self.online_note, AMBER)
-            message = "搜索失败：返回了未知数据"
+            self._set_note_style(self.online_note, "AMBER")
+            self._online_note_mode = "error"
+            self._online_error_message = ""
+            self._online_error_unknown = True
+            message = _online_error_text("", unknown=True)
             self.online_note.setText(message)
             self.online_note.setToolTip(message)
         self._update_online_controls()
@@ -2245,50 +2474,69 @@ class HFCacheMonitorWidget(QWidget):
             ]
         self._online_results = list(results)
         self._online_page = 0
-        models = sum(1 for repo in results if repo.repo_type == "model")
-        datasets = sum(1 for repo in results if repo.repo_type == "dataset")
-        prefix_parts: list[str] = []
-        if query:
-            prefix_parts.append(f"关键词「{query}」")
-        if task:
-            prefix_parts.append(f"任务 {task}")
-        prefix = " · ".join(prefix_parts)
-        if results:
-            lead = (
-                f"已加载前 {len(results)} 个结果"
-                if self._online_truncated
-                else f"找到 {len(results)} 个结果"
-            )
-            summary = (
-                f"{prefix} · {lead} · 模型 {models} / 数据集 {datasets}"
-                " · 按下载量排序"
-                if prefix
-                else f"{lead} · 模型 {models} / 数据集 {datasets}"
-                " · 按下载量排序"
-            )
-        elif query and task:
-            summary = (
-                f"没有找到同时匹配「{query}」与任务 {task} 的在线仓库。"
-            )
-        elif query:
-            summary = f"没有找到匹配「{query}」的在线仓库。"
-        elif task:
-            summary = f"没有找到任务为 {task} 的在线仓库。"
-        else:
-            summary = "没有找到在线仓库。"
-        self._set_note_style(self.online_note, TEXT_MUTED)
+        self._online_note_mode = "results"
+        self._online_results_query = query
+        self._online_results_task = task
+        self._online_error_message = ""
+        self._online_error_unknown = False
+        summary = _online_results_summary(
+            query, task, self._online_results, self._online_truncated
+        )
+        self._set_note_style(self.online_note, "TEXT_MUTED")
         self.online_note.setText(summary)
         self.online_note.setToolTip(summary)
         self._online_searched = True
         self._rebuild_online_table(preferred_key=self._selected_online_key)
         if not results:
             self.online_empty.setText(
-                "没有找到匹配的在线仓库"
+                translate("没有找到匹配的在线仓库")
                 if (query or task)
-                else "没有找到在线仓库"
+                else translate("没有找到在线仓库")
             )
             self.online_empty.set_shown(True)
         self._update_online_controls()
+
+    def _refresh_online_language_texts(self) -> None:
+        mode = getattr(self, "_online_note_mode", "help")
+        if mode == "searching" and self._online_searching_meta:
+            query, _kind, task = self._online_searching_meta
+            text = _online_searching_text(query, task)
+            self._set_note_style(self.online_note, "TEXT_MUTED")
+            self.online_note.setText(text)
+            self.online_note.setToolTip(text)
+        elif mode == "error":
+            text = _online_error_text(
+                self._online_error_message,
+                unknown=self._online_error_unknown,
+            )
+            self._set_note_style(self.online_note, "AMBER")
+            self.online_note.setText(text)
+            self.online_note.setToolTip(text)
+            if not self._online_results:
+                self.online_empty.setText(
+                    translate("搜索失败，请检查网络或代理后重试")
+                )
+                self.online_empty.set_shown(True)
+        elif mode == "results":
+            summary = _online_results_summary(
+                self._online_results_query, self._online_results_task,
+                self._online_results, self._online_truncated,
+            )
+            self._set_note_style(self.online_note, "TEXT_MUTED")
+            self.online_note.setText(summary)
+            self.online_note.setToolTip(summary)
+            if not self._online_results:
+                self.online_empty.setText(
+                    translate("没有找到匹配的在线仓库")
+                    if (self._online_results_query or self._online_results_task)
+                    else translate("没有找到在线仓库")
+                )
+                self.online_empty.set_shown(True)
+            else:
+                self.online_empty.set_shown(False)
+        else:
+            self.online_note.setText(ONLINE_HELP)
+            self.online_note.setToolTip("")
 
     def _online_page_count(self) -> int:
         return max(
@@ -2374,26 +2622,33 @@ class HFCacheMonitorWidget(QWidget):
     def _fill_online_row(self, row: int, repo: OnlineRepo) -> None:
         token = self._token_for(repo.repo_type, repo.repo_id)
         repo_url = hf_repo_url(repo.repo_id, repo.repo_type)
+        author_text = repo.author or translate("未知作者")
+        size_value_text = (
+            format_bytes(repo.size_bytes)
+            if repo.size_bytes is not None else translate("未知")
+        )
         repo_item = make_item(
             repo.repo_id,
             sort_value=repo.repo_id.lower(),
             align=ALIGN_LEFT,
-            tooltip=(
-                f"{repo.repo_id}\n{repo.author or '未知作者'}\n"
-                f"原链接：{repo_url}\n"
-                f"大小：{format_bytes(repo.size_bytes) if repo.size_bytes is not None else '未知'}"
-            ),
+            tooltip="\n".join([
+                repo.repo_id,
+                author_text,
+                key_value(translate("原链接"), repo_url),
+                key_value(translate("大小"), size_value_text),
+            ]),
         )
         font = repo_item.font()
         font.setBold(True)
         repo_item.setFont(font)
         repo_item.setData(Qt.ItemDataRole.UserRole, token)
 
+        online_type_display = translate(repo.type_label)
         type_item = make_item(
-            repo.type_label,
+            online_type_display,
             sort_value=repo.type_label,
             align=ALIGN_CENTER,
-            tooltip=f"{repo.type_label}（{repo.repo_type}）",
+            tooltip=parenthetical(online_type_display, repo.repo_type),
         )
         size_text = "—"
         size_tip = "Hub 未返回仓库大小"
@@ -2418,21 +2673,21 @@ class HFCacheMonitorWidget(QWidget):
                 repo.size_bytes if repo.size_bytes is not None else -1
             ),
             align=ALIGN_RIGHT,
-            color=TEXT_SECONDARY,
+            color=theme.TEXT_SECONDARY,
             tooltip=size_tip,
         )
         downloads_item = make_item(
             f"{repo.downloads:,}",
             sort_value=repo.downloads,
             align=ALIGN_RIGHT,
-            color=TEXT_SECONDARY,
+            color=theme.TEXT_SECONDARY,
             tooltip=f"{repo.downloads:,} 次下载",
         )
         likes_item = make_item(
             f"{repo.likes:,}",
             sort_value=repo.likes,
             align=ALIGN_RIGHT,
-            color=TEXT_SECONDARY,
+            color=theme.TEXT_SECONDARY,
             tooltip=f"{repo.likes:,} 个喜欢",
         )
         tags_text = repo_tag_summary(repo) or "—"
@@ -2441,7 +2696,7 @@ class HFCacheMonitorWidget(QWidget):
             tags_text,
             sort_value=tags_text.lower(),
             align=ALIGN_LEFT,
-            color=TEXT_SECONDARY,
+            color=theme.TEXT_SECONDARY,
             tooltip=tags_tip,
         )
         full_updated = format_timestamp(repo.last_modified)
@@ -2449,11 +2704,11 @@ class HFCacheMonitorWidget(QWidget):
             full_updated,
             sort_value=repo.last_modified or 0.0,
             align=ALIGN_LEFT,
-            color=TEXT_SECONDARY,
+            color=theme.TEXT_SECONDARY,
             tooltip=f"最近修改：{full_updated}",
         )
         for item in (size_item, downloads_item, likes_item, updated_item):
-            item.setFont(mono_font(11))
+            item.setFont(theme.mono_font(11))
         self.online_table.setItem(row, 0, repo_item)
         self.online_table.setItem(row, 1, type_item)
         self.online_table.setItem(row, 2, size_item)
@@ -2529,9 +2784,11 @@ class HFCacheMonitorWidget(QWidget):
         self._update_online_controls()
 
     def _render_online_detail(self, repo: OnlineRepo) -> None:
+        online_type_display = translate(repo.type_label)
         self.online_title.setText(repo.repo_id)
         self.online_subtitle.setText(
-            f"{repo.type_label} · {repo.author or '未知作者'}"
+            f"{online_type_display} · "
+            f"{repo.author or translate('未知作者')}"
         )
         self.online_avatar.setText(repo.avatar)
         self.online_avatar.setStyleSheet(_avatar_style(repo.repo_type))
@@ -2539,13 +2796,20 @@ class HFCacheMonitorWidget(QWidget):
         snapshot = self._snapshot
         cached = snapshot is not None and repo.key in snapshot.cached_keys()
         badges = [
-            _type_badge(repo.type_label, repo.repo_type),
-            _badge("已缓存" if cached else "未缓存", GREEN if cached else SLATE),
+            _type_badge(online_type_display, repo.repo_type),
+            _badge(
+                translate("已缓存") if cached else translate("未缓存"),
+                theme.source_color("GREEN" if cached else "SLATE"),
+            ),
         ]
         if repo.gated:
-            badges.append(_badge("受限", AMBER))
+            badges.append(
+                _badge(translate("受限"), theme.source_color("AMBER"))
+            )
         if repo.private:
-            badges.append(_badge("私有", RED))
+            badges.append(
+                _badge(translate("私有"), theme.source_color("RED"))
+            )
         self.online_badges.setText(" ".join(badges))
 
         values = {
@@ -2601,6 +2865,33 @@ class HFCacheMonitorWidget(QWidget):
         self._update_online_pager()
 
     # ------------------------------------------------------------ downloading
+    def _set_download_status_state(
+        self, renderer: Callable[[], str], token: str
+    ) -> None:
+        self._download_status_renderer = renderer
+        self._download_status_token = token
+        self._apply_download_status()
+
+    def _apply_download_status(self) -> None:
+        renderer = getattr(self, "_download_status_renderer", None)
+        if renderer is None:
+            return
+        token = getattr(self, "_download_status_token", "TEXT_SECONDARY")
+        if token:
+            self._set_note_style(self.download_status, token)
+        text = renderer()
+        self.download_status.setText(text)
+        self.download_status.setToolTip(text)
+
+    def _refresh_download_language_texts(self) -> None:
+        if getattr(self, "_download_status_renderer", None) is not None:
+            self._apply_download_status()
+        done_path = getattr(self, "_download_done_path", None)
+        if done_path and not self.download_path_label.isHidden():
+            self.download_path_label.setText(
+                translate("缓存位置：") + done_path
+            )
+
     def _start_download(self) -> None:
         repo = self._selected_online_repo()
         if repo is None or self._downloading:
@@ -2617,10 +2908,13 @@ class HFCacheMonitorWidget(QWidget):
         self._download_repo_id = repo.repo_id
         cancel_event = threading.Event()
         self._download_cancel = cancel_event
-        self._set_note_style(self.download_status, TEXT_SECONDARY)
-        status = f"正在准备下载 {repo.repo_id}…"
-        self.download_status.setText(status)
-        self.download_status.setToolTip(status)
+        self._set_download_status_state(
+            lambda rid=repo.repo_id: translate(
+                "正在准备下载 {0}…"
+            ).format(rid),
+            "TEXT_SECONDARY",
+        )
+        self._download_done_path = None
         self.download_path_label.hide()
         self.download_path_label.setText("")
         self.download_progress.setRange(0, 0)
@@ -2647,8 +2941,10 @@ class HFCacheMonitorWidget(QWidget):
             return
         self._download_cancel.set()
         self.cancel_download_btn.setEnabled(False)
-        self._set_note_style(self.download_status, AMBER)
-        self.download_status.setText("正在取消下载…（等待当前分块结束）")
+        self._set_download_status_state(
+            lambda: translate("正在取消下载…（等待当前分块结束）"),
+            "AMBER",
+        )
 
     @Slot(int, object)
     def _on_download_progress(self, request_id: int, payload: object) -> None:
@@ -2658,10 +2954,12 @@ class HFCacheMonitorWidget(QWidget):
             return
         if payload.phase == "planning":
             self.download_progress.setRange(0, 0)
-            self._set_note_style(self.download_status, TEXT_SECONDARY)
-            text = f"正在获取 {payload.repo_id} 的文件列表…"
-            self.download_status.setText(text)
-            self.download_status.setToolTip(text)
+            self._set_download_status_state(
+                lambda rid=payload.repo_id: translate(
+                    "正在获取 {0} 的文件列表…"
+                ).format(rid),
+                "TEXT_SECONDARY",
+            )
             return
         percent = payload.percent
         if payload.bytes_total > 0 or payload.files_total > 0:
@@ -2673,23 +2971,31 @@ class HFCacheMonitorWidget(QWidget):
             payload.files_needed == 0 and payload.files_total > 0
             and payload.bytes_done >= payload.bytes_total
         ):
-            text = f"文件均已在本地缓存，正在校验 {payload.repo_id}…"
+            self._set_download_status_state(
+                lambda rid=payload.repo_id: translate(
+                    "文件均已在本地缓存，正在校验 {0}…"
+                ).format(rid),
+                "TEXT_SECONDARY",
+            )
         elif payload.bytes_total > 0:
-            text = (
-                f"正在下载 {payload.repo_id} · "
-                f"{format_bytes(payload.bytes_done)} / "
-                f"{format_bytes(payload.bytes_total)} · "
-                f"文件 {payload.files_done}/{payload.files_total} · "
-                f"需下载 {payload.files_needed} 个"
+            done_text = format_bytes(payload.bytes_done)
+            total_text = format_bytes(payload.bytes_total)
+            self._set_download_status_state(
+                lambda rid=payload.repo_id, done=done_text,
+                total=total_text, fd=payload.files_done,
+                ft=payload.files_total, need=payload.files_needed: translate(
+                    "正在下载 {0} · {1} / {2} · 文件 {3}/{4} · 需下载 {5} 个"
+                ).format(rid, done, total, fd, ft, need),
+                "TEXT_SECONDARY",
             )
         else:
-            text = (
-                f"正在下载 {payload.repo_id} · "
-                f"文件 {payload.files_done}/{payload.files_total}"
+            self._set_download_status_state(
+                lambda rid=payload.repo_id, fd=payload.files_done,
+                ft=payload.files_total: translate(
+                    "正在下载 {0} · 文件 {1}/{2}"
+                ).format(rid, fd, ft),
+                "TEXT_SECONDARY",
             )
-        self._set_note_style(self.download_status, TEXT_SECONDARY)
-        self.download_status.setText(text)
-        self.download_status.setToolTip(text)
 
     @Slot(int, object)
     def _on_download_done(self, request_id: int, payload: object) -> None:
@@ -2704,54 +3010,70 @@ class HFCacheMonitorWidget(QWidget):
             self.download_progress.setRange(0, 100)
             self.download_progress.setValue(100)
             if payload.files_needed == 0:
-                status = (
-                    f"下载完成：{payload.repo_id} 已是最新"
-                    f"（{payload.files_total} 个文件均已在本地缓存）"
+                self._set_download_status_state(
+                    lambda rid=payload.repo_id,
+                    total=payload.files_total: translate(
+                        "下载完成：{0} 已是最新（{1} 个文件均已在本地缓存）"
+                    ).format(rid, total),
+                    "GREEN",
                 )
             else:
-                status = (
-                    f"下载完成：{payload.repo_id} · "
-                    f"{payload.files_total} 个文件"
-                    f"（{payload.files_needed} 个已下载，"
-                    f"{format_bytes(payload.bytes_downloaded)}）"
+                bytes_text = format_bytes(payload.bytes_downloaded)
+                self._set_download_status_state(
+                    lambda rid=payload.repo_id,
+                    total=payload.files_total,
+                    needed=payload.files_needed,
+                    sz=bytes_text: translate(
+                        "下载完成：{0} · {1} 个文件（{2} 个已下载，{3}）"
+                    ).format(rid, total, needed, sz),
+                    "GREEN",
                 )
-            self._set_note_style(self.download_status, GREEN)
-            self.download_status.setText(status)
-            self.download_status.setToolTip(status)
-            self.download_path_label.setText(f"缓存位置：{payload.path}")
+            self._download_done_path = payload.path
+            self.download_path_label.setText(
+                translate("缓存位置：") + payload.path
+            )
             self.download_path_label.setToolTip(payload.path)
             self.download_path_label.show()
-            self._show_action_note(
-                f"已下载 / 更新 {payload.repo_id}："
-                f"{payload.files_needed} 个文件，"
-                f"{format_bytes(payload.bytes_downloaded)}",
+            downloaded_text = format_bytes(payload.bytes_downloaded)
+            self._set_action_note_state(
+                lambda rid=payload.repo_id,
+                needed=payload.files_needed,
+                sz=downloaded_text: translate(
+                    "已下载 / 更新 {0}：{1} 个文件，{2}"
+                ).format(rid, needed, sz),
                 error=False,
             )
             self._update_online_controls()
             self.refresh_cache(manual=False)
             return
 
+        self._download_done_path = None
         self.download_path_label.hide()
         if isinstance(payload, _TaskError):
             if payload.cancelled:
                 self.download_progress.setRange(0, 100)
-                self._set_note_style(self.download_status, AMBER)
-                text = (
-                    f"已取消下载 {repo_id}；未完成的临时文件可在"
-                    "「本地缓存」页清理。"
+                self._set_download_status_state(
+                    lambda rid=repo_id: translate(
+                        "已取消下载 {0}；未完成的临时文件可在「本地缓存」页清理。"
+                    ).format(rid),
+                    "AMBER",
                 )
             else:
                 self.download_progress.setRange(0, 100)
                 self.download_progress.setValue(0)
-                self._set_note_style(self.download_status, RED)
-                text = f"下载失败：{payload.message}"
+                error_message = payload.message
+                self._set_download_status_state(
+                    lambda msg=error_message: translate(
+                        "下载失败：{0}"
+                    ).format(_hf_message_text(msg)),
+                    "RED",
+                )
         else:
             self.download_progress.setRange(0, 100)
             self.download_progress.setValue(0)
-            self._set_note_style(self.download_status, RED)
-            text = "下载失败：返回了未知结果"
-        self.download_status.setText(text)
-        self.download_status.setToolTip(text)
+            self._set_download_status_state(
+                lambda: translate("下载失败：返回了未知结果"), "RED"
+            )
         self._update_online_controls()
 
     def shutdown(self) -> None:

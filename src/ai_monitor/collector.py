@@ -1067,24 +1067,56 @@ def terminate_process(
     else:
         scope = f"{name} [{pid}]"
 
+    from . import i18n
+
+    def _scope_display(include_extra: bool) -> str:
+        if include_extra and extra:
+            return i18n.translate(
+                "{0} [{1}] 及 {2} 个子进程"
+            ).format(name, pid, extra)
+        return f"{name} [{pid}]"
+
+    scope_display = _scope_display(include_children)
     if signaled == 0:
         if denied:
-            return False, f"权限不足，无法结束 {scope}（该进程可能属于其他用户或需要更高权限）"
+            return False, i18n.translate(
+                "权限不足，无法结束 {0}（该进程可能属于其他用户或需要更高权限）"
+            ).format(scope_display)
         if gone:
-            return False, f"{name} [{pid}] 已退出"
-        detail = errors[0] if errors else "未知错误"
-        return False, f"结束 {scope} 失败：{detail}"
+            return False, i18n.translate(
+                "{0} [{1}] 已退出"
+            ).format(name, pid)
+        detail = errors[0] if errors else i18n.translate("未知错误")
+        return False, i18n.translate(
+            "结束 {0} 失败：{1}"
+        ).format(scope_display, detail)
 
     if force:
-        message = f"已强制结束 {scope}" if signaled > 1 else f"已强制结束 {name} [{pid}]"
+        if signaled > 1:
+            message = i18n.translate("已强制结束 {0}").format(scope_display)
+        else:
+            message = i18n.translate(
+                "已强制结束 {0} [{1}]"
+            ).format(name, pid)
     else:
-        message = f"已向 {scope} 发送结束信号" if signaled > 1 else f"已向 {name} [{pid}] 发送结束信号"
+        if signaled > 1:
+            message = i18n.translate("已向 {0} 发送结束信号").format(
+                scope_display
+            )
+        else:
+            message = i18n.translate(
+                "已向 {0} [{1}] 发送结束信号"
+            ).format(name, pid)
 
     notes = []
     if denied:
-        notes.append(f"{denied} 个进程无权限")
+        notes.append(
+            i18n.translate("{0} 个进程无权限").format(denied)
+        )
     if errors:
         notes.append(errors[0])
     if notes:
-        message += "（" + "，".join(notes) + "）"
+        message = i18n.parenthetical(
+            message, ", ".join(notes) if i18n.is_english() else "，".join(notes)
+        )
     return True, message

@@ -3,23 +3,23 @@
 from __future__ import annotations
 
 from PySide6.QtCore import (
-    Property, QEasingCurve, QEvent, QPointF, QPropertyAnimation, QRectF, QSize, Qt,
+    Property, QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation,
+    QRectF, QSize, Qt, QTimer,
 )
 from PySide6.QtGui import (
     QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QComboBox, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionComboBox,
+    QAbstractButton, QAbstractItemView, QApplication, QComboBox, QFrame,
+    QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QLineEdit, QListView,
+    QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionComboBox,
     QStyleOptionViewItem, QStylePainter, QTableWidgetItem, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
+from . import theme
+from .i18n import translate
 from .logos import logo_key_for_category, logo_pixmap
-from .theme import (
-    ACCENT, ACCENT_HOVER, BORDER, SURFACE_ALT, TEXT, TEXT_MUTED, TEXT_SECONDARY,
-    category_color,
-)
 
 ALIGN_LEFT = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 ALIGN_RIGHT = int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -68,44 +68,79 @@ PROCESS_STATUS_TEXT = {
     "tracing-stop": "调试暂停",
 }
 
-# Status pill colors: foreground, background, border
-PILL_STYLES = {
-    "运行中": ("#047857", "#ECFDF5", "#A7F3D0"),
-    "休眠": ("#475569", "#F1F5F9", "#E2E8F0"),
-    "空闲": ("#475569", "#F1F5F9", "#E2E8F0"),
-    "休眠/后台": ("#475569", "#F1F5F9", "#E2E8F0"),
-    "已结束": ("#475569", "#F1F5F9", "#E2E8F0"),
-    "磁盘等待": ("#0369A1", "#F0F9FF", "#BAE6FD"),
-    "唤醒中": ("#B45309", "#FFFBEB", "#FDE68A"),
-    "已停止": ("#B45309", "#FFFBEB", "#FDE68A"),
-    "已挂起": ("#B45309", "#FFFBEB", "#FDE68A"),
-    "僵尸": ("#B91C1C", "#FEF2F2", "#FECACA"),
-    "已退出": ("#B91C1C", "#FEF2F2", "#FECACA"),
-    "调试暂停": ("#6D28D9", "#F5F3FF", "#DDD6FE"),
-    # launchd service states
-    "已注册": ("#0369A1", "#F0F9FF", "#BAE6FD"),
+# Status pill tone names; concrete colours come from the active theme.
+PILL_TONES = {
+    "运行中": "green",
+    "休眠": "slate",
+    "空闲": "slate",
+    "休眠/后台": "slate",
+    "已结束": "slate",
+    "磁盘等待": "sky",
+    "唤醒中": "amber",
+    "已停止": "amber",
+    "已挂起": "amber",
+    "僵尸": "red",
+    "已退出": "red",
+    "调试暂停": "violet",
+    # launchd / Windows service states
+    "已注册": "sky",
+    "已暂停": "amber",
+    "停止中": "amber",
+    "启动中": "sky",
+    "未知": "slate",
+    "退出码 0": "slate",
     # Environment Center source states
-    "生效中": ("#047857", "#ECFDF5", "#A7F3D0"),
-    "配置生效": ("#1D4ED8", "#EFF6FF", "#BFDBFE"),
-    "Shell 配置": ("#0369A1", "#F0F9FF", "#BAE6FD"),
-    "仅声明": ("#B45309", "#FFFBEB", "#FDE68A"),
+    "生效中": "green",
+    "配置生效": "blue",
+    "Shell 配置": "sky",
+    "仅声明": "amber",
+    # Config Center states
+    "可编辑": "green",
+    "需管理员": "blue",
+    "只读": "slate",
+    "敏感": "amber",
+    "有风险": "red",
+    "已备份": "sky",
+    "未备份": "amber",
+    "已删除": "red",
     # Port Monitor protocols
-    "TCP": ("#1D4ED8", "#EFF6FF", "#BFDBFE"),
-    "UDP": ("#6D28D9", "#F5F3FF", "#DDD6FE"),
+    "TCP": "blue",
+    "UDP": "violet",
     # HuggingFace cache monitor repo types and states
-    "模型": ("#1D4ED8", "#EFF6FF", "#BFDBFE"),
-    "数据集": ("#6D28D9", "#F5F3FF", "#DDD6FE"),
-    "Space": ("#0D9488", "#F0FDFA", "#99F6E4"),
-    "已缓存": ("#047857", "#ECFDF5", "#A7F3D0"),
-    "未缓存": ("#475569", "#F1F5F9", "#E2E8F0"),
-    "受限": ("#B45309", "#FFFBEB", "#FDE68A"),
-    "私有": ("#B91C1C", "#FEF2F2", "#FECACA"),
+    "模型": "blue",
+    "数据集": "violet",
+    "Space": "teal",
+    "已缓存": "green",
+    "未缓存": "slate",
+    "受限": "amber",
+    "私有": "red",
     # process ownership markers
-    "系统": ("#B45309", "#FFFBEB", "#FDE68A"),
-    "用户": ("#475569", "#F1F5F9", "#E2E8F0"),
-    "用户级": ("#475569", "#F1F5F9", "#E2E8F0"),
-    "系统级": ("#B45309", "#FFFBEB", "#FDE68A"),
+    "系统": "amber",
+    "用户": "slate",
+    "用户级": "slate",
+    "系统级": "amber",
 }
+
+
+def pill_tone(text: str) -> str:
+    """Resolve a status label (in either UI language) to its tone name."""
+    if text in PILL_TONES:
+        return PILL_TONES[text]
+    for source, tone_name in PILL_TONES.items():
+        if translate(source) == text:
+            return tone_name
+    return "slate"
+
+
+def pill_style(text: str) -> tuple[str, str, str]:
+    return theme.tone(pill_tone(text))
+
+
+def _resolve_color(value: str) -> str:
+    """Resolve a palette token name; literal colour strings pass through."""
+    if value in theme.PALETTES[theme.THEME_LIGHT] or value in theme.PALETTES[theme.THEME_DARK]:
+        return theme.color(value)
+    return value
 
 
 def process_status_text(raw: str | None) -> str:
@@ -119,15 +154,15 @@ def format_idle_duration(seconds: float | None) -> str:
         return "—"
     total = max(0, int(seconds))
     if total < 60:
-        return f"{total} 秒"
+        return translate(f"{total} 秒")
     minutes, secs = divmod(total, 60)
     if minutes < 60:
-        return f"{minutes} 分 {secs:02d} 秒"
+        return translate(f"{minutes} 分 {secs:02d} 秒")
     hours, mins = divmod(minutes, 60)
     if hours < 24:
-        return f"{hours} 小时 {mins:02d} 分"
+        return translate(f"{hours} 小时 {mins:02d} 分")
     days, hrs = divmod(hours, 24)
-    return f"{days} 天 {hrs:02d} 小时"
+    return translate(f"{days} 天 {hrs:02d} 小时")
 
 
 def make_item(
@@ -156,7 +191,7 @@ def search_icon() -> QIcon:
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    pen = QPen(QColor(TEXT_MUTED), 3.2)
+    pen = QPen(QColor(theme.TEXT_MUTED), 3.2)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     painter.setPen(pen)
     painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -173,8 +208,8 @@ def draw_brand_mark(painter: QPainter, size: float, x: float = 0.0, y: float = 0
     painter.translate(x, y)
     rect = QRectF(0, 0, size, size)
     gradient = QLinearGradient(0, 0, size, size)
-    gradient.setColorAt(0.0, QColor("#3B82F6"))
-    gradient.setColorAt(1.0, QColor("#7C3AED"))
+    gradient.setColorAt(0.0, QColor(theme.ACCENT_GRADIENT_START))
+    gradient.setColorAt(1.0, QColor(theme.ACCENT_GRADIENT_END))
     radius = size * 0.28
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(gradient)
@@ -277,43 +312,303 @@ class ToggleSwitch(QAbstractButton):
         track = QRectF(1.0, (self.height() - 22.0) / 2.0, 40.0, 22.0)
         t = max(0.0, min(1.0, self._offset))
 
-        off = QColor("#CBD5E1")
-        on = QColor(ACCENT)
+        off = QColor(theme.TOGGLE_OFF)
+        on = QColor(theme.ACCENT)
         track_color = QColor(
             round(off.red() + (on.red() - off.red()) * t),
             round(off.green() + (on.green() - off.green()) * t),
             round(off.blue() + (on.blue() - off.blue()) * t),
         )
         if not self.isEnabled():
-            track_color = QColor("#E2E8F0")
+            track_color = QColor(theme.TOGGLE_OFF_DISABLED)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(track_color)
         painter.drawRoundedRect(track, 11.0, 11.0)
 
         knob_x = track.left() + 3.0 + (track.width() - 22.0) * t
-        painter.setPen(QPen(QColor(15, 23, 42, 30), 1.0))
-        painter.setBrush(QColor("#FFFFFF"))
+        painter.setPen(QPen(QColor(theme.TOGGLE_KNOB_BORDER), 1.0))
+        painter.setBrush(QColor(theme.TOGGLE_KNOB))
         painter.drawEllipse(QRectF(knob_x, track.top() + 3.0, 16.0, 16.0))
 
         if self._focus_visible:
-            painter.setPen(QPen(QColor(37, 99, 235, 110), 1.5))
+            painter.setPen(QPen(QColor(theme.TOGGLE_FOCUS), 1.5))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(track.adjusted(-2.5, -2.5, 2.5, 2.5), 13.5, 13.5)
 
-        painter.setPen(QColor(TEXT if self.isEnabled() else TEXT_MUTED))
+        painter.setPen(QColor(theme.TEXT if self.isEnabled() else theme.TEXT_MUTED))
         painter.setFont(self.font())
         text_rect = QRectF(track.right() + 10.0, 0.0, self.width() - track.right() - 10.0, self.height())
         painter.drawText(text_rect, ALIGN_LEFT, self.text())
         painter.end()
 
 
+class _ComboItemDelegate(QStyledItemDelegate):
+    """Rounded popup rows with a subtle hover wash and a check for the current item."""
+
+    ROW_HEIGHT = 32
+    LEFT_PAD = 12
+    RIGHT_PAD = 34
+
+    def sizeHint(self, option, index) -> QSize:
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        width = self.LEFT_PAD + self.RIGHT_PAD + option.fontMetrics.horizontalAdvance(text)
+        return QSize(width, self.ROW_HEIGHT)
+
+    def paint(self, painter, option, index) -> None:
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = str(opt.text or "")
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        row = QRectF(opt.rect).adjusted(3.0, 1.0, -3.0, -1.0)
+        if selected:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.ACCENT_SOFT))
+            painter.drawRoundedRect(row, 7.0, 7.0)
+        elif hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.SURFACE_HOVER))
+            painter.drawRoundedRect(row, 7.0, 7.0)
+
+        fg = QColor(theme.ACCENT_HOVER if selected else theme.TEXT_BODY)
+        painter.setPen(fg)
+        painter.setFont(opt.font)
+        text_rect = QRectF(
+            opt.rect.x() + self.LEFT_PAD,
+            opt.rect.y(),
+            opt.rect.width() - self.LEFT_PAD - self.RIGHT_PAD,
+            opt.rect.height(),
+        )
+        elided = opt.fontMetrics.elidedText(
+            text, Qt.TextElideMode.ElideRight, int(text_rect.width())
+        )
+        painter.drawText(text_rect, ALIGN_LEFT, elided)
+
+        if selected:
+            cx = opt.rect.right() - 15.0
+            cy = opt.rect.center().y() + 0.5
+            pen = QPen(QColor(theme.ACCENT), 1.9)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            check = QPainterPath()
+            check.moveTo(cx - 4.5, cy)
+            check.lineTo(cx - 1.2, cy + 3.2)
+            check.lineTo(cx + 4.6, cy - 3.4)
+            painter.drawPath(check)
+        painter.restore()
+
+
+class _ComboPopupView(QListView):
+    """List view hosted by the combo popup; rows are painted by _ComboItemDelegate."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setMouseTracking(True)
+        self.setUniformItemSizes(True)
+        self.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSelectionMode(QListView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QListView.EditTrigger.NoEditTriggers)
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setItemDelegate(_ComboItemDelegate(self))
+
+
 class StyledComboBox(QComboBox):
-    """QComboBox with a crisp painted chevron (native arrow is hidden via QSS)."""
+    """QComboBox with a crisp chevron and a rounded, elevated popup card."""
+
+    POPUP_GAP = 4
+    POPUP_SHADOW = 14
+    POPUP_MAX_WIDTH = 560
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMaxVisibleItems(14)
+        self.setView(_ComboPopupView(self))
+        self.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.setMinimumContentsLength(4)
+        self._hovered = False
+        self._popup_open = False
+        view = self.view()
+        bar = view.verticalScrollBar()
+        bar.valueChanged.connect(self._schedule_popup_sync)
+        bar.rangeChanged.connect(self._schedule_popup_sync)
+
+    # ---- popup container setup
+    def _popup_container(self):
+        view = self.view()
+        container = view.window()
+        if container is None or container is view:
+            return None
+        return container
+
+    def _shadow_color(self) -> QColor:
+        return (
+            QColor(0, 0, 0, 120)
+            if theme.current_theme() == theme.THEME_DARK
+            else QColor(15, 23, 42, 42)
+        )
+
+    def _prepare_popup(self) -> None:
+        container = self._popup_container()
+        if container is None:
+            return
+        if not container.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground):
+            container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            container.setWindowFlags(
+                Qt.WindowType.Popup
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.NoDropShadowWindowHint
+            )
+            container.setObjectName("comboPopup")
+            container.setStyleSheet(
+                "QFrame#comboPopup { background: transparent; border: none; }"
+            )
+            view = self.view()
+            # Qt's combo container layout adds fixed 7px shadow spacers and
+            # arrow scroller widgets around the list view.  Replace those
+            # layout items with just our view so the rounded card fits exactly
+            # and the popup uses the slim scrollbar instead of arrow scrollers.
+            layout = container.layout()
+            m = self.POPUP_SHADOW
+            if layout is not None:
+                while layout.count():
+                    layout.takeAt(0)
+                layout.addWidget(view)
+                layout.setContentsMargins(m, m, m, m)
+                layout.setSpacing(0)
+            for child in container.findChildren(
+                QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly
+            ):
+                if child is not view and type(child) is QWidget:
+                    child.hide()
+                    child.installEventFilter(self)
+            effect = QGraphicsDropShadowEffect(view)
+            effect.setBlurRadius(22)
+            effect.setOffset(0, 5)
+            effect.setColor(self._shadow_color())
+            view.setGraphicsEffect(effect)
+            container.installEventFilter(self)
+
+    def _schedule_popup_sync(self, *_args) -> None:
+        if self._popup_open:
+            QTimer.singleShot(0, self._sync_popup_style)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self._popup_container() and event.type() in (
+            QEvent.Type.Resize, QEvent.Type.Show,
+        ):
+            self._schedule_popup_sync()
+        elif (
+            isinstance(watched, QWidget)
+            and type(watched) is QWidget
+            and watched.parent() is self._popup_container()
+            and event.type() == QEvent.Type.Show
+        ):
+            # Keep Qt's arrow scroller widgets hidden even when its private
+            # container tries to show them during scrolling.
+            watched.hide()
+            return True
+        return super().eventFilter(watched, event)
+
+    def _sync_popup_style(self) -> None:
+        container = self._popup_container()
+        if container is None or not container.isVisible():
+            return
+        view = self.view()
+        # Qt's combo popup replaces the scrollbar with square arrow scrollers.
+        # Keep our slim rounded scrollbar and hide those scroller widgets.
+        for child in container.findChildren(
+            QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly
+        ):
+            if child is not view and type(child) is QWidget and child.isVisible():
+                child.hide()
+        if view.verticalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAsNeeded:
+            view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        if view.horizontalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
+            view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        effect = view.graphicsEffect()
+        if isinstance(effect, QGraphicsDropShadowEffect):
+            effect.setColor(self._shadow_color())
+
+    def _position_popup(self) -> None:
+        container = self._popup_container()
+        if container is None:
+            return
+        view = self.view()
+        m = self.POPUP_SHADOW
+        view.setContentsMargins(0, 0, 0, 0)
+        hint = view.sizeHintForColumn(0) + 16
+        width = min(max(max(self.width(), hint), 110), self.POPUP_MAX_WIDTH)
+        row_h = _ComboItemDelegate.ROW_HEIGHT
+        visible_rows = min(max(self.count(), 1), self.maxVisibleItems())
+        height = visible_rows * row_h + 8
+        screen = self.screen()
+        area = screen.availableGeometry() if screen is not None else None
+        if area is not None:
+            width = min(width, max(110, area.width() - 24))
+            height = min(height, max(row_h + 8, area.height() - 24))
+        container.setFixedSize(width + m * 2, height + m * 2)
+        layout = container.layout()
+        if layout is not None:
+            layout.setContentsMargins(m, m, m, m)
+            layout.setSpacing(0)
+            layout.activate()
+        card_top_left = self.mapToGlobal(QPoint(0, self.height() + self.POPUP_GAP))
+        x = card_top_left.x() - m
+        y = card_top_left.y() - m
+        if area is not None:
+            if card_top_left.y() + height > area.bottom() + 1:
+                above_y = self.mapToGlobal(QPoint(0, -self.POPUP_GAP)).y()
+                if above_y - height >= area.top():
+                    y = above_y - height - m
+            y = max(area.top() - m, min(y, area.bottom() + 1 - height - m))
+            x = max(area.left() - m, min(x, area.right() + 1 - width - m))
+        container.move(x, y)
+        # Qt scrolls to the current item before we resize the card to its
+        # final row count; repeat after layout so the selection is visible.
+        current = view.currentIndex()
+        if current.isValid():
+            view.scrollTo(current, QAbstractItemView.ScrollHint.PositionAtCenter)
+
+    def showPopup(self) -> None:
+        if not self.isEnabled() or self.count() == 0:
+            return
+        self._prepare_popup()
+        self._popup_open = True
+        super().showPopup()
+        self._position_popup()
+        self._sync_popup_style()
+        self._schedule_popup_sync()
+        self.update()
+
+    def hidePopup(self) -> None:
+        self._popup_open = False
+        self.update()
+        super().hidePopup()
+
+    # ---- combo box surface
+    def current_source_text(self) -> str:
+        """Original (source-language) text of the current item."""
+        from .i18n import combo_source_text
+        return combo_source_text(self)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:
         painter = QStylePainter(self)
@@ -323,9 +618,22 @@ class StyledComboBox(QComboBox):
         painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        cx = self.rect().right() - 16.0
+        cx = self.rect().right() - 17.0
         cy = self.rect().center().y() + 0.5
-        pen = QPen(QColor(TEXT_SECONDARY), 1.7)
+        if self.isEnabled() and (self._hovered or self._popup_open or self.hasFocus()):
+            chip = QRectF(cx - 11.0, cy - 11.0, 22.0, 22.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.ACCENT_SOFT if (self._popup_open or self.hasFocus()) else theme.SURFACE_HOVER))
+            painter.drawRoundedRect(chip, 7.0, 7.0)
+        if not self.isEnabled():
+            arrow = theme.TEXT_MUTED
+        elif self._popup_open or self.hasFocus():
+            arrow = theme.ACCENT
+        elif self._hovered:
+            arrow = theme.TEXT
+        else:
+            arrow = theme.TEXT_SECONDARY
+        pen = QPen(QColor(arrow), 1.8)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
@@ -343,7 +651,7 @@ class MetricCard(QFrame):
         self,
         title: str,
         value: str = "—",
-        accent: str = ACCENT,
+        accent: str = "ACCENT",
         unit: str = "",
         caption: str = "",
         parent: QWidget | None = None,
@@ -351,6 +659,7 @@ class MetricCard(QFrame):
         super().__init__(parent)
         self.setObjectName("metricCard")
         self.setMinimumHeight(104)
+        self._accent = accent
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 14, 18, 13)
         layout.setSpacing(4)
@@ -359,7 +668,8 @@ class MetricCard(QFrame):
         top.setSpacing(8)
         dot = QLabel()
         dot.setFixedSize(8, 8)
-        dot.setStyleSheet(f"background: {accent}; border-radius: 4px;")
+        self._dot = dot
+        self.apply_app_theme()
         self.title = QLabel(title)
         self.title.setObjectName("metricTitle")
         top.addWidget(dot)
@@ -385,6 +695,12 @@ class MetricCard(QFrame):
         layout.addWidget(self.caption)
         layout.addStretch(1)
 
+    def apply_app_theme(self) -> None:
+        if hasattr(self, "_dot"):
+            self._dot.setStyleSheet(
+                f"background: {_resolve_color(self._accent)}; border-radius: 4px;"
+            )
+
     def set_value(self, value: str, unit: str | None = None) -> None:
         self.value.setText(str(value))
         if unit is not None:
@@ -397,12 +713,14 @@ class LegendChip(QFrame):
     def __init__(self, name: str, color: str, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("legendChip")
+        self._color = color
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 4, 11, 4)
         layout.setSpacing(6)
         dot = QLabel()
         dot.setFixedSize(8, 8)
-        dot.setStyleSheet(f"background: {color}; border-radius: 4px;")
+        self._dot = dot
+        self.apply_app_theme()
         self.name_label = QLabel(name)
         self.name_label.setObjectName("legendName")
         self.value_label = QLabel("—")
@@ -410,6 +728,12 @@ class LegendChip(QFrame):
         layout.addWidget(dot)
         layout.addWidget(self.name_label)
         layout.addWidget(self.value_label)
+
+    def apply_app_theme(self) -> None:
+        if hasattr(self, "_dot"):
+            self._dot.setStyleSheet(
+                f"background: {_resolve_color(self._color)}; border-radius: 4px;"
+            )
 
     def set_value(self, text: str, tooltip: str = "") -> None:
         self.value_label.setText(text)
@@ -421,9 +745,9 @@ class EmptyOverlay(QLabel):
 
     def __init__(self, viewport: QWidget, text: str):
         super().__init__(text, viewport)
+        self.setObjectName("emptyOverlay")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setWordWrap(True)
-        self.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; background: transparent;")
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         viewport.installEventFilter(self)
         self.hide()
@@ -491,7 +815,7 @@ class PillDelegate(QStyledItemDelegate):
         style = widget.style() if widget is not None else QApplication.style()
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
 
-        fg, bg, border = PILL_STYLES.get(text, ("#475569", "#F1F5F9", "#E2E8F0"))
+        fg, bg, border = pill_style(text)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         metrics = opt.fontMetrics
@@ -528,7 +852,7 @@ class DotDelegate(QStyledItemDelegate):
         style = widget.style() if widget is not None else QApplication.style()
         style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
 
-        color = QColor(str(index.data(DOT_COLOR_ROLE) or TEXT_MUTED))
+        color = QColor(str(index.data(DOT_COLOR_ROLE) or theme.TEXT_MUTED))
         selected = bool(opt.state & QStyle.StateFlag.State_Selected)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -537,7 +861,7 @@ class DotDelegate(QStyledItemDelegate):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
         painter.drawEllipse(QPointF(x + 4.0, cy), 4.0, 4.0)
-        painter.setPen(QColor(ACCENT_HOVER if selected else TEXT))
+        painter.setPen(QColor(theme.ACCENT_HOVER if selected else theme.TEXT))
         painter.setFont(opt.font)
         text_rect = QRectF(x + 16.0, opt.rect.y(), opt.rect.width() - 28.0, opt.rect.height())
         elided = opt.fontMetrics.elidedText(text, Qt.TextElideMode.ElideRight, int(text_rect.width()))
@@ -564,7 +888,7 @@ class LogoDelegate(QStyledItemDelegate):
         key = str(index.data(LOGO_KEY_ROLE) or "") or (logo_key_for_category(category) or "")
         if not category and not key:
             painter.save()
-            painter.setPen(QColor(TEXT_MUTED))
+            painter.setPen(QColor(theme.TEXT_MUTED))
             painter.drawText(opt.rect, ALIGN_CENTER, "—")
             painter.restore()
             return
@@ -584,7 +908,7 @@ class LogoDelegate(QStyledItemDelegate):
             painter.drawPixmap(target.toRect(), pixmap)
         else:
             label = category or key
-            color = QColor(category_color(label))
+            color = QColor(theme.category_color(label))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
             painter.drawRoundedRect(target, 5.0, 5.0)
@@ -594,6 +918,6 @@ class LogoDelegate(QStyledItemDelegate):
             font.setBold(True)
             font.setPixelSize(10)
             painter.setFont(font)
-            painter.setPen(QColor("#FFFFFF"))
+            painter.setPen(QColor(theme.AVATAR_TEXT))
             painter.drawText(target, int(Qt.AlignmentFlag.AlignCenter), initials)
         painter.restore()

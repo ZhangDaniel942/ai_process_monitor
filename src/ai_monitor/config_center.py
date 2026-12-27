@@ -1403,7 +1403,7 @@ def analyze_workspace(entries: Iterable[ConfigEntry]) -> dict[str, ConfigAnalysi
             continue
         for entry in group:
             others = [e.name for e in group if e.path != entry.path]
-            msg = "与以下配置内容完全相同（重复配置）：" + "、".join(others[:4])
+            msg = f"与以下配置内容完全相同（重复配置）：{'、'.join(others[:4])}"
             analyses[entry.path].duplicates.append(msg)
             analyses[entry.path].issues.append(ConfigIssue("warn", "重复配置", msg))
 
@@ -1831,12 +1831,14 @@ def restore_version(
             target, content, password=password, native=native, mode=version_mode
         )
         if not ok:
-            return False, f"恢复失败：{message}"
+            from .i18n import translate as _tr
+            return False, _tr("恢复失败：{0}").format(_tr(message))
     else:
         try:
             write_file_atomic(target, content, mode=version_mode)
         except OSError as exc:
-            return False, f"恢复失败：{exc}"
+            from .i18n import translate as _tr
+            return False, _tr("恢复失败：{0}").format(exc)
     store.add_event(path, "恢复版本", "配置中心", f"恢复自 {version.time_text() if version else version_id}")
     return True, "已恢复历史版本"
 
@@ -1871,5 +1873,5 @@ def infer_change_source(path: str) -> str:
             if name and name not in names:
                 names.append(name)
     if names:
-        return "外部修改：" + "、".join(names[:2])
+        return f"外部修改：{'、'.join(names[:2])}"
     return "外部修改"

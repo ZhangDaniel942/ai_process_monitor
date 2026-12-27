@@ -16,14 +16,14 @@ from PySide6.QtWidgets import (
     QScrollArea, QSplitter, QTableWidget, QVBoxLayout, QWidget,
 )
 
-from . import platform_support
+from . import platform_support, theme
+from .i18n import (
+    combo_source_text, join_clauses, join_list, translate as tr,
+)
 from .menubar import create_settings
 from .port_monitor import (
     PortEntry, PortSnapshot, collect_ports, empty_snapshot, group_by_process,
     lookup_port,
-)
-from .theme import (
-    AMBER, BLUE, GREEN, SLATE, TEXT_MUTED, TEXT_SECONDARY, VIOLET, mono_font,
 )
 from .widgets import (
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, SORT_ROLE, EmptyOverlay, MetricCard,
@@ -47,14 +47,16 @@ PROTOCOL_TCP = "TCP"
 PROTOCOL_UDP = "UDP"
 
 PROTOCOL_COLORS = {
-    PROTOCOL_TCP: BLUE,
-    PROTOCOL_UDP: VIOLET,
+    PROTOCOL_TCP: "BLUE",
+    PROTOCOL_UDP: "VIOLET",
 }
 
 
-def _badge(text: str, fg: str = SLATE) -> str:
+def _badge(text: str, fg_token: str = "SLATE") -> str:
+    fg = theme.color(fg_token)
     return (
-        f"<span style='color:{fg};background:#F8FAFC;border:1px solid #E2E8F0;"
+        f"<span style='color:{fg};background:{theme.SURFACE_ALT};"
+        f"border:1px solid {theme.BORDER};"
         "border-radius:9px;padding:2px 8px;font-size:11px;font-weight:600;'>"
         f"{html.escape(text)}</span>"
     )
@@ -71,6 +73,11 @@ def _short_started(value: str) -> str:
     if len(text) >= 19 and text[4] == "-" and text[7] == "-":
         return text[5:]
     return text or "—"
+
+
+def _protocol_tooltip(protocol: str, state: str) -> str:
+    state_text = tr(state) if state else tr("本地绑定")
+    return f"{protocol} · {state_text}"
 
 
 class _PortScanSignals(QObject):
@@ -98,6 +105,8 @@ class PortMonitorWidget(QWidget):
 
     processDetailRequested = Signal(int)
     locateProcessRequested = Signal(int)
+    autoRefreshChanged = Signal(bool)
+    intervalChanged = Signal(int)
 
     def __init__(
         self,
@@ -141,19 +150,19 @@ class PortMonitorWidget(QWidget):
         cards = QHBoxLayout()
         cards.setSpacing(12)
         self.card_rows = MetricCard(
-            "监听端口", accent=BLUE, unit="项",
+            "监听端口", accent="BLUE", unit="项",
             caption="TCP LISTEN + UDP 本地绑定",
         )
         self.card_processes = MetricCard(
-            "关联进程", accent=VIOLET, unit="个",
+            "关联进程", accent="VIOLET", unit="个",
             caption="当前端口对应的进程数",
         )
         self.card_tcp = MetricCard(
-            "TCP", accent=GREEN, unit="项",
+            "TCP", accent="GREEN", unit="项",
             caption="TCP 监听套接字",
         )
         self.card_udp = MetricCard(
-            "UDP", accent=AMBER, unit="项",
+            "UDP", accent="AMBER", unit="项",
             caption="UDP 本地套接字（可能包含已连接端口）",
         )
         for card in (self.card_rows, self.card_processes, self.card_tcp, self.card_udp):
@@ -324,10 +333,7 @@ class PortMonitorWidget(QWidget):
         self.identity_avatar = QLabel("?")
         self.identity_avatar.setFixedSize(38, 38)
         self.identity_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.identity_avatar.setStyleSheet(
-            "background: #EFF6FF; color: #1D4ED8; border: 1px solid #DBEAFE;"
-            "border-radius: 11px; font-size: 16px; font-weight: 700;"
-        )
+        self._muted_value_labels = []
         identity.addWidget(self.identity_avatar, 0, Qt.AlignmentFlag.AlignTop)
 
         identity_text = QVBoxLayout()
@@ -368,7 +374,9 @@ class PortMonitorWidget(QWidget):
             value.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse
             )
-            if value_style:
+            if value_style == "mono-muted":
+                self._muted_value_labels.append(value)
+            elif value_style:
                 value.setStyleSheet(value_style)
             endpoint_grid.addWidget(cap, row * 2, column)
             endpoint_grid.addWidget(value, row * 2 + 1, column)
@@ -380,12 +388,10 @@ class PortMonitorWidget(QWidget):
         )
         self.endpoint_protocol = add_endpoint(1, 0, "协议", "协议")
         self.endpoint_address = add_endpoint(
-            0, 1, "本地地址", "本地地址",
-            "font-family: Menlo; font-size: 11px; color: #475569;",
+            0, 1, "本地地址", "本地地址", "mono-muted",
         )
         self.endpoint_started = add_endpoint(
-            1, 1, "启动时间", "启动时间",
-            "font-family: Menlo; font-size: 11px; color: #475569;",
+            1, 1, "启动时间", "启动时间", "mono-muted",
         )
         endpoint_grid.setColumnStretch(0, 1)
         endpoint_grid.setColumnStretch(1, 1)
@@ -407,12 +413,8 @@ class PortMonitorWidget(QWidget):
         self.path_box = QLineEdit()
         self.path_box.setReadOnly(True)
         self.path_box.setObjectName("valueBox")
-        self.path_box.setFont(mono_font(11))
+        self.path_box.setFont(theme.mono_font(11))
         self.path_box.setCursorPosition(0)
-        self.path_box.setStyleSheet(
-            "background: #F8FAFC; border: 1px solid #E8EDF5;"
-            "border-radius: 8px; padding: 7px 9px;"
-        )
         self.meta_labels["可执行文件"] = self.path_box
         right_layout.addWidget(self.path_box)
 
@@ -421,7 +423,7 @@ class PortMonitorWidget(QWidget):
         right_layout.addWidget(command_title)
         self.command_box = QPlainTextEdit("—")
         self.command_box.setReadOnly(True)
-        self.command_box.setFont(mono_font(11))
+        self.command_box.setFont(theme.mono_font(11))
         self.command_box.setFixedHeight(62)
         self.command_box.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         right_layout.addWidget(self.command_box)
@@ -458,10 +460,6 @@ class PortMonitorWidget(QWidget):
         ports_title.setObjectName("sectionLabel")
         ports_head.addWidget(ports_title)
         self.ports_count = QLabel("0")
-        self.ports_count.setStyleSheet(
-            "background: #EFF6FF; color: #1D4ED8; border: 1px solid #DBEAFE;"
-            "border-radius: 9px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
-        )
         ports_head.addWidget(self.ports_count)
         ports_head.addStretch(1)
         ports_hint = QLabel("双击定位")
@@ -510,6 +508,33 @@ class PortMonitorWidget(QWidget):
         splitter.setSizes([1040, 460])
         configure_splitter(splitter)
         layout.addWidget(splitter, 1)
+        self.apply_app_theme()
+
+    def apply_app_theme(self) -> None:
+        self.identity_avatar.setStyleSheet(
+            f"background: {theme.ACCENT_SOFT}; color: {theme.ACCENT_HOVER};"
+            f"border: 1px solid {theme.ACCENT_SOFT_BORDER};"
+            "border-radius: 11px; font-size: 16px; font-weight: 700;"
+        )
+        muted_style = (
+            f"font-family: Menlo; font-size: 11px; color: {theme.TEXT_SOFT};"
+        )
+        for label in getattr(self, "_muted_value_labels", []):
+            label.setStyleSheet(muted_style)
+        self.path_box.setStyleSheet(
+            f"background: {theme.SURFACE_ALT}; border: 1px solid {theme.BORDER_CARD};"
+            "border-radius: 8px; padding: 7px 9px;"
+        )
+        fg, bg, border = theme.tone("blue")
+        self.ports_count.setStyleSheet(
+            f"background: {bg}; color: {fg}; border: 1px solid {border};"
+            "border-radius: 9px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
+        )
+        if hasattr(self, "table") and self._entries:
+            self._rebuild_table(preferred_key=self._selected_key)
+        if getattr(self, "_snapshot", None) is not None:
+            self._update_scan_note(self._snapshot)
+            self._update_reverse_note()
 
     # ---------------------------------------------------------------- prefs
     def _load_preferences(self) -> None:
@@ -529,6 +554,22 @@ class PortMonitorWidget(QWidget):
         self.interval_combo.blockSignals(False)
         self._interval_ms = int(self.interval_combo.currentData() or DEFAULT_INTERVAL_MS)
         self.interval_combo.setEnabled(self.auto_toggle.isChecked())
+
+    def set_auto_refresh(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self.auto_toggle.isChecked() != enabled:
+            self.auto_toggle.setChecked(enabled)
+        else:
+            self.interval_combo.setEnabled(enabled)
+            if not enabled:
+                self._timer.stop()
+            elif self._is_active():
+                self._timer.start(self._interval_ms)
+
+    def set_interval_ms(self, ms: int) -> None:
+        index = self.interval_combo.findData(int(ms))
+        if index >= 0 and index != self.interval_combo.currentIndex():
+            self.interval_combo.setCurrentIndex(index)
 
     def _is_active(self) -> bool:
         return bool(self.isVisible() and not self.window().isMinimized())
@@ -568,6 +609,7 @@ class PortMonitorWidget(QWidget):
                     self.refresh_ports(manual=False)
         else:
             self._timer.stop()
+        self.autoRefreshChanged.emit(bool(checked))
 
     def _on_interval_changed(self, *_args) -> None:
         self._interval_ms = int(self.interval_combo.currentData() or DEFAULT_INTERVAL_MS)
@@ -575,6 +617,7 @@ class PortMonitorWidget(QWidget):
         self._settings.sync()
         if self.auto_toggle.isChecked() and self._is_active():
             self._timer.start(self._interval_ms)
+        self.intervalChanged.emit(self._interval_ms)
 
     def _maybe_initial_refresh(self) -> None:
         if not self._is_active() or self._in_flight:
@@ -631,11 +674,12 @@ class PortMonitorWidget(QWidget):
         self.card_processes.set_value(str(snapshot.process_count))
         self.card_tcp.set_value(str(snapshot.tcp_count))
         self.card_udp.set_value(str(snapshot.udp_count))
-        self._base_summary = (
-            f"共 {snapshot.row_count} 项 · {snapshot.process_count} 个进程 · "
-            f"TCP {snapshot.tcp_count} / UDP {snapshot.udp_count} · "
-            f"{snapshot.source} · {snapshot.elapsed_ms} ms · "
-            f"{self._time_text(snapshot.scanned_at)} 更新"
+        self._base_summary = tr(
+            "共 {0} 项 · {1} 个进程 · TCP {2} / UDP {3} · {4} · {5} ms · {6} 更新"
+        ).format(
+            snapshot.row_count, snapshot.process_count,
+            snapshot.tcp_count, snapshot.udp_count, snapshot.source,
+            snapshot.elapsed_ms, self._time_text(snapshot.scanned_at),
         )
         self._rebuild_table(preferred_key=selected)
         self._update_scan_note(snapshot)
@@ -649,20 +693,28 @@ class PortMonitorWidget(QWidget):
         except (OverflowError, OSError, ValueError):
             return "--:--:--"
 
+    def apply_language(self) -> None:
+        """Re-render data-driven texts in the newly selected language."""
+        if self._snapshot is not None:
+            self.apply_snapshot(self._snapshot)
+        else:
+            self._update_reverse_note()
+
     def _update_scan_note(self, snapshot: PortSnapshot) -> None:
         notes = [note for note in snapshot.notes if note]
         if notes:
-            self.scan_note.setText("提示：" + "；".join(notes[:3]))
+            joined = join_clauses([tr(note) for note in notes[:3]])
+            self.scan_note.setText(tr("提示：{0}").format(joined))
             self.scan_note.show()
             self.scan_note.setStyleSheet(
-                f"color: {AMBER}; font-size: 11px;"
+                f"color: {theme.AMBER}; font-size: 11px;"
             )
         else:
             self.scan_note.hide()
 
     # --------------------------------------------------------------- filters
     def _visible_entries(self) -> list[PortEntry]:
-        protocol = self.protocol_filter.currentText()
+        protocol = combo_source_text(self.protocol_filter)
         query = self.search.text().strip().lower()
         entries: list[PortEntry] = []
         for entry in self._entries:
@@ -692,23 +744,27 @@ class PortMonitorWidget(QWidget):
         owners = lookup_port(self._entries, port)
         if not owners:
             self.reverse_note.setText(
-                f"没有发现占用端口 {port} 的进程；若系统进程使用该端口，"
-                "可能因权限限制不可见。"
+                tr(
+                    "没有发现占用端口 {0} 的进程；若系统进程使用该端口，"
+                    "可能因权限限制不可见。"
+                ).format(port)
             )
-            self.reverse_note.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
+            self.reverse_note.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11px;")
             self.reverse_note.show()
             return
         groups = group_by_process(owners)
-        names = "、".join(
-            f"{group.process_name or '未知进程'} (PID {group.pid})"
+        names = join_list(
+            f"{group.process_name or tr('未知进程')} (PID {group.pid})"
             for group in groups[:3]
         )
         if len(groups) > 3:
-            names += f" 等 {len(groups)} 个进程"
+            names += tr(" 等 {0} 个进程").format(len(groups))
         self.reverse_note.setText(
-            f"端口 {port} 被 {names} 占用 · 共 {len(owners)} 个监听项"
+            tr("端口 {0} 被 {1} 占用 · 共 {2} 个监听项").format(
+                port, names, len(owners)
+            )
         )
-        self.reverse_note.setStyleSheet(f"color: {BLUE}; font-size: 11px;")
+        self.reverse_note.setStyleSheet(f"color: {theme.BLUE}; font-size: 11px;")
         self.reverse_note.show()
 
     def _reset_filters(self) -> None:
@@ -751,25 +807,29 @@ class PortMonitorWidget(QWidget):
             if len(visible) == len(self._entries):
                 self.list_note.setText(self._base_summary)
             else:
-                self.list_note.setText(f"当前显示 {len(visible)} 项 · {self._base_summary}")
+                self.list_note.setText(
+                    tr("当前显示 {0} 项 · {1}").format(
+                        len(visible), self._base_summary
+                    )
+                )
 
     def _fill_row(self, row: int, entry: PortEntry) -> None:
         port_item = SortableTableItem(str(entry.port))
         port_item.setData(SORT_ROLE, entry.port)
         port_item.setTextAlignment(ALIGN_RIGHT)
-        port_item.setFont(mono_font(11))
+        port_item.setFont(theme.mono_font(11))
         font = port_item.font()
         font.setBold(True)
         port_item.setFont(font)
 
         protocol_item = make_item(
             entry.protocol, sort_value=entry.protocol, align=ALIGN_CENTER,
-            tooltip=f"{entry.protocol} · {entry.state or '本地绑定'}",
+            tooltip=_protocol_tooltip(entry.protocol, entry.state),
         )
         address_item = make_item(
             entry.address_display, sort_value=entry.address_display,
             align=ALIGN_LEFT, tooltip=entry.address_display,
-            color=TEXT_SECONDARY,
+            color=theme.TEXT_SECONDARY,
         )
         process_item = make_item(
             entry.process_name or "—", sort_value=entry.process_name.lower(),
@@ -781,20 +841,20 @@ class PortMonitorWidget(QWidget):
         process_item.setFont(process_font)
         pid_item = make_item(
             str(entry.pid) if entry.pid else "—", sort_value=entry.pid or 0,
-            align=ALIGN_RIGHT, color=TEXT_SECONDARY,
+            align=ALIGN_RIGHT, color=theme.TEXT_SECONDARY,
         )
         started_item = make_item(
             _short_started(entry.started), sort_value=entry.started or "",
             align=ALIGN_LEFT, tooltip=entry.started or "启动时间不可用",
-            color=TEXT_SECONDARY,
+            color=theme.TEXT_SECONDARY,
         )
         exe_item = make_item(
             entry.exe or "—", sort_value=entry.exe or "",
             align=ALIGN_LEFT, tooltip=entry.exe or "权限不足或进程已退出",
-            color=TEXT_SECONDARY,
+            color=theme.TEXT_SECONDARY,
         )
         for item in (address_item, pid_item, started_item, exe_item):
-            item.setFont(mono_font(11))
+            item.setFont(theme.mono_font(11))
         exe_item.setData(Qt.ItemDataRole.UserRole, entry.key)
         self.table.setItem(row, 0, port_item)
         self.table.setItem(row, 1, protocol_item)
@@ -864,20 +924,22 @@ class PortMonitorWidget(QWidget):
 
     # --------------------------------------------------------------- details
     def _render_detail(self, entry: PortEntry) -> None:
-        name = entry.process_name or "未知进程"
-        self.detail_title.setText(name)
-        self.identity_avatar.setText((name[:1] or "?").upper())
+        raw_name = entry.process_name or tr("未知进程")
+        self.detail_title.setText(raw_name)
+        self.identity_avatar.setText((raw_name[:1] or "?").upper())
         subtitle: list[str] = []
         if entry.pid:
             subtitle.append(f"PID {entry.pid}")
         if entry.username:
             subtitle.append(entry.username)
-        self.detail_subtitle.setText(" · ".join(subtitle) or "进程信息不可用")
+        self.detail_subtitle.setText(
+            " · ".join(subtitle) or tr("进程信息不可用")
+        )
 
         state = entry.state or ("本地绑定" if entry.protocol == "UDP" else "LISTEN")
         self.detail_badges.setText(" ".join((
-            _badge(entry.protocol, PROTOCOL_COLORS.get(entry.protocol, SLATE)),
-            _badge(state),
+            _badge(entry.protocol, PROTOCOL_COLORS.get(entry.protocol, "SLATE")),
+            _badge(tr(state)),
         )))
 
         values = {
@@ -907,13 +969,13 @@ class PortMonitorWidget(QWidget):
             port_cell = make_item(
                 str(item.port), sort_value=item.port, align=ALIGN_RIGHT,
             )
-            port_cell.setFont(mono_font(11))
+            port_cell.setFont(theme.mono_font(11))
             port_cell.setData(Qt.ItemDataRole.UserRole, item.key)
             self.process_ports.setItem(row, 0, port_cell)
             self.process_ports.setItem(
                 row, 1,
                 make_item(item.protocol, align=ALIGN_CENTER,
-                          tooltip=f"{item.protocol} · {item.state or '本地绑定'}"),
+                          tooltip=_protocol_tooltip(item.protocol, item.state)),
             )
             self.process_ports.setItem(
                 row, 2,
@@ -924,9 +986,9 @@ class PortMonitorWidget(QWidget):
 
         notes: list[str] = []
         if not entry.exe:
-            notes.append("可执行文件路径不可用：可能需要更高权限，或进程已退出。")
+            notes.append(tr("可执行文件路径不可用：可能需要更高权限，或进程已退出。"))
         if entry.protocol == "UDP":
-            notes.append("UDP 没有 TCP 的 LISTEN 状态，这里展示本机绑定的 UDP 套接字。")
+            notes.append(tr("UDP 没有 TCP 的 LISTEN 状态，这里展示本机绑定的 UDP 套接字。"))
         if notes:
             self.detail_note.setText(" ".join(notes))
             self.detail_note.show()
@@ -984,7 +1046,7 @@ class PortMonitorWidget(QWidget):
             return
         text = (
             f"{entry.port}/{entry.protocol}  {entry.address_display}  "
-            f"{entry.process_name or '未知进程'}  PID {entry.pid or '—'}\n"
+            f"{entry.process_name or tr('未知进程')}  PID {entry.pid or '—'}\n"
             f"{entry.exe or ''}"
         ).strip()
         QApplication.clipboard().setText(text)

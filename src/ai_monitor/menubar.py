@@ -32,8 +32,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
-from . import platform_support
-from .theme import category_color
+from . import i18n, platform_support, theme
 from .widgets import draw_brand_mark
 
 SETTINGS_ORG = "AIProcessMonitor"
@@ -307,10 +306,12 @@ class MenuBarController(QObject):
             self._hide_notified = True
             try:
                 if self._available:
+                    tray_display = i18n.translate(platform_support.tray_name())
                     self._tray.showMessage(
                         "AI Process Monitor",
-                        f"已驻留{platform_support.tray_name()}，监控仍在后台运行。"
-                        f"点击{platform_support.tray_name()}图标可重新打开主界面。",
+                        i18n.translate(
+                            "已驻留{0}，监控仍在后台运行。点击{1}图标可重新打开主界面。"
+                        ).format(tray_display, tray_display),
                         QSystemTrayIcon.MessageIcon.Information,
                         3000,
                     )
@@ -325,15 +326,20 @@ class MenuBarController(QObject):
         error = getattr(window, "_last_error", None)
 
         interval_ms = int(getattr(window, "_refresh_interval_ms", 2500) or 2500)
-        interval_text = f"{interval_ms / 1000:g} 秒"
+        interval_text = i18n.translate("{0} 秒").format(f"{interval_ms / 1000:g}")
         if error:
             short = error if len(error) <= 64 else error[:61] + "…"
-            status_text = f"采集异常：{short}"
+            status_text = i18n.translate("采集异常：{0}").format(short)
         elif paused:
-            status_text = f"已暂停自动刷新 · 最后刷新 {last_updated}"
+            status_text = i18n.translate(
+                "已暂停自动刷新 · 最后刷新 {0}"
+            ).format(last_updated)
         else:
-            status_text = f"实时监控中（每 {interval_text}） · 最后刷新 {last_updated}"
+            status_text = i18n.translate(
+                "实时监控中（每 {0}） · 最后刷新 {1}"
+            ).format(interval_text, last_updated)
         self._a_status.setText(status_text)
+        self._a_status.setToolTip(status_text)
 
         rows = list(getattr(window, "all_rows", []) or [])
         tools = self._compute_tools(rows)
@@ -341,13 +347,13 @@ class MenuBarController(QObject):
         total_mem = sum(t["memory"] for t in tools)
         total_cpu = sum(t["cpu"] for t in tools)
         if rows:
-            summary_text = (
-                f"AI 进程 {len(ai_rows)} · 工具组 {len(tools)} · "
-                f"内存 {total_mem:,.0f} MB · CPU {total_cpu:.1f}%"
-            )
+            summary_text = i18n.translate(
+                "AI 进程 {0} · 工具组 {1} · 内存 {2} MB · CPU {3}%"
+            ).format(len(ai_rows), len(tools), f"{total_mem:,.0f}", f"{total_cpu:.1f}")
         else:
-            summary_text = "正在采集 AI 进程…"
+            summary_text = i18n.translate("正在采集 AI 进程…")
         self._a_summary.setText(summary_text)
+        self._a_summary.setToolTip(summary_text)
 
         if self._a_pause.isChecked() != paused:
             self._syncing = True
@@ -400,7 +406,7 @@ class MenuBarController(QObject):
 
     def _update_tools(self, tools: list[dict], *, force: bool = False) -> None:
         signature = self._tools_signature_of(tools)
-        if signature == self._tools_signature:
+        if not force and signature == self._tools_signature:
             return
         if not force and self._menu.isVisible():
             # Rebuilding a QMenu while it is open closes/disrupts it; defer.
@@ -416,19 +422,26 @@ class MenuBarController(QObject):
 
     def _rebuild_tools_menu(self, tools: list[dict]) -> None:
         self._tools_menu.clear()
-        self._tools_menu.setTitle(f"AI 工具（{len(tools)}）" if tools else "AI 工具")
+        self._tools_menu.setTitle(
+            i18n.translate("AI 工具（{0}）").format(len(tools))
+            if tools else i18n.translate("AI 工具")
+        )
         if not tools:
-            empty = self._tools_menu.addAction("当前没有检测到 AI 相关进程")
+            empty = self._tools_menu.addAction(
+                i18n.translate("当前没有检测到 AI 相关进程")
+            )
             empty.setEnabled(False)
             return
         for tool in tools:
             name = tool["name"]
-            state = "运行中" if tool["running"] else "后台"
-            text = (
-                f"{name}  ·  {tool['count']} 个进程  ·  CPU {tool['cpu']:.1f}%  ·  "
-                f"{tool['memory']:,.1f} MB  ·  {state}"
+            state = i18n.translate("运行中") if tool["running"] else i18n.translate("后台")
+            text = i18n.translate(
+                "{0}  ·  {1} 个进程  ·  CPU {2}%  ·  {3} MB  ·  {4}"
+            ).format(
+                name, tool["count"], f"{tool['cpu']:.1f}",
+                f"{tool['memory']:,.1f}", state,
             )
-            action = self._tools_menu.addAction(_dot_icon(category_color(name)), text)
+            action = self._tools_menu.addAction(_dot_icon(theme.category_color(name)), text)
             action.triggered.connect(
                 lambda checked=False, tool_name=name: self._activate_tool(tool_name)
             )
@@ -461,10 +474,24 @@ class MenuBarController(QObject):
         else:
             self.show_main()
 
+    def set_stay_on_close(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self._a_stay.isChecked() != enabled:
+            self._a_stay.setChecked(enabled)
+            return
+        self._on_stay_toggled(enabled)
+
     def _on_stay_toggled(self, checked: bool) -> None:
         self._stay_on_close = bool(checked)
         self._settings.setValue(STAY_ON_CLOSE_KEY, self._stay_on_close)
         self._settings.sync()
+        window = getattr(self, "window", None)
+        notify = getattr(window, "_on_stay_on_close_changed", None)
+        if callable(notify):
+            try:
+                notify(self._stay_on_close)
+            except Exception:
+                pass
 
     def _on_menu_about_to_show(self) -> None:
         # Ask for a fresh background sample right as the menu opens so the

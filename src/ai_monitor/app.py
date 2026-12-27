@@ -26,11 +26,14 @@ from .collector import (
     load_system_launch_services, load_system_launch_services_native,
     refresh_process_row_details, terminate_process,
 )
-from . import platform_support
+from . import i18n, platform_support, theme
 from .config_center_ui import ConfigCenterWidget
 from .environment_center_ui import EnvironmentCenterWidget
 from .hf_cache_ui import HFCacheMonitorWidget
-from .port_monitor_ui import PortMonitorWidget
+from .port_monitor_ui import (
+    INTERVAL_OPTIONS as PORT_INTERVAL_OPTIONS,
+    PortMonitorWidget,
+)
 from .dialogs import (
     KillBatchConfirmDialog, KillConfirmDialog, PasswordDialog,
     ProcessDetailDialog,
@@ -38,10 +41,6 @@ from .dialogs import (
 from .menubar import MenuBarController, create_settings
 from .logos import logo_key_for_category
 from .self_profile import get_profiler
-from .theme import (
-    ACCENT_HOVER, AMBER, BLUE, CPU_COLOR, GREEN, MEMORY_COLOR, SLATE, VIOLET,
-    apply_theme, category_color, mono_font,
-)
 from .tracker import LifecycleTracker
 from .widgets import (
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, DOT_COLOR_ROLE, LOGO_KEY_ROLE,
@@ -53,6 +52,7 @@ from .widgets import (
 
 
 REFRESH_INTERVAL_KEY = "monitor/refresh_interval_ms"
+AUTO_REFRESH_KEY = "monitor/auto_refresh"
 DEFAULT_REFRESH_INTERVAL_MS = 2500
 # While hidden to the menu bar / minimized, scan far less often so the app
 # does not keep waking the CPU for a window nobody is looking at.
@@ -188,6 +188,14 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1120, 720)
         self.statusBar().setSizeGripEnabled(False)
         self._settings = create_settings()
+        i18n.load_language_setting(self._settings)
+        app = QApplication.instance()
+        if app is not None:
+            theme_name = theme.normalize_theme(
+                self._settings.value(theme.THEME_KEY, theme.DEFAULT_THEME)
+            )
+            if theme.current_theme() != theme_name or not app.styleSheet():
+                theme.apply_theme(app, theme_name, notify=True)
         self._refresh_interval_ms = self._load_refresh_interval()
         self.tracker = LifecycleTracker()
         self.all_rows = []
@@ -203,7 +211,8 @@ class MainWindow(QMainWindow):
         self._system_services: list[dict] = []
         self._system_note: str = ""
         self._force_quit = False
-        self._paused = False
+        self._paused = not self._load_auto_refresh_preference()
+        self._status_dot_token = "STATUS_OK"
         self._last_updated_at = "--:--:--"
         self._last_error: str | None = None
         self._cleaned_up = False
@@ -241,12 +250,19 @@ class MainWindow(QMainWindow):
         self._build_launch_tab()
         self._build_config_tab()
         self._build_environment_tab()
+        self._build_settings_tab()
         self._build_about_tab()
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
         # Platform system tray (menu bar on macOS), modeled after cc-switch.
         self.menubar = MenuBarController(self)
         self.hide_btn.setVisible(self.menubar.is_tray_available())
+        self._sync_settings_controls()
+
+        # Keep language / theme listeners so live switches update this window
+        # even when triggered elsewhere (settings page, platform menu, tests).
+        i18n.add_language_listener(self._on_language_changed)
+        theme.add_theme_listener(self._on_theme_changed)
 
         # Keyboard shortcuts
         for sequence in ("Meta+R", "Ctrl+R", "F5"):
@@ -301,6 +317,12 @@ class MainWindow(QMainWindow):
         allowed = {ms for _, ms in REFRESH_INTERVAL_OPTIONS}
         return value if value in allowed else DEFAULT_REFRESH_INTERVAL_MS
 
+    def _load_auto_refresh_preference(self) -> bool:
+        raw = self._settings.value(AUTO_REFRESH_KEY, True)
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
     # ------------------------------------------------------------------ layout
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
@@ -339,7 +361,7 @@ class MainWindow(QMainWindow):
         pill_layout.setSpacing(8)
         self.status_dot = QLabel()
         self.status_dot.setFixedSize(8, 8)
-        self.status_dot.setStyleSheet("background: #10B981; border-radius: 4px;")
+        self._set_status_dot("STATUS_OK")
         self.status_label = QLabel("正在初始化…")
         self.status_label.setObjectName("statusText")
         pill_layout.addWidget(self.status_dot)
@@ -355,10 +377,10 @@ class MainWindow(QMainWindow):
 
         cards = QHBoxLayout()
         cards.setSpacing(12)
-        self.card_tools = MetricCard("AI 工具组", accent=BLUE, unit="组", caption="按工具分类汇总")
-        self.card_processes = MetricCard("AI 相关进程", accent=VIOLET, unit="个", caption="含归属 AI 主进程的子进程")
-        self.card_memory = MetricCard("AI 进程总内存", accent=AMBER, unit="MB", caption="各工具进程组内存合计")
-        self.card_cpu = MetricCard("AI 进程组 CPU", accent=GREEN, unit="%", caption="各工具进程组 CPU 合计")
+        self.card_tools = MetricCard("AI 工具组", accent="BLUE", unit="组", caption="按工具分类汇总")
+        self.card_processes = MetricCard("AI 相关进程", accent="VIOLET", unit="个", caption="含归属 AI 主进程的子进程")
+        self.card_memory = MetricCard("AI 进程总内存", accent="AMBER", unit="MB", caption="各工具进程组内存合计")
+        self.card_cpu = MetricCard("AI 进程组 CPU", accent="GREEN", unit="%", caption="各工具进程组 CPU 合计")
         for card in (self.card_tools, self.card_processes, self.card_memory, self.card_cpu):
             cards.addWidget(card, 1)
         layout.addLayout(cards)
@@ -411,8 +433,8 @@ class MainWindow(QMainWindow):
         history_bar.setSpacing(8)
         c_title = QLabel("资源历史趋势")
         c_title.setObjectName("panelTitle")
-        self.cpu_chip = LegendChip("CPU", CPU_COLOR)
-        self.mem_chip = LegendChip("内存", MEMORY_COLOR)
+        self.cpu_chip = LegendChip("CPU", "CPU_COLOR")
+        self.mem_chip = LegendChip("内存", "MEMORY_COLOR")
         scale_hint = QLabel("各指标独立缩放 · 悬停查看具体数值")
         scale_hint.setObjectName("panelHint")
         history_bar.addWidget(c_title)
@@ -468,16 +490,16 @@ class MainWindow(QMainWindow):
         cards = QHBoxLayout()
         cards.setSpacing(12)
         self.card_shown = MetricCard(
-            "当前显示进程", accent=BLUE, unit="个", caption="当前筛选条件下展示的进程数",
+            "当前显示进程", accent="BLUE", unit="个", caption="当前筛选条件下展示的进程数",
         )
         self.card_groups = MetricCard(
-            "AI 工具组", accent=VIOLET, unit="组", caption="按工具分类汇总",
+            "AI 工具组", accent="VIOLET", unit="组", caption="按工具分类汇总",
         )
         self.card_proc_mem = MetricCard(
-            "可见进程内存合计", accent=AMBER, unit="MB", caption="当前显示进程的 RSS 内存合计",
+            "可见进程内存合计", accent="AMBER", unit="MB", caption="当前显示进程的 RSS 内存合计",
         )
         self.card_refresh = MetricCard(
-            "自动刷新", accent=GREEN, caption="双击查看详情 · 右键结束进程",
+            "自动刷新", accent="GREEN", caption="双击查看详情 · 右键结束进程",
         )
         for card in (self.card_shown, self.card_groups, self.card_proc_mem, self.card_refresh):
             cards.addWidget(card, 1)
@@ -645,9 +667,9 @@ class MainWindow(QMainWindow):
         layout.setSpacing(12)
         cards = QHBoxLayout()
         cards.setSpacing(12)
-        self.session_total = MetricCard("累计 Agent 会话", accent=BLUE, unit="个", caption="含运行中与已结束的会话")
-        self.session_active = MetricCard("当前运行会话", accent=GREEN, unit="个", caption="正在实时跟踪的 Agent 会话")
-        self.session_ended = MetricCard("已结束会话", accent=SLATE, unit="个", caption="结束时间取监控首次发现的时刻")
+        self.session_total = MetricCard("累计 Agent 会话", accent="BLUE", unit="个", caption="含运行中与已结束的会话")
+        self.session_active = MetricCard("当前运行会话", accent="GREEN", unit="个", caption="正在实时跟踪的 Agent 会话")
+        self.session_ended = MetricCard("已结束会话", accent="SLATE", unit="个", caption="结束时间取监控首次发现的时刻")
         for card in (self.session_total, self.session_active, self.session_ended):
             cards.addWidget(card, 1)
         layout.addLayout(cards)
@@ -799,6 +821,382 @@ class MainWindow(QMainWindow):
         self.hf_cache = HFCacheMonitorWidget()
         self.tabs.addTab(self.hf_cache, "HuggingFace 缓存")
 
+    def _build_settings_tab(self):
+        tab = QWidget()
+        self.settings_tab = tab
+        outer = QVBoxLayout(tab)
+        outer.setContentsMargins(0, 10, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        panel = QFrame()
+        panel.setObjectName("panel")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(26, 24, 26, 22)
+        layout.setSpacing(14)
+
+        title = QLabel("应用设置")
+        title.setObjectName("dialogTitle")
+        layout.addWidget(title)
+        desc = QLabel("集中调整界面、监控刷新与托盘行为，修改后立即生效并自动保存。")
+        desc.setObjectName("infoText")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        def add_section(heading: str) -> QVBoxLayout:
+            label = QLabel(heading)
+            label.setObjectName("sectionLabel")
+            layout.addWidget(label)
+            card = QFrame()
+            card.setObjectName("infoCard")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(16, 14, 16, 14)
+            card_layout.setSpacing(12)
+            layout.addWidget(card)
+            return card_layout
+
+        def add_row(card_layout: QVBoxLayout, label_text: str,
+                    hint_text: str, control: QWidget) -> None:
+            row = QHBoxLayout()
+            row.setSpacing(16)
+            text_col = QVBoxLayout()
+            text_col.setSpacing(2)
+            label = QLabel(label_text)
+            label.setObjectName("toolbarLabel")
+            text_col.addWidget(label)
+            if hint_text:
+                hint = QLabel(hint_text)
+                hint.setObjectName("mutedNote")
+                hint.setWordWrap(True)
+                text_col.addWidget(hint)
+            row.addLayout(text_col, 1)
+            row.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+            card_layout.addLayout(row)
+
+        interface = add_section("界面")
+        self.settings_language_combo = StyledComboBox()
+        for code, label in i18n.LANGUAGES:
+            self.settings_language_combo.addItem(label, code)
+        self.settings_language_combo.setMinimumWidth(170)
+        self.settings_language_combo.currentIndexChanged.connect(
+            self._on_settings_language_changed
+        )
+        add_row(
+            interface, "语言", "切换界面显示语言，立即生效。",
+            self.settings_language_combo,
+        )
+
+        self.settings_theme_combo = StyledComboBox()
+        self.settings_theme_combo.addItem("浅色", theme.THEME_LIGHT)
+        self.settings_theme_combo.addItem("深色", theme.THEME_DARK)
+        self.settings_theme_combo.setMinimumWidth(170)
+        self.settings_theme_combo.currentIndexChanged.connect(
+            self._on_settings_theme_changed
+        )
+        add_row(
+            interface, "主题", "切换应用配色主题，立即生效。",
+            self.settings_theme_combo,
+        )
+
+        monitoring = add_section("监控")
+        self.settings_refresh_combo = StyledComboBox()
+        for label, ms in REFRESH_INTERVAL_OPTIONS:
+            self.settings_refresh_combo.addItem(label, ms)
+        self.settings_refresh_combo.setMinimumWidth(170)
+        self.settings_refresh_combo.currentIndexChanged.connect(
+            self._on_settings_refresh_interval_changed
+        )
+        add_row(
+            monitoring, "进程刷新间隔",
+            "设置自动刷新间隔，选择后立即生效并自动保存",
+            self.settings_refresh_combo,
+        )
+
+        self.settings_pause_toggle = ToggleSwitch("")
+        self.settings_pause_toggle.setToolTip(
+            "暂停后台定时采集；仍可随时点击「立即刷新」手动刷新。"
+        )
+        self.settings_pause_toggle.toggled.connect(self._on_settings_pause_toggled)
+        add_row(
+            monitoring, "暂停自动刷新",
+            "暂停后台定时采集；仍可随时点击「立即刷新」手动刷新。",
+            self.settings_pause_toggle,
+        )
+
+        tray_name = platform_support.tray_name()
+        stay_hint = (
+            "关闭主窗口后继续在后台监控，可从托盘 / 菜单栏重新打开；关闭后退出应用。"
+        )
+        self.settings_stay_toggle = ToggleSwitch("")
+        self.settings_stay_toggle.setToolTip(stay_hint)
+        self.settings_stay_toggle.toggled.connect(self._on_settings_stay_toggled)
+        add_row(
+            monitoring, f"关闭窗口时驻留{tray_name}", stay_hint,
+            self.settings_stay_toggle,
+        )
+
+        port_section = add_section("端口监控")
+        self.settings_port_auto_toggle = ToggleSwitch("")
+        port_auto_hint = "定时重新读取监听端口；仅在当前页面可见时执行"
+        self.settings_port_auto_toggle.setToolTip(port_auto_hint)
+        self.settings_port_auto_toggle.toggled.connect(
+            self._on_settings_port_auto_toggled
+        )
+        add_row(
+            port_section, "端口自动刷新", port_auto_hint,
+            self.settings_port_auto_toggle,
+        )
+
+        self.settings_port_interval_combo = StyledComboBox()
+        for label, ms in PORT_INTERVAL_OPTIONS:
+            self.settings_port_interval_combo.addItem(label, ms)
+        self.settings_port_interval_combo.setMinimumWidth(170)
+        self.settings_port_interval_combo.currentIndexChanged.connect(
+            self._on_settings_port_interval_changed
+        )
+        add_row(
+            port_section, "端口刷新间隔", "选择自动刷新端口的间隔",
+            self.settings_port_interval_combo,
+        )
+
+        if hasattr(self, "port_monitor"):
+            self.port_monitor.autoRefreshChanged.connect(
+                self._on_port_auto_refresh_changed
+            )
+            self.port_monitor.intervalChanged.connect(
+                self._on_port_interval_changed
+            )
+
+        note = QLabel("设置保存在本机配置中，不会上传。")
+        note.setObjectName("mutedNote")
+        layout.addWidget(note)
+        layout.addStretch(1)
+        scroll.setWidget(panel)
+        scroll.viewport().setAutoFillBackground(False)
+        outer.addWidget(scroll, 1)
+        self.tabs.addTab(tab, "设置")
+
+    # ------------------------------------------------------------ settings
+    @staticmethod
+    def _set_combo_data_silently(combo, value) -> None:
+        if combo is None:
+            return
+        index = combo.findData(value)
+        if index >= 0 and combo.currentIndex() != index:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+
+    def _sync_settings_controls(self) -> None:
+        if not hasattr(self, "settings_language_combo"):
+            return
+        self._set_combo_data_silently(
+            self.settings_language_combo, i18n.current_language()
+        )
+        self._set_combo_data_silently(
+            self.settings_theme_combo, theme.current_theme()
+        )
+        self._set_combo_data_silently(
+            self.settings_refresh_combo, self._refresh_interval_ms
+        )
+        self.settings_pause_toggle.set_checked_silently(bool(self._paused))
+        menubar = getattr(self, "menubar", None)
+        stay_on = (
+            bool(getattr(menubar, "stay_on_close", False))
+            if menubar is not None else False
+        )
+        self.settings_stay_toggle.set_checked_silently(stay_on)
+        port = getattr(self, "port_monitor", None)
+        if port is not None:
+            self.settings_port_auto_toggle.set_checked_silently(
+                bool(port.auto_toggle.isChecked())
+            )
+            self._set_combo_data_silently(
+                self.settings_port_interval_combo,
+                int(getattr(port, "_interval_ms", 0)),
+            )
+
+    def _sync_settings_theme_combo(self) -> None:
+        if hasattr(self, "settings_theme_combo"):
+            self._set_combo_data_silently(
+                self.settings_theme_combo, theme.current_theme()
+            )
+
+    def _sync_settings_language_combo(self) -> None:
+        if hasattr(self, "settings_language_combo"):
+            self._set_combo_data_silently(
+                self.settings_language_combo, i18n.current_language()
+            )
+
+    def _on_settings_language_changed(self, *_args) -> None:
+        code = self.settings_language_combo.currentData()
+        if code is None:
+            return
+        target = i18n.normalize_language(code)
+        if target == i18n.current_language():
+            return
+        i18n.set_language(target)
+        i18n.save_language_setting(self._settings, target)
+
+    def _on_settings_theme_changed(self, *_args) -> None:
+        name = self.settings_theme_combo.currentData()
+        if name is None:
+            return
+        resolved = theme.normalize_theme(name)
+        self._settings.setValue(theme.THEME_KEY, resolved)
+        self._settings.sync()
+        app = QApplication.instance()
+        if app is not None:
+            theme.set_theme(app, resolved)
+
+    def _on_settings_refresh_interval_changed(self, *_args) -> None:
+        ms = self.settings_refresh_combo.currentData()
+        if ms is not None:
+            self._apply_refresh_interval(int(ms))
+
+    def _apply_refresh_interval(self, ms: int) -> None:
+        ms = int(ms)
+        changed = ms != self._refresh_interval_ms
+        if changed:
+            self._refresh_interval_ms = ms
+            self._settings.setValue(REFRESH_INTERVAL_KEY, ms)
+            self._settings.sync()
+        self._set_combo_data_silently(
+            getattr(self, "refresh_interval", None), ms
+        )
+        self._set_combo_data_silently(
+            getattr(self, "settings_refresh_combo", None), ms
+        )
+        if changed:
+            self._update_refresh_timer()
+            self._update_summary_and_status()
+
+    def _on_settings_pause_toggled(self, checked: bool) -> None:
+        self.set_auto_refresh(not bool(checked))
+
+    def _on_settings_stay_toggled(self, checked: bool) -> None:
+        menubar = getattr(self, "menubar", None)
+        if menubar is not None:
+            menubar.set_stay_on_close(bool(checked))
+
+    def _on_stay_on_close_changed(self, enabled: bool) -> None:
+        toggle = getattr(self, "settings_stay_toggle", None)
+        if toggle is not None:
+            toggle.set_checked_silently(bool(enabled))
+
+    def _on_settings_port_auto_toggled(self, checked: bool) -> None:
+        port = getattr(self, "port_monitor", None)
+        if port is not None:
+            port.set_auto_refresh(bool(checked))
+
+    def _on_settings_port_interval_changed(self, *_args) -> None:
+        ms = self.settings_port_interval_combo.currentData()
+        port = getattr(self, "port_monitor", None)
+        if port is not None and ms is not None:
+            port.set_interval_ms(int(ms))
+
+    def _on_port_auto_refresh_changed(self, enabled: bool) -> None:
+        toggle = getattr(self, "settings_port_auto_toggle", None)
+        if toggle is not None:
+            toggle.set_checked_silently(bool(enabled))
+
+    def _on_port_interval_changed(self, ms: int) -> None:
+        self._set_combo_data_silently(
+            getattr(self, "settings_port_interval_combo", None), int(ms)
+        )
+
+    def _set_status_dot(self, token: str) -> None:
+        self._status_dot_token = token
+        dot = getattr(self, "status_dot", None)
+        if dot is not None:
+            dot.setStyleSheet(
+                f"background: {theme.color(token)}; border-radius: 4px;"
+            )
+
+    def _apply_inline_theme(self) -> None:
+        self._set_status_dot(getattr(self, "_status_dot_token", "STATUS_OK"))
+        title = getattr(self, "about_title", None)
+        if title is not None:
+            title.setStyleSheet(
+                f"font-size: 22px; font-weight: 700; color: {theme.TEXT};"
+            )
+        db_path = getattr(self, "about_db_path", None)
+        if db_path is not None:
+            db_path.setStyleSheet(
+                f"color: {theme.TEXT_BODY}; background: transparent;"
+            )
+        stages = getattr(self, "self_profile_stages", None)
+        if stages is not None:
+            stages.setStyleSheet(
+                f"font-size: 11px; color: {theme.TEXT_SOFT};"
+            )
+
+    def apply_app_theme(self) -> None:
+        self._apply_inline_theme()
+        if hasattr(self, "overview_table") and hasattr(self, "history_chart"):
+            try:
+                self.update_overview()
+            except Exception:
+                pass
+        if hasattr(self, "session_table") and hasattr(self, "tracker"):
+            try:
+                self.refresh_sessions()
+            except Exception:
+                pass
+        if hasattr(self, "tree") and getattr(self, "last_rows", None):
+            try:
+                self.render_processes()
+            except Exception:
+                pass
+        if hasattr(self, "launch_table"):
+            try:
+                self._render_launch_table()
+            except Exception:
+                pass
+        if hasattr(self, "self_profile_stages"):
+            self.refresh_self_profile()
+        if hasattr(self, "card_shown"):
+            self._update_summary_and_status()
+        menubar = getattr(self, "menubar", None)
+        if menubar is not None:
+            menubar.update_status(force_tools=True)
+
+    def _on_theme_changed(self, _theme_name: str) -> None:
+        theme.refresh_widget_theme(self)
+        self._sync_settings_theme_combo()
+
+    def _on_language_changed(self, _language: str) -> None:
+        self._sync_settings_language_combo()
+        for attr in (
+            "config_center", "environment_center", "hf_cache", "port_monitor",
+        ):
+            widget = getattr(self, attr, None)
+            apply_language = getattr(widget, "apply_language", None)
+            if callable(apply_language):
+                try:
+                    apply_language()
+                except Exception:
+                    pass
+        if hasattr(self, "self_profile_stages"):
+            self.refresh_self_profile()
+        if hasattr(self, "launch_note"):
+            try:
+                self._refresh_launch_ui()
+            except Exception:
+                pass
+        if hasattr(self, "history_chart"):
+            try:
+                self.refresh_history_chart()
+            except Exception:
+                pass
+        if hasattr(self, "card_shown"):
+            self._update_summary_and_status()
+        menubar = getattr(self, "menubar", None)
+        if menubar is not None:
+            menubar.update_status(force_tools=True)
+
     def _build_about_tab(self):
         tab = QWidget()
         self.about_tab = tab
@@ -823,7 +1221,8 @@ class MainWindow(QMainWindow):
         title_row = QHBoxLayout()
         title_row.setSpacing(10)
         title = QLabel("AI Process Monitor")
-        title.setStyleSheet("font-size: 22px; font-weight: 700; color: #0F172A;")
+        self.about_title = title
+        title.setStyleSheet(f"font-size: 22px; font-weight: 700; color: {theme.TEXT};")
         version = QLabel(f"v{platform_support.app_version()}")
         version.setObjectName("versionChip")
         title_row.addWidget(title)
@@ -912,9 +1311,12 @@ class MainWindow(QMainWindow):
         code_layout = QHBoxLayout(code)
         code_layout.setContentsMargins(12, 10, 12, 10)
         db_path = QLabel(platform_support.shorten_home(platform_support.app_db_path()))
-        db_path.setFont(mono_font(12))
+        self.about_db_path = db_path
+        db_path.setFont(theme.mono_font(12))
         db_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        db_path.setStyleSheet("color: #334155; background: transparent;")
+        db_path.setStyleSheet(
+            f"color: {theme.TEXT_BODY}; background: transparent;"
+        )
         code_layout.addWidget(db_path)
         code_layout.addStretch(1)
         layout.addWidget(code)
@@ -964,8 +1366,10 @@ class MainWindow(QMainWindow):
         self.self_profile_stages.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        self.self_profile_stages.setStyleSheet("font-size: 11px; color: #475569;")
-        self.self_profile_stages.setFont(mono_font(11))
+        self.self_profile_stages.setStyleSheet(
+            f"font-size: 11px; color: {theme.TEXT_SOFT};"
+        )
+        self.self_profile_stages.setFont(theme.mono_font(11))
         profile_layout.addWidget(self.self_profile_stages)
         profile_note = QLabel(
             "自身性能仅保存在内存环形缓冲中，约每 60 秒批量写入 history.sqlite3 的独立表 "
@@ -1115,7 +1519,7 @@ class MainWindow(QMainWindow):
 
     def _show_status_error(self, message: str) -> None:
         self._last_error = message
-        self.status_dot.setStyleSheet("background: #DC2626; border-radius: 4px;")
+        self._set_status_dot("STATUS_ERROR")
         self.status_label.setText(message)
         self.status_label.setToolTip(message)
         menubar = getattr(self, "menubar", None)
@@ -1138,10 +1542,10 @@ class MainWindow(QMainWindow):
             self._last_error = None
         last_updated = self._last_updated_at
         if self._paused:
-            self.status_dot.setStyleSheet("background: #F59E0B; border-radius: 4px;")
+            self._set_status_dot("STATUS_WARN")
             self.status_label.setText(f"自动刷新已暂停 · 最后刷新 {last_updated} · {shown} 个进程")
         else:
-            self.status_dot.setStyleSheet("background: #10B981; border-radius: 4px;")
+            self._set_status_dot("STATUS_OK")
             self.status_label.setText(f"实时监控中 · 最后刷新 {last_updated} · {shown} 个进程")
         self.status_label.setToolTip("")
         menubar = getattr(self, "menubar", None)
@@ -1150,16 +1554,8 @@ class MainWindow(QMainWindow):
 
     def _on_refresh_interval_changed(self, *_args) -> None:
         ms = self.refresh_interval.currentData()
-        if ms is None:
-            return
-        ms = int(ms)
-        if ms == self._refresh_interval_ms:
-            return
-        self._refresh_interval_ms = ms
-        self._settings.setValue(REFRESH_INTERVAL_KEY, ms)
-        self._settings.sync()
-        self._update_refresh_timer()
-        self._update_summary_and_status()
+        if ms is not None:
+            self._apply_refresh_interval(int(ms))
 
     @staticmethod
     def _display_process_row(row):
@@ -1240,7 +1636,7 @@ class MainWindow(QMainWindow):
             return
         parts = []
         for stage in snapshot.stages:
-            label = labels.get(stage.name, stage.name)
+            label = i18n.translate(labels.get(stage.name, stage.name))
             parts.append(
                 f"{label} {stage.last_ms:.1f} / {stage.avg_ms:.1f} / "
                 f"{stage.p95_ms:.1f} ms"
@@ -1367,7 +1763,7 @@ class MainWindow(QMainWindow):
                 item = make_item(text, sort_value=sort_key, align=align, tooltip=tooltip)
                 item.setData(Qt.ItemDataRole.UserRole, name)
                 if col == 0:
-                    item.setData(DOT_COLOR_ROLE, category_color(name))
+                    item.setData(DOT_COLOR_ROLE, theme.category_color(name))
                 table.setItem(row_idx, col, item)
         table.setSortingEnabled(True)
         if sort_section >= 0:
@@ -1384,15 +1780,18 @@ class MainWindow(QMainWindow):
         self.overview_empty.set_shown(len(names) == 0)
 
     def _sync_history_tools(self, names: list[str]) -> None:
-        existing = [self.history_tool.itemText(i) for i in range(1, self.history_tool.count())]
+        existing = [
+            self.history_tool.itemData(i, i18n.RAW_ROLE)
+            for i in range(1, self.history_tool.count())
+        ]
         if existing == names:
             return
         self.history_tool.blockSignals(True)
-        selected = self.history_tool.currentText()
+        selected = i18n.combo_source_text(self.history_tool)
         self.history_tool.clear()
         self.history_tool.addItem("全部工具")
         self.history_tool.addItems(names)
-        index = self.history_tool.findText(selected)
+        index = self.history_tool.findData(selected, i18n.RAW_ROLE)
         self.history_tool.setCurrentIndex(index if index >= 0 else 0)
         self.history_tool.blockSignals(False)
         self.refresh_history_chart()
@@ -1401,9 +1800,12 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "history_chart"):
             return
         hours = self.history_range.currentData() or 1
-        tool = self.history_tool.currentText() or "全部工具"
+        tool = i18n.combo_source_text(self.history_tool) or "全部工具"
         rows = self.tracker.get_resource_history(hours=hours, tool=tool)
         self.history_chart.set_data(rows)
+        tool_display = (
+            i18n.translate("全部工具") if tool == "全部工具" else tool
+        )
         if rows:
             latest = rows[-1]
             cpu_values = [float(r[1] or 0) for r in rows]
@@ -1412,20 +1814,42 @@ class MainWindow(QMainWindow):
             latest_mem = float(latest[2] or 0)
             self.cpu_chip.set_value(
                 f"{latest_cpu:.1f}%",
-                f"最新 {latest_cpu:.1f}% · 区间峰值 {max(cpu_values):.1f}% · 区间最低 {min(cpu_values):.1f}%",
+                i18n.translate(
+                    "最新 {0}% · 区间峰值 {1}% · 区间最低 {2}%"
+                ).format(
+                    f"{latest_cpu:.1f}", f"{max(cpu_values):.1f}",
+                    f"{min(cpu_values):.1f}",
+                ),
             )
             self.mem_chip.set_value(
                 f"{latest_mem:,.1f} MB",
-                f"最新 {latest_mem:,.1f} MB · 区间峰值 {max(mem_values):,.1f} MB · 区间最低 {min(mem_values):,.1f} MB",
+                i18n.translate(
+                    "最新 {0} MB · 区间峰值 {1} MB · 区间最低 {2} MB"
+                ).format(
+                    f"{latest_mem:,.1f}", f"{max(mem_values):,.1f}",
+                    f"{min(mem_values):,.1f}",
+                ),
             )
             latest_time = str(latest[0]).replace("T", " ")
             self.history_note.setText(
-                f"最近采样 {latest_time}  ·  当前筛选：{tool}  ·  共 {len(rows)} 个时间点  ·  每 15 秒采样，历史保留 7 天"
+                i18n.translate(
+                    "最近采样 {0}  ·  当前筛选：{1}  ·  共 {2} 个时间点  ·  "
+                    "每 15 秒采样，历史保留 7 天"
+                ).format(latest_time, tool_display, len(rows))
             )
         else:
-            self.cpu_chip.set_value("—", "当前时间范围内暂无 CPU 采样")
-            self.mem_chip.set_value("—", "当前时间范围内暂无内存采样")
-            self.history_note.setText("每 15 秒保存一次资源快照，历史数据保留 7 天。首次启动后需要积累数据。")
+            self.cpu_chip.set_value(
+                "—", i18n.translate("当前时间范围内暂无 CPU 采样")
+            )
+            self.mem_chip.set_value(
+                "—", i18n.translate("当前时间范围内暂无内存采样")
+            )
+            self.history_note.setText(
+                i18n.translate(
+                    "每 15 秒保存一次资源快照，历史数据保留 7 天。"
+                    "首次启动后需要积累数据。"
+                )
+            )
 
     # ----------------------------------------------------------------- sessions
     @staticmethod
@@ -1451,7 +1875,7 @@ class MainWindow(QMainWindow):
         self.session_active.set_value(str(active))
         self.session_ended.set_value(str(ended))
 
-        status = self.session_filter.currentText()
+        status = i18n.combo_source_text(self.session_filter)
         sessions = self.tracker.get_sessions(status=status)
         table = self.session_table
         header = table.horizontalHeader()
@@ -1506,7 +1930,7 @@ class MainWindow(QMainWindow):
                 make_item(f"{peak_mem:,.1f}", sort_value=peak_mem, align=ALIGN_RIGHT),
                 make_item(str(peak_count), sort_value=peak_count, align=ALIGN_RIGHT),
             ]
-            items[0].setData(DOT_COLOR_ROLE, category_color(tool))
+            items[0].setData(DOT_COLOR_ROLE, theme.category_color(tool))
             items[1].setToolTip(str(session["process_name"]))
             items[5].setToolTip(str(session["end_reason"] or ""))
             for col, item in enumerate(items):
@@ -1624,7 +2048,7 @@ class MainWindow(QMainWindow):
         sort_section = header.sortIndicatorSection() if header.isSortIndicatorShown() else -1
         sort_order = header.sortIndicatorOrder()
 
-        command_font = mono_font(12)
+        command_font = theme.mono_font(12)
         tree.blockSignals(True)
         tree.setUpdatesEnabled(False)
         tree.setSortingEnabled(False)
@@ -1669,7 +2093,7 @@ class MainWindow(QMainWindow):
                 item.setData(col, SORT_ROLE, sort_key)
             item.setData(0, Qt.ItemDataRole.UserRole, row.pid)
             item.setData(2, LOGO_KEY_ROLE, logo_key_for_category(row.category) or "")
-            item.setData(3, DOT_COLOR_ROLE, category_color(row.category))
+            item.setData(3, DOT_COLOR_ROLE, theme.category_color(row.category))
             # Checkbox marks processes for batch termination (survives refreshes).
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(0, Qt.CheckState.Checked if row.pid in self._checked_pids else Qt.CheckState.Unchecked)
@@ -1680,14 +2104,14 @@ class MainWindow(QMainWindow):
                 item.setToolTip(3, "监控自身：当前运行的 AI Process Monitor 进程")
             item.setToolTip(14, row.command or "")
             item.setFont(14, QFont(command_font))
-            item.setForeground(14, QColor("#64748B"))
+            item.setForeground(14, QColor(theme.TEXT_SECONDARY))
             for col in (1, 5, 6, 7, 8, 9, 10, 13):
-                item.setForeground(col, QColor("#475569"))
+                item.setForeground(col, QColor(theme.TEXT_SOFT))
             if is_root:
                 name_font = item.font(0)
                 name_font.setBold(True)
                 item.setFont(0, name_font)
-                item.setForeground(0, QColor(ACCENT_HOVER))
+                item.setForeground(0, QColor(theme.ACCENT_HOVER))
             elif is_self:
                 name_font = item.font(0)
                 name_font.setBold(True)
@@ -1892,13 +2316,17 @@ class MainWindow(QMainWindow):
         if child_count:
             menu.addSeparator()
             tree_term_action = menu.addAction(
-                f"{platform_support.terminate_action_label(False, True)}"
-                f"，含 {child_count} 个子进程"
+                i18n.translate("{0}，含 {1} 个子进程").format(
+                    platform_support.terminate_action_label(False, True),
+                    child_count,
+                )
             )
             tree_term_action.setData("tree-term")
             tree_kill_action = menu.addAction(
-                f"{platform_support.terminate_action_label(True, True)}"
-                f"，含 {child_count} 个子进程"
+                i18n.translate("{0}，含 {1} 个子进程").format(
+                    platform_support.terminate_action_label(True, True),
+                    child_count,
+                )
             )
             tree_kill_action.setData("tree-kill")
         chosen = menu.exec(tree.viewport().mapToGlobal(pos))
@@ -2057,15 +2485,25 @@ class MainWindow(QMainWindow):
             running = sum(1 for service in services if service.get("running"))
             note = self._system_note or ""
             if note:
-                return f"Windows 服务读取失败：{note}"
-            return (
-                f"Windows 服务 {len(services)} 个 · 运行中 {running} 个 · 只读"
-            )
-        parts = [f"用户级服务 {len(self._user_services)} 个"]
+                return i18n.translate(note)
+            return i18n.translate(
+                "Windows 服务 {0} 个 · 运行中 {1} 个 · 只读"
+            ).format(len(services), running)
+        parts = [
+            i18n.translate("用户级服务 {0} 个").format(len(self._user_services))
+        ]
         if self._system_note:
-            parts.append(f"系统级：{self._system_note}")
+            parts.append(
+                i18n.translate("系统级：{0}").format(
+                    i18n.translate(self._system_note)
+                )
+            )
         else:
-            parts.append(f"系统级服务 {len(self._system_services)} 个")
+            parts.append(
+                i18n.translate("系统级服务 {0} 个").format(
+                    len(self._system_services)
+                )
+            )
         return " · ".join(parts)
 
     def _refresh_launch_ui(self) -> None:
@@ -2242,7 +2680,13 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def set_auto_refresh(self, enabled: bool) -> None:
+        enabled = bool(enabled)
         self._paused = not enabled
+        self._settings.setValue(AUTO_REFRESH_KEY, enabled)
+        self._settings.sync()
+        toggle = getattr(self, "settings_pause_toggle", None)
+        if toggle is not None:
+            toggle.set_checked_silently(self._paused)
         if not self._closing:
             if enabled:
                 self._update_refresh_timer()
@@ -2263,6 +2707,11 @@ class MainWindow(QMainWindow):
             return
         self._cleaned_up = True
         self._closing = True
+        try:
+            i18n.remove_language_listener(self._on_language_changed)
+            theme.remove_theme_listener(self._on_theme_changed)
+        except Exception:
+            pass
         if hasattr(self, "timer"):
             self.timer.stop()
         if hasattr(self, "_profile_flush_timer"):
@@ -2317,7 +2766,12 @@ def main():
         install_safe_item_view_accessibility()
     app.setApplicationName("AI Process Monitor")
     app.setQuitOnLastWindowClosed(False)
-    apply_theme(app)
+    settings = create_settings()
+    i18n.load_language_setting(settings)
+    theme.apply_theme(
+        app,
+        theme.normalize_theme(settings.value(theme.THEME_KEY, theme.DEFAULT_THEME)),
+    )
     window = MainWindow()
     window.show()
     if smoke_test:

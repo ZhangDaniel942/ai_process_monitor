@@ -9,7 +9,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
-from .theme import CPU_COLOR, MEMORY_COLOR
+from . import theme
+from .i18n import translate
 
 
 class HistoryChart(QWidget):
@@ -32,6 +33,9 @@ class HistoryChart(QWidget):
         self._mem: list[float] = []
         self._hover: int | None = None
         self._plot = QRectF()
+
+    def apply_app_theme(self) -> None:
+        self.update()
 
     # ------------------------------------------------------------------ data
     def set_data(self, rows) -> None:
@@ -86,8 +90,8 @@ class HistoryChart(QWidget):
         if not self._times:
             self._draw_empty(painter, rect)
             return
-        self._draw_series(painter, rect, self._mem, QColor(MEMORY_COLOR))
-        self._draw_series(painter, rect, self._cpu, QColor(CPU_COLOR))
+        self._draw_series(painter, rect, self._mem, QColor(theme.MEMORY_COLOR))
+        self._draw_series(painter, rect, self._cpu, QColor(theme.CPU_COLOR))
         self._draw_x_labels(painter, rect)
         if self._hover is not None:
             self._draw_hover(painter, rect, self._hover)
@@ -97,16 +101,16 @@ class HistoryChart(QWidget):
         font = QFont(painter.font())
         font.setPixelSize(10)
         painter.setFont(font)
-        grid_pen = QPen(QColor("#EEF2F7"), 1.0)
+        grid_pen = QPen(QColor(theme.CHART_GRID), 1.0)
         for i in range(5):
             y = rect.top() + rect.height() * i / 4.0
             painter.setPen(grid_pen)
             painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
-        painter.setPen(QPen(QColor("#E2E8F0"), 1.0))
+        painter.setPen(QPen(QColor(theme.CHART_AXIS), 1.0))
         painter.drawLine(QPointF(rect.left(), rect.bottom()), QPointF(rect.right(), rect.bottom()))
-        painter.setPen(QColor("#94A3B8"))
-        painter.drawText(QRectF(4, rect.top() - 7, 34, 14), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), "高")
-        painter.drawText(QRectF(4, rect.bottom() - 7, 34, 14), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), "低")
+        painter.setPen(QColor(theme.CHART_LABEL))
+        painter.drawText(QRectF(4, rect.top() - 7, 34, 14), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), translate("高"))
+        painter.drawText(QRectF(4, rect.bottom() - 7, 34, 14), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), translate("低"))
 
     @staticmethod
     def _draw_empty(painter: QPainter, rect: QRectF) -> None:
@@ -115,21 +119,21 @@ class HistoryChart(QWidget):
         title_font.setPixelSize(13)
         title_font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(title_font)
-        painter.setPen(QColor("#64748B"))
+        painter.setPen(QColor(theme.CHART_EMPTY_TITLE))
         painter.drawText(
             QRectF(rect.left(), rect.center().y() - 24, rect.width(), 22),
             int(Qt.AlignmentFlag.AlignCenter),
-            "正在积累历史数据",
+            translate("正在积累历史数据"),
         )
         sub_font = QFont(painter.font())
         sub_font.setPixelSize(11)
         sub_font.setWeight(QFont.Weight.Normal)
         painter.setFont(sub_font)
-        painter.setPen(QColor("#94A3B8"))
+        painter.setPen(QColor(theme.CHART_LABEL))
         painter.drawText(
             QRectF(rect.left(), rect.center().y() + 2, rect.width(), 20),
             int(Qt.AlignmentFlag.AlignCenter),
-            "每 15 秒采样一次，稍候即可看到资源趋势曲线",
+            translate("每 15 秒采样一次，稍候即可看到资源趋势曲线"),
         )
         painter.restore()
 
@@ -154,7 +158,7 @@ class HistoryChart(QWidget):
         if len(values) == 1:
             cx = rect.center().x()
             cy = y_of(values[0])
-            painter.setPen(QPen(QColor("#FFFFFF"), 2.0))
+            painter.setPen(QPen(QColor(theme.CHART_POINT_RING), 2.0))
             painter.setBrush(color)
             painter.drawEllipse(QPointF(cx, cy), 4.5, 4.5)
             return
@@ -188,7 +192,7 @@ class HistoryChart(QWidget):
         span_seconds = (self._times[-1] - self._times[0]).total_seconds() if count > 1 else 0.0
         crosses_days = count > 1 and self._times[0].date() != self._times[-1].date()
         fmt = "%m-%d %H:%M" if (crosses_days or span_seconds > 20 * 3600) else "%H:%M"
-        painter.setPen(QColor("#94A3B8"))
+        painter.setPen(QColor(theme.CHART_LABEL))
 
         tick_count = min(count, 5 if rect.width() >= 520 else 3)
         if tick_count <= 1:
@@ -212,21 +216,21 @@ class HistoryChart(QWidget):
             return
         x = self._x_for(rect, index)
         painter.save()
-        painter.setPen(QPen(QColor("#CBD5E1"), 1.0, Qt.PenStyle.DashLine))
+        painter.setPen(QPen(QColor(theme.CHART_HOVER_MUTED), 1.0, Qt.PenStyle.DashLine))
         painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
 
         anchors: list[float] = []
-        for values, color in ((self._mem, QColor(MEMORY_COLOR)), (self._cpu, QColor(CPU_COLOR))):
+        for values, color in ((self._mem, QColor(theme.MEMORY_COLOR)), (self._cpu, QColor(theme.CPU_COLOR))):
             lo, hi = self._bounds(values)
             y = rect.bottom() - (values[index] - lo) / (hi - lo) * rect.height()
             anchors.append(y)
-            painter.setPen(QPen(QColor("#FFFFFF"), 2.0))
+            painter.setPen(QPen(QColor(theme.CHART_POINT_RING), 2.0))
             painter.setBrush(color)
             painter.drawEllipse(QPointF(x, y), 4.5, 4.5)
 
         time_text = self._times[index].strftime("%m-%d %H:%M:%S")
         cpu_text = f"CPU   {self._cpu[index]:.1f}%"
-        mem_text = f"内存  {self._mem[index]:,.1f} MB"
+        mem_text = translate(f"内存  {self._mem[index]:,.1f} MB")
         font = QFont(self.font())
         font.setPixelSize(11)
         painter.setFont(font)
@@ -241,19 +245,19 @@ class HistoryChart(QWidget):
         by = min(anchors) - box_h - 10.0
         by = max(rect.top() + 4.0, min(by, rect.bottom() - box_h - 4.0))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(15, 23, 42, 236))
+        painter.setBrush(QColor(theme.CHART_HOVER_BG))
         painter.drawRoundedRect(QRectF(bx, by, box_w, box_h), 8.0, 8.0)
 
         tx = bx + 11.0
         ty = by + 7.0
-        painter.setPen(QColor("#CBD5E1"))
+        painter.setPen(QColor(theme.CHART_HOVER_MUTED))
         painter.drawText(QRectF(tx, ty, box_w - 20.0, row_h), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), time_text)
         ty += row_h
-        for text, color in ((cpu_text, QColor("#60A5FA")), (mem_text, QColor("#FBBF24"))):
+        for text, color in ((cpu_text, QColor(theme.CHART_HOVER_CPU)), (mem_text, QColor(theme.CHART_HOVER_MEM))):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
             painter.drawEllipse(QPointF(tx + 3.5, ty + row_h / 2.0), 3.0, 3.0)
-            painter.setPen(QColor("#F8FAFC"))
+            painter.setPen(QColor(theme.CHART_HOVER_TEXT))
             painter.drawText(QRectF(tx + 13.0, ty, box_w - 22.0, row_h), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), text)
             ty += row_h
         painter.restore()
