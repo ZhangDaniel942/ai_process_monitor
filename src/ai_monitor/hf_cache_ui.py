@@ -658,7 +658,7 @@ class HFCacheMonitorWidget(QWidget):
         for column, align in aligns.items():
             item = table.horizontalHeaderItem(column)
             if item is not None:
-                item.setTextAlignment(align)
+                item.setData(Qt.ItemDataRole.TextAlignmentRole, align)
         if pill_column is not None:
             table.setItemDelegateForColumn(
                 pill_column, PillDelegate(table)

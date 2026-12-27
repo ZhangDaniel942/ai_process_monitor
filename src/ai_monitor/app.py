@@ -413,7 +413,9 @@ class MainWindow(QMainWindow):
             self.overview_table.setColumnWidth(col, width)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         for col, align in ((0, ALIGN_LEFT), (1, ALIGN_LEFT), (2, ALIGN_RIGHT), (3, ALIGN_RIGHT), (4, ALIGN_RIGHT), (5, ALIGN_RIGHT)):
-            self.overview_table.horizontalHeaderItem(col).setTextAlignment(align)
+            self.overview_table.horizontalHeaderItem(col).setData(
+                Qt.ItemDataRole.TextAlignmentRole, align
+            )
         self.overview_table.setItemDelegateForColumn(0, DotDelegate(self.overview_table))
         self.overview_table.setItemDelegateForColumn(1, PillDelegate(self.overview_table))
         self.overview_table.setSortingEnabled(True)
@@ -719,7 +721,9 @@ class MainWindow(QMainWindow):
             8: ALIGN_RIGHT, 9: ALIGN_RIGHT,
         }
         for col, align in aligns.items():
-            self.session_table.horizontalHeaderItem(col).setTextAlignment(align)
+            self.session_table.horizontalHeaderItem(col).setData(
+                Qt.ItemDataRole.TextAlignmentRole, align
+            )
         self.session_table.setItemDelegateForColumn(0, DotDelegate(self.session_table))
         self.session_table.setItemDelegateForColumn(3, PillDelegate(self.session_table))
         panel_layout.addWidget(self.session_table, 1)
@@ -797,7 +801,9 @@ class MainWindow(QMainWindow):
             4: ALIGN_RIGHT, 5: ALIGN_RIGHT,
         }
         for col, align in aligns.items():
-            self.launch_table.horizontalHeaderItem(col).setTextAlignment(align)
+            self.launch_table.horizontalHeaderItem(col).setData(
+                Qt.ItemDataRole.TextAlignmentRole, align
+            )
         self.launch_table.setItemDelegateForColumn(0, PillDelegate(self.launch_table))
         self.launch_table.setItemDelegateForColumn(1, PillDelegate(self.launch_table))
         panel_layout.addWidget(self.launch_table, 1)
@@ -2089,7 +2095,7 @@ class MainWindow(QMainWindow):
             item = SortableTreeWidgetItem([text for text, _, _ in cells])
             item.setSizeHint(0, QSize(0, PROCESS_ROW_HEIGHT))
             for col, (_, align, sort_key) in enumerate(cells):
-                item.setTextAlignment(col, align)
+                item.setData(col, Qt.ItemDataRole.TextAlignmentRole, align)
                 item.setData(col, SORT_ROLE, sort_key)
             item.setData(0, Qt.ItemDataRole.UserRole, row.pid)
             item.setData(2, LOGO_KEY_ROLE, logo_key_for_category(row.category) or "")

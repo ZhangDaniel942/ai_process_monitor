@@ -281,7 +281,7 @@ class PortMonitorWidget(QWidget):
         for column, align in aligns.items():
             item = self.table.horizontalHeaderItem(column)
             if item is not None:
-                item.setTextAlignment(align)
+                item.setData(Qt.ItemDataRole.TextAlignmentRole, align)
         self.table.setItemDelegateForColumn(1, PillDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.cellDoubleClicked.connect(self._on_double_clicked)
@@ -816,7 +816,7 @@ class PortMonitorWidget(QWidget):
     def _fill_row(self, row: int, entry: PortEntry) -> None:
         port_item = SortableTableItem(str(entry.port))
         port_item.setData(SORT_ROLE, entry.port)
-        port_item.setTextAlignment(ALIGN_RIGHT)
+        port_item.setData(Qt.ItemDataRole.TextAlignmentRole, ALIGN_RIGHT)
         port_item.setFont(theme.mono_font(11))
         font = port_item.font()
         font.setBold(True)

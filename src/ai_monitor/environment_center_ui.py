@@ -321,7 +321,7 @@ class EnvironmentCenterWidget(QWidget):
         for column, align in aligns.items():
             item = self.table.horizontalHeaderItem(column)
             if item is not None:
-                item.setTextAlignment(align)
+                item.setData(Qt.ItemDataRole.TextAlignmentRole, align)
         self.table.setItemDelegateForColumn(5, PillDelegate(self.table))
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.cellDoubleClicked.connect(self._open_selected_file)
@@ -764,7 +764,7 @@ class EnvironmentCenterWidget(QWidget):
         )
         value_item = SortableTableItem(display_current)
         value_item.setData(SORT_ROLE, display_current.lower())
-        value_item.setTextAlignment(ALIGN_LEFT)
+        value_item.setData(Qt.ItemDataRole.TextAlignmentRole, ALIGN_LEFT)
         value_item.setFont(theme.mono_font(11))
         value_item.setToolTip(
             "敏感值已脱敏，可在右侧详情中临时显示" if item.sensitive
@@ -778,7 +778,7 @@ class EnvironmentCenterWidget(QWidget):
             SORT_ROLE,
             (category_rank, 1 if item.key.startswith("git.") else 0, item.key.lower()),
         )
-        name_item.setTextAlignment(ALIGN_LEFT)
+        name_item.setData(Qt.ItemDataRole.TextAlignmentRole, ALIGN_LEFT)
         summary_text = _source_summary_text(item)
         tooltip = "\n".join([
             item.key,

@@ -660,7 +660,7 @@ class ConfigCenterWidget(QWidget):
         for col, align in aligns.items():
             item = self.tree.headerItem()
             if item is not None:
-                item.setTextAlignment(col, align)
+                item.setData(col, Qt.ItemDataRole.TextAlignmentRole, align)
         self.tree.setItemDelegateForColumn(1, LogoDelegate(self.tree))
         self.tree.itemSelectionChanged.connect(self._on_selection_changed)
         left_layout.addWidget(self.tree, 1)
@@ -1301,7 +1301,10 @@ class ConfigCenterWidget(QWidget):
                         "", "", "", "", "",
                     ])
                     for col in range(10):
-                        item.setTextAlignment(col, ALIGN_LEFT if col not in (6, 8) else ALIGN_RIGHT)
+                        item.setData(
+                            col, Qt.ItemDataRole.TextAlignmentRole,
+                            ALIGN_LEFT if col not in (6, 8) else ALIGN_RIGHT,
+                        )
                     item.setSizeHint(0, QSize(0, 40))
                     item.setData(0, FOLDER_ROLE, folder_path)
                     item.setData(0, SORT_ROLE, (1, label.lower()))
@@ -1368,7 +1371,7 @@ class ConfigCenterWidget(QWidget):
             item = SortableTreeWidgetItem([c[0] for c in cells])
             item.setSizeHint(0, QSize(0, 40))
             for col, (text, sort_value, align, tip) in enumerate(cells):
-                item.setTextAlignment(col, align)
+                item.setData(col, Qt.ItemDataRole.TextAlignmentRole, align)
                 item.setData(col, SORT_ROLE, sort_value)
                 item.setToolTip(col, tip)
             item.setData(0, Qt.ItemDataRole.UserRole, entry.path)
@@ -2146,7 +2149,10 @@ class ConfigCenterWidget(QWidget):
             self.history_table.setItem(row, 0, item0)
             self.history_table.setItem(row, 1, QTableWidgetItem(version.reason))
             item2 = QTableWidgetItem(version.size_text())
-            item2.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+            item2.setData(
+                Qt.ItemDataRole.TextAlignmentRole,
+                int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+            )
             self.history_table.setItem(row, 2, item2)
             self.history_table.setItem(row, 3, QTableWidgetItem(version.source))
         self.history_table.blockSignals(False)

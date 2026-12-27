@@ -638,6 +638,21 @@ class MainWindowPowerTests(unittest.TestCase):
         self.assertEqual(combo.currentText(), "简体中文")
         self.assertEqual(self._stored_setting("ui/language"), "zh")
 
+    def test_windows_about_safety_text_translates_to_english(self) -> None:
+        self.addCleanup(i18n.set_language, "zh", retranslate=False)
+        with mock.patch.object(
+            app_module.platform_support, "is_windows", return_value=True
+        ), mock.patch.object(
+            app_module.platform_support, "is_macos", return_value=False
+        ), mock.patch.object(
+            app_module.platform_support, "app_data_dir", return_value=self.root
+        ):
+            window = app_module.MainWindow()
+            self.addCleanup(self._close_window, window)
+            i18n.set_language("en")
+            self.app.processEvents()
+            self.assertEqual(self._collect_cjk_texts(window), {})
+
     def test_i18n_preserves_user_data_and_plain_text_edits(self) -> None:
         self.addCleanup(i18n.set_language, "zh", retranslate=False)
         from PySide6.QtWidgets import QPlainTextEdit

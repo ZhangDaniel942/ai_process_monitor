@@ -177,7 +177,7 @@ def make_item(
     item = SortableTableItem(str(text))
     if sort_value is not None:
         item.setData(SORT_ROLE, sort_value)
-    item.setTextAlignment(align)
+    item.setData(Qt.ItemDataRole.TextAlignmentRole, align)
     if color:
         item.setForeground(QColor(color))
     if tooltip:
