@@ -568,8 +568,8 @@ class HFCacheMonitorUITests(unittest.TestCase):
             widget.dataset_folder_btn.click()
             open_url.assert_called_once()
             self.assertEqual(
-                open_url.call_args.args[0].toLocalFile(),
-                str(self.dataset_large),
+                Path(open_url.call_args.args[0].toLocalFile()),
+                self.dataset_large,
             )
 
         widget.dataset_search.setText("demo-json")
