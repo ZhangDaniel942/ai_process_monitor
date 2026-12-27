@@ -80,7 +80,7 @@ def _write_dataset_entry(
         else:
             info.write_text(json.dumps(metadata), encoding="utf-8")
     for path in sorted(entry.rglob("*"), reverse=True):
-        os.utime(path, (mtime, mtime), follow_symlinks=False)
+        os.utime(path, (mtime, mtime))
     os.utime(entry, (mtime, mtime))
     return entry
 
@@ -310,36 +310,42 @@ class HFCacheMonitorBackendTests(unittest.TestCase):
 
     def test_hf_datasets_cache_dir_resolution(self) -> None:
         base = Path(self.tmp.name)
-        with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(
-                hf_datasets_cache_dir(), Path.home() / ".cache" / "huggingface" / "datasets"
-            )
-        with mock.patch.dict(
-            os.environ, {"XDG_CACHE_HOME": str(base / "xdg")}, clear=True
-        ):
-            self.assertEqual(
-                hf_datasets_cache_dir(), base / "xdg" / "huggingface" / "datasets"
-            )
-        with mock.patch.dict(
-            os.environ,
-            {
-                "HF_HOME": str(base / "hfhome"),
-                "XDG_CACHE_HOME": str(base / "xdg"),
-            },
-            clear=True,
-        ):
-            self.assertEqual(
-                hf_datasets_cache_dir(), base / "hfhome" / "datasets"
-            )
-        with mock.patch.dict(
-            os.environ,
-            {
-                "HF_DATASETS_CACHE": str(base / "explicit"),
-                "HF_HOME": str(base / "hfhome"),
-            },
-            clear=True,
-        ):
-            self.assertEqual(hf_datasets_cache_dir(), base / "explicit")
+        fake_home = base / "home"
+        with mock.patch.object(Path, "home", return_value=fake_home):
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    hf_datasets_cache_dir(),
+                    fake_home / ".cache" / "huggingface" / "datasets",
+                )
+            with mock.patch.dict(
+                os.environ, {"XDG_CACHE_HOME": str(base / "xdg")}, clear=True
+            ):
+                self.assertEqual(
+                    hf_datasets_cache_dir(),
+                    base / "xdg" / "huggingface" / "datasets",
+                )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HF_HOME": str(base / "hfhome"),
+                    "XDG_CACHE_HOME": str(base / "xdg"),
+                },
+                clear=True,
+            ):
+                self.assertEqual(
+                    hf_datasets_cache_dir(), base / "hfhome" / "datasets"
+                )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HF_DATASETS_CACHE": str(base / "explicit"),
+                    "HF_HOME": str(base / "hfhome"),
+                },
+                clear=True,
+            ):
+                self.assertEqual(
+                    hf_datasets_cache_dir(), base / "explicit"
+                )
 
     def test_delete_datasets_entry_file_and_prune_parents(self) -> None:
         datasets_dir = Path(self.tmp.name) / "datasets"
@@ -443,7 +449,7 @@ class HFCacheMonitorBackendTests(unittest.TestCase):
         config_dir = datasets_dir / "csv" / "default-link"
         (config_dir / "0.0.0").mkdir(parents=True)
         linked_entry = config_dir / "0.0.0" / ("d" * 40)
-        os.symlink(outside_dir, linked_entry)
+        os.symlink(outside_dir, linked_entry, target_is_directory=True)
         with self.assertRaises(ValueError):
             delete_cached_dataset_entry(
                 f"csv/default-link/0.0.0/{'d' * 40}", datasets_dir
@@ -452,7 +458,7 @@ class HFCacheMonitorBackendTests(unittest.TestCase):
 
         # A symlink in a parent path component is also rejected.
         config_link = datasets_dir / "csv" / "default-parent-link"
-        os.symlink(outside_dir, config_link)
+        os.symlink(outside_dir, config_link, target_is_directory=True)
         with self.assertRaises(ValueError):
             delete_cached_dataset_entry(
                 f"csv/default-parent-link/0.0.0/{'e' * 40}", datasets_dir

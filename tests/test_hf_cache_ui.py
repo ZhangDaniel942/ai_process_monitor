@@ -540,10 +540,8 @@ class HFCacheMonitorUITests(unittest.TestCase):
             4096 + (self.dataset_large / "dataset_info.json").stat().st_size
         )
         self.assertEqual(widget.dataset_meta_labels["占用空间"].text(), exact_size)
-        self.assertTrue(
-            widget.dataset_path_box.text().endswith(
-                f"parquet/default-abc123/1.0.0/{'b' * 40}"
-            )
+        self.assertEqual(
+            Path(widget.dataset_path_box.text()), self.dataset_large
         )
         self.assertEqual(widget.dataset_splits_count.text(), "2")
         splits_text = widget.dataset_splits_label.text()
