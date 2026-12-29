@@ -1,4 +1,4 @@
-"""Read-only inspection helpers for the local Ollama model store.
+"""Inspection and deletion helpers for the local Ollama model store.
 
 Ollama keeps models in a content-addressed store (by default
 ``~/.ollama/models`` or ``$OLLAMA_MODELS``)::
@@ -7,9 +7,11 @@ Ollama keeps models in a content-addressed store (by default
     blobs/sha256-<hex>                              complete blob
     blobs/sha256-<hex>-partial                      incomplete download
 
-Nothing in this module modifies, deletes or downloads files.  Every scan is
-best-effort and records warnings for unreadable / malformed entries instead of
-failing the whole snapshot.
+Scanning is read-only and best-effort, recording warnings for unreadable or
+malformed entries instead of failing the whole snapshot.  Deleting a model is
+only performed by :func:`delete_ollama_model` after an explicit user action;
+it removes that model's manifest plus blobs no longer referenced by any other
+model, while keeping shared blobs intact.
 """
 
 from __future__ import annotations
@@ -714,11 +716,230 @@ def scan_ollama_cache(
     )
 
 
+@dataclass(frozen=True)
+class OllamaDeleteOutcome:
+    """Result of deleting one cached Ollama model."""
+
+    model_id: str
+    freed_bytes: int
+    removed_blobs: int
+    removed_partials: int
+    retained_shared: int
+    message: str
+
+
+def _assert_manifest_path_allowed(root: Path, manifest_relative: str) -> Path:
+    """Validate that a manifest path stays under ``root/manifests``."""
+    raw = str(manifest_relative or "")
+    invalid = f"无效的 Ollama 模型清单路径：{manifest_relative}"
+    if not raw or "\x00" in raw or "\\" in raw:
+        raise ValueError(invalid)
+    relative = Path(raw)
+    if relative.is_absolute():
+        raise ValueError(invalid)
+    parts = relative.parts
+    if len(parts) < 3 or any(
+        part in ("", ".", "..") or (os.name == "nt" and ":" in part)
+        for part in parts
+    ):
+        raise ValueError(invalid)
+    manifests_dir = root / "manifests"
+    if manifests_dir.is_symlink():
+        raise ValueError(f"拒绝删除符号链接路径：{manifests_dir}")
+    if not manifests_dir.is_dir():
+        raise ValueError(f"未找到 Ollama 模型清单：{manifest_relative}")
+    current = manifests_dir
+    for part in parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            raise ValueError(
+                f"未找到 Ollama 模型清单：{manifest_relative}"
+            ) from None
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"拒绝删除符号链接路径：{current}")
+    manifests_resolved = manifests_dir.resolve()
+    resolved = current.resolve()
+    if (
+        resolved == manifests_resolved
+        or not resolved.is_relative_to(manifests_resolved)
+    ):
+        raise ValueError(f"拒绝删除 Ollama 缓存目录之外的路径：{current}")
+    try:
+        final_info = current.lstat()
+    except FileNotFoundError:
+        raise ValueError(
+            f"未找到 Ollama 模型清单：{manifest_relative}"
+        ) from None
+    if not stat.S_ISREG(final_info.st_mode):
+        raise ValueError(f"未找到 Ollama 模型清单：{manifest_relative}")
+    return current
+
+
+def _collect_blob_delete_targets(
+    root: Path, digests: set[str]
+) -> list[tuple[Path, int, bool]]:
+    """Find safe regular blob files to delete for ``digests``.
+
+    Only regular files directly under the real ``blobs`` directory are
+    returned.  Symlinked files/directories and non-regular entries are skipped
+    so deletion can never escape the cache directory.
+    """
+    blobs_dir = root / "blobs"
+    if blobs_dir.is_symlink() or not blobs_dir.is_dir():
+        return []
+    blobs_resolved = blobs_dir.resolve()
+    targets: dict[Path, tuple[int, bool]] = {}
+    for digest in sorted(digests):
+        base_name = _digest_to_file_name(digest)
+        for file_name, is_partial in (
+            (base_name, False),
+            (f"{base_name}-partial", True),
+        ):
+            candidate = blobs_dir / file_name
+            try:
+                info = candidate.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved.parent != blobs_resolved:
+                continue
+            if not resolved.is_relative_to(blobs_resolved):
+                continue
+            targets[candidate] = (int(info.st_size), is_partial)
+    return [
+        (path, size, is_partial)
+        for path, (size, is_partial) in sorted(targets.items())
+    ]
+
+
+def _prune_empty_manifest_parents(manifest_path: Path, root: Path) -> None:
+    """Remove empty manifest directories left behind, never ``manifests``."""
+    manifests_dir = (root / "manifests").resolve()
+    parent = manifest_path.parent
+    while parent != manifests_dir and parent.is_relative_to(manifests_dir):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def delete_ollama_model(
+    model_id: str,
+    cache_dir: str | Path | None = None,
+) -> OllamaDeleteOutcome:
+    """Delete one cached model and blobs not referenced by any other model.
+
+    The target is resolved by re-scanning the store and matching the exact
+    model identifier, so callers cannot pass arbitrary filesystem paths.  The
+    model manifest and all exclusive complete / ``*-partial`` blobs are
+    removed; blobs still referenced by another manifest are always retained.
+    """
+    cleaned = str(model_id or "").strip()
+    if not cleaned:
+        raise ValueError(f"未找到 Ollama 模型：{model_id}")
+    raw_root = (
+        _expand_path(cache_dir)
+        if cache_dir is not None
+        else ollama_models_dir()
+    )
+    if not raw_root.is_dir():
+        raise ValueError(f"Ollama 模型缓存目录不存在：{raw_root}")
+    root = raw_root.resolve()
+    snapshot = scan_ollama_cache(root)
+    target = next(
+        (model for model in snapshot.models if model.model_id == cleaned),
+        None,
+    )
+    if target is None:
+        raise ValueError(f"未找到 Ollama 模型：{cleaned}")
+    manifest_path = _assert_manifest_path_allowed(
+        root, target.manifest_relative
+    )
+    other_digests = {
+        layer.digest
+        for model in snapshot.models
+        if model.manifest_relative != target.manifest_relative
+        for layer in model.layers
+    }
+    target_digests = {layer.digest for layer in target.layers}
+    exclusive_digests = target_digests - other_digests
+    retained_shared = len(target_digests & other_digests)
+    blob_targets = _collect_blob_delete_targets(root, exclusive_digests)
+    try:
+        manifest_size = int(manifest_path.lstat().st_size)
+    except FileNotFoundError:
+        raise ValueError(
+            f"未找到 Ollama 模型清单：{target.manifest_relative}"
+        ) from None
+    try:
+        manifest_path.unlink()
+    except FileNotFoundError:
+        raise ValueError(
+            f"未找到 Ollama 模型清单：{target.manifest_relative}"
+        ) from None
+
+    freed_bytes = manifest_size
+    removed_blobs = 0
+    removed_partials = 0
+    failures: list[tuple[Path, OSError]] = []
+    for path, size, is_partial in blob_targets:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            failures.append((path, exc))
+            continue
+        freed_bytes += size
+        if is_partial:
+            removed_partials += 1
+        else:
+            removed_blobs += 1
+    _prune_empty_manifest_parents(manifest_path, root)
+    if failures:
+        failed_names = ", ".join(path.name for path, _ in failures[:3])
+        if len(failures) > 3:
+            failed_names += f" +{len(failures) - 3}"
+        raise OSError(
+            f"模型清单已删除，但部分 Blob 未能删除：{failed_names}"
+        ) from failures[0][1]
+
+    freed_text = format_bytes(freed_bytes)
+    if removed_partials:
+        message = (
+            f"已删除模型 {cleaned}，移除 {removed_blobs} 个 Blob 和 "
+            f"{removed_partials} 个未完成下载，释放 {freed_text}"
+        )
+    else:
+        message = (
+            f"已删除模型 {cleaned}，移除 {removed_blobs} 个 Blob，"
+            f"释放 {freed_text}"
+        )
+    return OllamaDeleteOutcome(
+        model_id=cleaned,
+        freed_bytes=int(freed_bytes),
+        removed_blobs=removed_blobs,
+        removed_partials=removed_partials,
+        retained_shared=retained_shared,
+        message=message,
+    )
+
+
 __all__ = [
     "OllamaBlob",
     "OllamaCacheSnapshot",
+    "OllamaDeleteOutcome",
     "OllamaLayer",
     "OllamaModel",
+    "delete_ollama_model",
     "format_bytes",
     "format_timestamp",
     "layer_role_label",

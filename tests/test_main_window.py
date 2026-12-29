@@ -1053,6 +1053,8 @@ class MainWindowPowerTests(unittest.TestCase):
         self.assertIn("来源：registry.ollama.ai/library", ollama.detail_subtitle.text())
         self.assertEqual(ollama.layers_table.item(0, 0).text(), "配置")
         self.assertEqual(ollama.meta_labels["状态"].text(), "完整")
+        self.assertEqual(ollama.delete_model_btn.text(), "删除模型")
+        self.assertIn("独占 Blob", ollama.delete_model_btn.toolTip())
         select_model("registry.ollama.ai/library/partial-model:7b")
         self.assertEqual(ollama.meta_labels["状态"].text(), "缺少分片")
         self.assertEqual(ollama.layers_table.item(0, 3).text(), "未完成")
@@ -1074,6 +1076,8 @@ class MainWindowPowerTests(unittest.TestCase):
         self.assertIn("Source: registry.ollama.ai/library", ollama.detail_subtitle.text())
         self.assertEqual(ollama.layers_table.item(0, 0).text(), "Config")
         self.assertEqual(ollama.meta_labels["状态"].text(), "Complete")
+        self.assertEqual(ollama.delete_model_btn.text(), "Delete model")
+        self.assertIn("exclusive blobs", ollama.delete_model_btn.toolTip())
         self.assertEqual(self._collect_cjk_texts(ollama), {})
 
         # An error note must survive live language switches.

@@ -1,4 +1,4 @@
-"""Tests for the read-only Ollama model cache scanner."""
+"""Tests for the Ollama model cache scanner and safe model deletion."""
 
 from __future__ import annotations
 
@@ -6,11 +6,13 @@ import json
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from ai_monitor.ollama_cache_monitor import (
     MAX_WARNINGS,
+    delete_ollama_model,
     layer_role_label,
     ollama_models_dir,
     scan_ollama_cache,
@@ -460,6 +462,298 @@ class OllamaCacheMonitorTests(unittest.TestCase):
         snapshot = scan_ollama_cache(self.root)
         self.assertEqual(len(snapshot.warnings), MAX_WARNINGS)
         self.assertIn("忽略无效模型清单路径", snapshot.warnings[0])
+
+    def _manifest(self, relative: str) -> Path:
+        return self.root / "manifests" / relative
+
+    def _blob(self, character: str, *, partial: bool = False) -> Path:
+        suffix = "-partial" if partial else ""
+        return self.root / "blobs" / f"sha256-{_digest(character)}{suffix}"
+
+    def test_delete_model_removes_exclusive_blobs_and_keeps_shared(self) -> None:
+        self._build_store()
+        complete_manifest = self._manifest(
+            "registry.ollama.ai/library/complete/latest"
+        )
+        complete_manifest_size = complete_manifest.stat().st_size
+        shared_manifest = self._manifest(
+            "registry.ollama.ai/library/shared/7b"
+        )
+        shared_a = self._blob("a")
+        shared_partial_a = self._blob("a", partial=True)
+        shared_partial_a.write_bytes(b"y" * 3)
+        shared_b = self._blob("b")
+        exclusive_c = self._blob("c")
+        orphan = self._blob("g")
+        hidden = self.root / "blobs" / ".hidden"
+
+        outcome = delete_ollama_model(
+            "registry.ollama.ai/library/complete:latest", self.root
+        )
+        self.assertEqual(outcome.model_id, "registry.ollama.ai/library/complete:latest")
+        self.assertFalse(complete_manifest.exists())
+        self.assertFalse(
+            (self.root / "manifests" / "registry.ollama.ai" / "library" / "complete").exists()
+        )
+        self.assertFalse(exclusive_c.exists())
+        self.assertTrue(shared_manifest.exists())
+        self.assertTrue(shared_a.exists())
+        self.assertTrue(shared_partial_a.exists())
+        self.assertTrue(shared_b.exists())
+        self.assertTrue(orphan.exists())
+        self.assertTrue(hidden.exists())
+        self.assertEqual(outcome.removed_blobs, 1)
+        self.assertEqual(outcome.removed_partials, 0)
+        self.assertEqual(outcome.retained_shared, 2)
+        self.assertEqual(outcome.freed_bytes, complete_manifest_size + 30)
+        self.assertIn("已删除模型 registry.ollama.ai/library/complete:latest", outcome.message)
+        self.assertIn("移除 1 个 Blob", outcome.message)
+
+        # The remaining shared model is still intact and complete.
+        snapshot = scan_ollama_cache(self.root)
+        self.assertNotIn(
+            "registry.ollama.ai/library/complete:latest",
+            [model.model_id for model in snapshot.models],
+        )
+        shared = next(m for m in snapshot.models if m.name == "shared")
+        self.assertTrue(shared.complete)
+
+        # Deleting the last referencing model removes the previously shared blobs.
+        shared_outcome = delete_ollama_model(
+            "registry.ollama.ai/library/shared:7b", self.root
+        )
+        self.assertEqual(shared_outcome.retained_shared, 0)
+        self.assertEqual(shared_outcome.removed_blobs, 2)
+        self.assertEqual(shared_outcome.removed_partials, 1)
+        self.assertFalse(shared_manifest.exists())
+        self.assertFalse(shared_a.exists())
+        self.assertFalse(shared_partial_a.exists())
+        self.assertFalse(shared_b.exists())
+        self.assertTrue(orphan.exists())
+
+    @unittest.skipIf(
+        os.name == "nt", "colons are not valid in Windows file paths"
+    )
+    def test_delete_model_supports_registry_with_port_on_posix(self) -> None:
+        _write_blob(self.root, "a", 10)
+        manifest = _write_manifest(
+            self.root,
+            "localhost:5000/library/ported/tag",
+            {
+                "layers": [
+                    {
+                        "mediaType": "application/vnd.ollama.image.model",
+                        "digest": f"sha256:{_digest('a')}",
+                        "size": 10,
+                    },
+                ],
+            },
+        )
+        snapshot = scan_ollama_cache(self.root)
+        self.assertEqual(
+            [model.model_id for model in snapshot.models],
+            ["localhost:5000/library/ported:tag"],
+        )
+        outcome = delete_ollama_model(
+            "localhost:5000/library/ported:tag", self.root
+        )
+        self.assertEqual(outcome.removed_blobs, 1)
+        self.assertFalse(manifest.exists())
+        self.assertFalse(self._blob("a").exists())
+
+    def test_delete_model_removes_partial_download_and_manifest_only_models(self) -> None:
+        self._build_store()
+        partial_manifest = self._manifest(
+            "registry.ollama.ai/library/partial-model/7b"
+        )
+        partial_blob = self._blob("f", partial=True)
+        missing_blob = self._blob("e")
+        partial_manifest_size = partial_manifest.stat().st_size
+        self.assertTrue(partial_blob.exists())
+        self.assertFalse(missing_blob.exists())
+
+        outcome = delete_ollama_model(
+            "registry.ollama.ai/library/partial-model:7b", self.root
+        )
+        self.assertFalse(partial_manifest.exists())
+        self.assertFalse(partial_blob.exists())
+        self.assertEqual(outcome.removed_blobs, 0)
+        self.assertEqual(outcome.removed_partials, 1)
+        self.assertEqual(outcome.freed_bytes, partial_manifest_size + 7)
+        self.assertIn("移除 0 个 Blob 和 1 个未完成下载", outcome.message)
+
+        for model_id, relative in (
+            (
+                "registry.ollama.ai/library/empty:latest",
+                "registry.ollama.ai/library/empty/latest",
+            ),
+            (
+                "registry.ollama.ai/org/warned:tag",
+                "registry.ollama.ai/org/warned/tag",
+            ),
+        ):
+            manifest = self._manifest(relative)
+            size = manifest.stat().st_size
+            result = delete_ollama_model(model_id, self.root)
+            self.assertFalse(manifest.exists())
+            self.assertEqual(result.removed_blobs, 0)
+            self.assertEqual(result.removed_partials, 0)
+            self.assertEqual(result.freed_bytes, size)
+
+    def test_delete_model_skips_symlinked_blobs_and_keeps_orphans(self) -> None:
+        self._build_store()
+        outside = Path(self.tmp.name) / "outside.bin"
+        outside.write_bytes(b"s" * 128)
+        symlink = self._blob("z")
+        try:
+            os.symlink(outside, symlink)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are unavailable on this platform")
+        _write_manifest(
+            self.root,
+            "registry.ollama.ai/library/linked/tag",
+            {
+                "layers": [
+                    {
+                        "mediaType": "application/vnd.ollama.image.model",
+                        "digest": f"sha256:{_digest('z')}",
+                        "size": 128,
+                    },
+                ],
+            },
+        )
+        manifest = self._manifest("registry.ollama.ai/library/linked/tag")
+        outcome = delete_ollama_model(
+            "registry.ollama.ai/library/linked:tag", self.root
+        )
+        self.assertFalse(manifest.exists())
+        self.assertEqual(outcome.removed_blobs, 0)
+        self.assertTrue(symlink.is_symlink())
+        self.assertEqual(outside.read_bytes(), b"s" * 128)
+        self.assertTrue(self._blob("g").exists())
+        self.assertTrue(self._blob("h", partial=True).exists())
+
+    def test_delete_model_rejects_invalid_models_and_unsafe_manifest_paths(self) -> None:
+        self._build_store()
+        with self.assertRaisesRegex(ValueError, "未找到 Ollama 模型"):
+            delete_ollama_model("", self.root)
+        with self.assertRaisesRegex(ValueError, "未找到 Ollama 模型"):
+            delete_ollama_model("registry.ollama.ai/library/missing:latest", self.root)
+        missing_root = Path(self.tmp.name) / "no-such-cache"
+        with self.assertRaisesRegex(ValueError, "Ollama 模型缓存目录不存在"):
+            delete_ollama_model("registry.ollama.ai/library/complete:latest", missing_root)
+
+        snapshot = scan_ollama_cache(self.root)
+        target = next(model for model in snapshot.models if model.name == "complete")
+        outside_manifest = Path(self.tmp.name) / "outside-manifest.json"
+        outside_manifest.write_text("{}", encoding="utf-8")
+        outside_size = outside_manifest.stat().st_size
+
+        # Traversal / absolute / malformed manifest paths never touch disk.
+        for bad_relative in (
+            "../outside-manifest.json",
+            str(outside_manifest),
+            "only/two",
+            "registry.ollama.ai/library/complete\\latest",
+        ):
+            forged_model = replace(target, manifest_relative=bad_relative)
+            forged_snapshot = replace(snapshot, models=(forged_model,))
+            with mock.patch(
+                "ai_monitor.ollama_cache_monitor.scan_ollama_cache",
+                return_value=forged_snapshot,
+            ):
+                with self.assertRaisesRegex(ValueError, "无效的 Ollama 模型清单路径"):
+                    delete_ollama_model(target.model_id, self.root)
+            self.assertTrue(outside_manifest.exists())
+            self.assertEqual(outside_manifest.stat().st_size, outside_size)
+
+        # A symlinked manifest or symlinked path component is rejected.
+        linked_dir = self.root / "manifests" / "registry.ollama.ai" / "library" / "linked"
+        linked_dir.mkdir(parents=True)
+        linked_manifest = linked_dir / "latest"
+        try:
+            os.symlink(outside_manifest, linked_manifest)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are unavailable on this platform")
+        forged_model = replace(
+            target,
+            manifest_relative="registry.ollama.ai/library/linked/latest",
+        )
+        forged_snapshot = replace(snapshot, models=(forged_model,))
+        with mock.patch(
+            "ai_monitor.ollama_cache_monitor.scan_ollama_cache",
+            return_value=forged_snapshot,
+        ):
+            with self.assertRaisesRegex(ValueError, "拒绝删除符号链接路径"):
+                delete_ollama_model(target.model_id, self.root)
+        self.assertTrue(linked_manifest.is_symlink())
+        self.assertTrue(outside_manifest.exists())
+
+        # Non-regular (directory) manifest targets are rejected.
+        directory_target = linked_dir / "directory" / "tag"
+        directory_target.mkdir(parents=True)
+        forged_model = replace(
+            target,
+            manifest_relative="registry.ollama.ai/library/linked/directory/tag",
+        )
+        forged_snapshot = replace(snapshot, models=(forged_model,))
+        with mock.patch(
+            "ai_monitor.ollama_cache_monitor.scan_ollama_cache",
+            return_value=forged_snapshot,
+        ):
+            with self.assertRaisesRegex(ValueError, "未找到 Ollama 模型清单"):
+                delete_ollama_model(target.model_id, self.root)
+        self.assertTrue(directory_target.is_dir())
+
+    def test_delete_model_handles_manifest_and_blob_failures(self) -> None:
+        self._build_store()
+        manifest = self._manifest("registry.ollama.ai/library/complete/latest")
+        exclusive_c = self._blob("c")
+        shared_a = self._blob("a")
+        shared_b = self._blob("b")
+        real_unlink = Path.unlink
+
+        resolved_manifest = manifest.resolve()
+        resolved_c = exclusive_c.resolve()
+
+        def deny_manifest(path: Path, *args, **kwargs):
+            if path.resolve() == resolved_manifest:
+                raise PermissionError("denied")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", deny_manifest):
+            with self.assertRaises(PermissionError):
+                delete_ollama_model(
+                    "registry.ollama.ai/library/complete:latest", self.root
+                )
+        self.assertTrue(manifest.exists())
+        self.assertTrue(exclusive_c.exists())
+        self.assertTrue(shared_a.exists())
+        self.assertTrue(shared_b.exists())
+
+        def fail_exclusive_blob(path: Path, *args, **kwargs):
+            if path.resolve() == resolved_c:
+                raise OSError("blob busy")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", fail_exclusive_blob):
+            with self.assertRaises(OSError) as raised:
+                delete_ollama_model(
+                    "registry.ollama.ai/library/complete:latest", self.root
+                )
+        self.assertIn("部分 Blob 未能删除", str(raised.exception))
+        self.assertFalse(manifest.exists())
+        self.assertTrue(exclusive_c.exists())
+        self.assertTrue(shared_a.exists())
+        self.assertTrue(shared_b.exists())
+
+        # Deletion resolves its cache directory from OLLAMA_MODELS when omitted.
+        with mock.patch.dict(
+            os.environ, {"OLLAMA_MODELS": str(self.root)}, clear=False
+        ):
+            outcome = delete_ollama_model("registry.ollama.ai/library/bad-size:q4")
+        self.assertEqual(outcome.removed_blobs, 1)
+        self.assertFalse(self._blob("d").exists())
 
     def test_models_dir_environment_precedence(self) -> None:
         home = Path(self.tmp.name) / "home"

@@ -1,9 +1,10 @@
-"""Ollama Cache tab: inspect local models, layers and blob files (read-only)."""
+"""Ollama Cache tab: inspect local models and delete cached models safely."""
 
 from __future__ import annotations
 
 import html
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import (
     QObject, QRunnable, QThreadPool, QTimer, QUrl, Qt, Signal, Slot,
@@ -11,17 +12,17 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QScrollArea,
-    QSplitter, QTableWidget, QTabWidget, QVBoxLayout, QWidget,
+    QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
+    QScrollArea, QSplitter, QTableWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from . import platform_support, theme
 from .hf_cache_ui import _CacheTableHeader
 from .i18n import join_clauses, translate
 from .ollama_cache_monitor import (
-    OllamaBlob, OllamaCacheSnapshot, OllamaLayer, OllamaModel,
-    format_bytes, format_timestamp, ollama_models_dir, scan_ollama_cache,
-    split_card_size,
+    OllamaBlob, OllamaCacheSnapshot, OllamaDeleteOutcome, OllamaLayer,
+    OllamaModel, delete_ollama_model, format_bytes, format_timestamp,
+    ollama_models_dir, scan_ollama_cache, split_card_size,
 )
 from .widgets import (
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, EmptyOverlay, MetricCard,
@@ -44,10 +45,14 @@ BLOB_FILTER_OPTIONS = (
 )
 
 OLLAMA_HELP = (
-    "仅读取本机 Ollama 模型缓存；不会修改、下载或删除模型文件。\n"
+    "查看本机 Ollama 模型缓存；删除模型前会明确确认，且仅移除该模型的清单"
+    "及不再被其他模型引用的 Blob。\n"
     "模型目录默认位于 ~/.ollama/models，可通过 OLLAMA_MODELS 环境变量覆盖。"
 )
-BLOB_HELP = "Blob 分片由模型清单引用；未引用的分片可能来自旧模型或未完成的拉取。"
+BLOB_HELP = (
+    "Blob 分片由模型清单引用；未引用的分片可能来自旧模型或未完成的拉取。"
+    "删除模型时会保留仍被其他模型引用的共享 Blob。"
+)
 AVATAR_STYLE = (
     "background: {bg}; color: {fg}; border: 1px solid {border};"
     "border-radius: 11px; font-size: 16px; font-weight: 700;"
@@ -181,6 +186,12 @@ class _TaskError:
         self.message = message
 
 
+def _delete_error_text(exc: BaseException) -> str:
+    if isinstance(exc, PermissionError):
+        return f"权限不足，无法删除 Ollama 缓存：{exc}"
+    return str(exc) or "删除 Ollama 模型失败"
+
+
 class _OllamaScanSignals(QObject):
     done = Signal(int, object)
 
@@ -202,8 +213,30 @@ class _OllamaScanTask(QRunnable):
         self.signals.done.emit(self.request_id, snapshot)
 
 
+class _OllamaDeleteSignals(QObject):
+    done = Signal(int, object)
+
+
+class _OllamaDeleteTask(QRunnable):
+    """Deletes one cached Ollama model off the UI thread."""
+
+    def __init__(self, request_id: int, model_id: str, cache_dir: Path):
+        super().__init__()
+        self.request_id = request_id
+        self.model_id = model_id
+        self.cache_dir = cache_dir
+        self.signals = _OllamaDeleteSignals()
+
+    def run(self) -> None:
+        try:
+            outcome = delete_ollama_model(self.model_id, self.cache_dir)
+        except Exception as exc:
+            outcome = _TaskError(_delete_error_text(exc))
+        self.signals.done.emit(self.request_id, outcome)
+
+
 class OllamaCacheMonitorWidget(QWidget):
-    """Read-only Ollama cache monitor."""
+    """Ollama cache monitor with confirmed model deletion."""
 
     def __init__(
         self,
@@ -228,6 +261,11 @@ class OllamaCacheMonitorWidget(QWidget):
         self._scan_in_flight = False
         self._scan_pending = False
         self._scan_tasks: dict[int, _OllamaScanTask] = {}
+        self._deleting = False
+        self._delete_request_id = 0
+        self._delete_tasks: dict[int, _OllamaDeleteTask] = {}
+        self._action_note_renderer: Callable[[], str] | None = None
+        self._action_note_error = False
         self._base_summary = ""
         self._blob_base_summary = ""
         self._last_error_message: str | None = None
@@ -476,6 +514,12 @@ class OllamaCacheMonitorWidget(QWidget):
         self.scan_note.hide()
         left_layout.addWidget(self.scan_note)
 
+        self.action_note = QLabel("")
+        self.action_note.setObjectName("mutedNote")
+        self.action_note.setWordWrap(True)
+        self.action_note.hide()
+        left_layout.addWidget(self.action_note)
+
         # ---- right: model detail
         right = QFrame()
         right.setObjectName("panel")
@@ -618,6 +662,15 @@ class OllamaCacheMonitorWidget(QWidget):
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
+        self.delete_model_btn = QPushButton("删除模型")
+        self.delete_model_btn.setObjectName("dangerOutlineButton")
+        self.delete_model_btn.setToolTip(
+            "从本地 Ollama 缓存删除所选模型及其独占 Blob（不可恢复）"
+        )
+        self.delete_model_btn.clicked.connect(self._confirm_delete_model)
+        self.delete_model_btn.setEnabled(False)
+        actions.addWidget(self.delete_model_btn)
+        actions.addStretch(1)
         self.copy_model_btn = QPushButton("复制模型 ID")
         self.copy_model_btn.setObjectName("compactButton")
         self.copy_model_btn.setToolTip(
@@ -625,7 +678,6 @@ class OllamaCacheMonitorWidget(QWidget):
         )
         self.copy_model_btn.clicked.connect(self._copy_model_id)
         actions.addWidget(self.copy_model_btn)
-        actions.addStretch(1)
         right_layout.addLayout(actions)
 
         layers_head = QHBoxLayout()
@@ -967,7 +1019,9 @@ class OllamaCacheMonitorWidget(QWidget):
             label = getattr(self, name, None)
             if label is not None:
                 label.setStyleSheet(_count_pill_style())
-        for name in ("scan_note", "anomaly_label", "detail_warnings"):
+        for name in (
+            "scan_note", "anomaly_label", "detail_warnings", "action_note",
+        ):
             label = getattr(self, name, None)
             token = getattr(label, "_note_token", None) if label is not None else None
             if token:
@@ -1040,6 +1094,9 @@ class OllamaCacheMonitorWidget(QWidget):
             self.refresh_cache(manual=False)
 
     def refresh_cache(self, manual: bool = False) -> None:
+        if self._deleting:
+            self._scan_pending = True
+            return
         if self._scan_in_flight:
             self._scan_pending = True
             return
@@ -1050,6 +1107,7 @@ class OllamaCacheMonitorWidget(QWidget):
         self.refresh_btn.setText("扫描中…")
         self.blob_refresh_btn.setEnabled(False)
         self.blob_refresh_btn.setText("扫描中…")
+        self._update_delete_buttons()
         task = _OllamaScanTask(request_id, self._cache_dir)
         task.signals.done.connect(self._on_scan_done)
         self._scan_tasks[request_id] = task
@@ -1063,18 +1121,16 @@ class OllamaCacheMonitorWidget(QWidget):
         self._scan_in_flight = False
         self.refresh_btn.setText("刷新")
         self.blob_refresh_btn.setText("刷新")
+        busy = self._deleting
+        self.refresh_btn.setEnabled(not busy)
+        self.blob_refresh_btn.setEnabled(not busy)
         if isinstance(payload, OllamaCacheSnapshot):
-            self.refresh_btn.setEnabled(True)
-            self.blob_refresh_btn.setEnabled(True)
             self.apply_cache_snapshot(payload)
         elif isinstance(payload, _TaskError):
-            self.refresh_btn.setEnabled(True)
-            self.blob_refresh_btn.setEnabled(True)
             self._show_scan_error(payload.message)
         else:
-            self.refresh_btn.setEnabled(True)
-            self.blob_refresh_btn.setEnabled(True)
             self._show_scan_error("扫描 Ollama 缓存失败：返回了未知数据")
+        self._update_delete_buttons()
         if self._scan_pending:
             self._scan_pending = False
             self.refresh_cache(manual=False)
@@ -1168,6 +1224,7 @@ class OllamaCacheMonitorWidget(QWidget):
 
         self._rebuild_model_table(preferred_id=self._selected_model_id)
         self._rebuild_blob_table(preferred_name=self._selected_blob_name)
+        self._update_delete_buttons()
 
     def apply_language(self) -> None:
         """Rebuild data-driven display text after a live language switch."""
@@ -1195,6 +1252,7 @@ class OllamaCacheMonitorWidget(QWidget):
             self._clear_blob_detail()
             if previous_error is not None:
                 self._show_scan_error(previous_error)
+        self._refresh_action_note_language_texts()
 
     # -------------------------------------------------------------- models
     def _visible_models(self) -> list[OllamaModel]:
@@ -1393,6 +1451,17 @@ class OllamaCacheMonitorWidget(QWidget):
             return
         self._render_model_detail(model)
 
+    def _update_delete_buttons(self) -> None:
+        has_model = self._selected_model() is not None
+        self.delete_model_btn.setEnabled(
+            not self._deleting
+            and not self._scan_in_flight
+            and has_model
+        )
+        busy = self._deleting or self._scan_in_flight
+        self.refresh_btn.setEnabled(not busy)
+        self.blob_refresh_btn.setEnabled(not busy)
+
     def _update_model_summary(self) -> None:
         if not self._base_summary:
             return
@@ -1430,6 +1499,7 @@ class OllamaCacheMonitorWidget(QWidget):
         self.detail_warnings.setText("")
         self.detail_warnings.hide()
         self._selected_model_id = None
+        self._update_delete_buttons()
 
     def _render_model_detail(self, model: OllamaModel) -> None:
         self._selected_model_id = model.model_id
@@ -1525,6 +1595,7 @@ class OllamaCacheMonitorWidget(QWidget):
             self.detail_warnings.setText("")
             self.detail_warnings.hide()
         self._resize_layers_table()
+        self._update_delete_buttons()
 
     def _resize_layers_table(self) -> None:
         rows = self.layers_table.rowCount()
@@ -1583,7 +1654,121 @@ class OllamaCacheMonitorWidget(QWidget):
         open_dir = menu.addAction("打开模型目录")
         open_dir.setEnabled(self._cache_dir.is_dir())
         open_dir.triggered.connect(self._open_cache_dir)
+        menu.addSeparator()
+        delete_model = menu.addAction("删除模型…")
+        delete_model.setEnabled(
+            not self._deleting and not self._scan_in_flight
+        )
+        delete_model.triggered.connect(self._confirm_delete_model)
         menu.exec(self.table.viewport().mapToGlobal(position))
+
+    def _apply_action_note(self, text: str, *, error: bool = False) -> None:
+        self.action_note.setText(text)
+        self.action_note.setToolTip(text)
+        self._set_note_style(self.action_note, "RED" if error else "GREEN")
+        self.action_note.show()
+
+    def _set_action_note_state(
+        self, renderer: Callable[[], str], *, error: bool = False
+    ) -> None:
+        self._action_note_renderer = renderer
+        self._action_note_error = bool(error)
+        self._apply_action_note(renderer(), error=error)
+
+    def _refresh_action_note_language_texts(self) -> None:
+        renderer = getattr(self, "_action_note_renderer", None)
+        if renderer is None or getattr(self, "action_note", None) is None:
+            return
+        if self.action_note.isHidden():
+            return
+        self._apply_action_note(
+            renderer(), error=getattr(self, "_action_note_error", False)
+        )
+
+    # ------------------------------------------------------------- deleting
+    def _confirm_delete_model(self) -> None:
+        model = self._selected_model()
+        if (
+            model is None or self._deleting or self._scan_in_flight
+        ):
+            return
+        message = translate(
+            "确定删除这个本地 Ollama 模型吗？\n\n"
+            "{0}\n"
+            "将移除模型清单及其独占 Blob，最多释放约 {1}。\n"
+            "仍被其他模型引用的共享 Blob 会保留。\n\n此操作不可恢复。"
+        ).format(model.model_id, format_bytes(model.disk_bytes))
+        answer = QMessageBox.question(
+            self,
+            translate("删除 Ollama 模型"),
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_delete_model(model.model_id)
+
+    def _start_delete_model(self, model_id: str) -> None:
+        if self._deleting or self._scan_in_flight:
+            return
+        self._deleting = True
+        self._delete_request_id += 1
+        request_id = self._delete_request_id
+        self._action_note_renderer = None
+        self.action_note.hide()
+        self._update_delete_buttons()
+        task = _OllamaDeleteTask(request_id, model_id, self._cache_dir)
+        task.signals.done.connect(self._on_delete_done)
+        self._delete_tasks[request_id] = task
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(int, object)
+    def _on_delete_done(self, request_id: int, payload: object) -> None:
+        self._delete_tasks.pop(request_id, None)
+        if request_id != self._delete_request_id:
+            return
+        self._deleting = False
+        if isinstance(payload, _TaskError):
+            message = payload.message
+            renderer = lambda m=message: translate("删除失败：{0}").format(
+                translate(m)
+            )
+            self._set_action_note_state(renderer, error=True)
+            self._update_delete_buttons()
+            self._scan_pending = False
+            self.refresh_cache(manual=False)
+            return
+        if isinstance(payload, OllamaDeleteOutcome):
+            outcome = payload
+
+            def renderer(o: OllamaDeleteOutcome = outcome) -> str:
+                freed_text = format_bytes(o.freed_bytes)
+                if o.removed_partials:
+                    return translate(
+                        "已删除模型 {0}，移除 {1} 个 Blob 和 "
+                        "{2} 个未完成下载，释放 {3}"
+                    ).format(
+                        o.model_id,
+                        o.removed_blobs,
+                        o.removed_partials,
+                        freed_text,
+                    )
+                return translate(
+                    "已删除模型 {0}，移除 {1} 个 Blob，释放 {2}"
+                ).format(o.model_id, o.removed_blobs, freed_text)
+
+            self._set_action_note_state(renderer, error=False)
+        else:
+            self._set_action_note_state(
+                lambda: translate("删除完成，但返回了未知结果"),
+                error=True,
+            )
+            self._update_delete_buttons()
+            return
+        self._update_delete_buttons()
+        self._scan_pending = False
+        self.refresh_cache(manual=False)
 
     # --------------------------------------------------------------- blobs
     def _visible_blobs(self) -> list[OllamaBlob]:

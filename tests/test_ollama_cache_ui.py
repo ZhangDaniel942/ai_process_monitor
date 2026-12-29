@@ -1,4 +1,4 @@
-"""Offscreen tests for the read-only Ollama cache monitor UI."""
+"""Offscreen tests for the Ollama cache monitor UI."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QComboBox, QHeaderView, QLabel, QLineEdit,
-    QMenu, QSplitter, QTabWidget, QTableWidget, QWidget,
+    QMenu, QMessageBox, QSplitter, QTabWidget, QTableWidget, QWidget,
 )
 
 import ai_monitor.i18n as i18n
@@ -618,7 +618,9 @@ class OllamaCacheUITests(unittest.TestCase):
                 created_menus.append(self)
                 return None
 
-        with mock.patch.object(ui_module, "QMenu", CapturingMenu):
+        with mock.patch.object(
+            widget, "_confirm_delete_model"
+        ) as confirm_delete, mock.patch.object(ui_module, "QMenu", CapturingMenu):
             widget._show_model_context_menu(QPoint(0, -1))
         self.assertEqual(len(created_menus), 1)
         model_actions = {
@@ -630,9 +632,12 @@ class OllamaCacheUITests(unittest.TestCase):
             list(model_actions),
             [
                 "复制模型 ID", "复制模型清单路径",
-                "打开模型清单所在目录", "打开模型目录",
+                "打开模型清单所在目录", "打开模型目录", "删除模型…",
             ],
         )
+        self.assertTrue(model_actions["删除模型…"].isEnabled())
+        model_actions["删除模型…"].trigger()
+        confirm_delete.assert_called_once_with()
         model_actions["复制模型 ID"].trigger()
         self.assertEqual(QApplication.clipboard().text(), model.model_id)
         model_actions["复制模型清单路径"].trigger()
@@ -696,6 +701,241 @@ class OllamaCacheUITests(unittest.TestCase):
             widget._show_model_context_menu(QPoint(0, -1))
             widget._show_blob_context_menu(QPoint(0, -1))
         self.assertEqual(created_menus, [])
+
+    def test_delete_model_confirmation_success_refresh_and_shared_blobs(self) -> None:
+        widget = self._widget()
+        self._select_model(widget, "complete")
+        manifest = (
+            self.root / "manifests" / "registry.ollama.ai" / "library"
+            / "complete" / "latest"
+        )
+        exclusive_c = self.root / "blobs" / f"sha256-{_digest('c')}"
+        shared_a = self.root / "blobs" / f"sha256-{_digest('a')}"
+        shared_b = self.root / "blobs" / f"sha256-{_digest('b')}"
+        self.assertTrue(widget.delete_model_btn.isEnabled())
+        self.assertTrue(manifest.exists())
+
+        # Cancelling the confirmation (default No) must not touch any file.
+        with mock.patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+        ) as question:
+            widget._confirm_delete_model()
+            self.app.processEvents()
+        self.assertEqual(question.call_count, 1)
+        self.assertEqual(question.call_args.args[0], widget)
+        self.assertEqual(question.call_args.args[1], "删除 Ollama 模型")
+        confirm_text = question.call_args.args[2]
+        self.assertIn("registry.ollama.ai/library/complete:latest", confirm_text)
+        self.assertIn("共享 Blob 会保留", confirm_text)
+        self.assertEqual(
+            question.call_args.args[3],
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        self.assertEqual(
+            question.call_args.args[4], QMessageBox.StandardButton.No
+        )
+        self.assertTrue(manifest.exists())
+        self.assertFalse(widget._deleting)
+        self.assertTrue(widget.action_note.isHidden())
+
+        # Confirmed deletion runs on a worker, reports status and rescans.
+        with mock.patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+        ):
+            widget._confirm_delete_model()
+        self.assertTrue(widget._deleting)
+        self.assertFalse(widget.delete_model_btn.isEnabled())
+        self.assertFalse(widget.refresh_btn.isEnabled())
+        self.assertFalse(widget.blob_refresh_btn.isEnabled())
+        self.assertTrue(
+            self._wait(
+                lambda: not widget._deleting and not widget._scan_in_flight
+            )
+        )
+        self.app.processEvents()
+        self.assertFalse(manifest.exists())
+        self.assertFalse(exclusive_c.exists())
+        self.assertTrue(shared_a.exists())
+        self.assertTrue(shared_b.exists())
+        self.assertEqual(widget.table.rowCount(), 4)
+        names = [
+            widget.table.item(row, 0).text()
+            for row in range(widget.table.rowCount())
+        ]
+        self.assertNotIn("complete", names)
+        self.assertIn("shared", names)
+        self.assertFalse(widget.action_note.isHidden())
+        self.assertTrue(
+            widget.action_note.text().startswith(
+                "已删除模型 registry.ollama.ai/library/complete:latest，"
+                "移除 1 个 Blob，释放 "
+            )
+        )
+        self.assertEqual(widget._delete_tasks, {})
+        self.assertTrue(widget.delete_model_btn.isEnabled())
+
+        # Dynamic success text and the confirmation dialog follow language switches.
+        i18n.set_language("en")
+        widget.apply_language()
+        self.app.processEvents()
+        self.assertTrue(
+            widget.action_note.text().startswith(
+                "Deleted model registry.ollama.ai/library/complete:latest, "
+                "removed 1 blob(s), freed "
+            )
+        )
+        self.assertEqual(self._collect_cjk(widget), {})
+        self._select_model(widget, "bad-size")
+        with mock.patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+        ) as question:
+            widget._confirm_delete_model()
+            self.app.processEvents()
+        self.assertEqual(question.call_args.args[1], "Delete Ollama model")
+        en_confirm = question.call_args.args[2]
+        self.assertIn("Delete this local Ollama model?", en_confirm)
+        self.assertIn(
+            "Shared blobs still referenced by other models will be kept.",
+            en_confirm,
+        )
+        self.assertIsNone(
+            re.search(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", en_confirm)
+        )
+        i18n.set_language("zh")
+        widget.apply_language()
+        self.app.processEvents()
+        self.assertTrue(widget.action_note.text().startswith("已删除模型"))
+
+        # Incomplete downloads are counted separately in the success note.
+        self._select_model(widget, "partial-model")
+        with mock.patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+        ):
+            widget._confirm_delete_model()
+        self.assertTrue(
+            self._wait(
+                lambda: not widget._deleting and not widget._scan_in_flight
+            )
+        )
+        self.app.processEvents()
+        self.assertIn(
+            "移除 0 个 Blob 和 1 个未完成下载", widget.action_note.text()
+        )
+        names = [
+            widget.table.item(row, 0).text()
+            for row in range(widget.table.rowCount())
+        ]
+        self.assertNotIn("partial-model", names)
+
+    def test_delete_model_failure_note_and_busy_state(self) -> None:
+        widget = self._widget()
+        self._select_model(widget, "complete")
+        manifest = (
+            self.root / "manifests" / "registry.ollama.ai" / "library"
+            / "complete" / "latest"
+        )
+        with mock.patch.object(
+            ui_module,
+            "delete_ollama_model",
+            side_effect=PermissionError("denied"),
+        ), mock.patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+        ):
+            widget._confirm_delete_model()
+            self.assertTrue(widget._deleting)
+            self.assertTrue(
+                self._wait(
+                    lambda: not widget._deleting and not widget._scan_in_flight
+                )
+            )
+        self.app.processEvents()
+        self.assertEqual(
+            widget.action_note.text(),
+            "删除失败：权限不足，无法删除 Ollama 缓存：denied",
+        )
+        self.assertFalse(widget.action_note.isHidden())
+        self.assertTrue(widget.delete_model_btn.isEnabled())
+        self.assertTrue(widget.refresh_btn.isEnabled())
+        self.assertTrue(manifest.exists())
+
+        i18n.set_language("en")
+        widget.apply_language()
+        self.app.processEvents()
+        self.assertEqual(
+            widget.action_note.text(),
+            "Delete failed: Permission denied; cannot delete Ollama cache: denied",
+        )
+        self.assertEqual(self._collect_cjk(widget), {})
+
+        # A missing model error also translates dynamically.
+        widget._deleting = True
+        widget._delete_request_id += 1
+        request_id = widget._delete_request_id
+        widget._on_delete_done(
+            request_id, ui_module._TaskError("未找到 Ollama 模型：ghost:latest")
+        )
+        self.assertTrue(
+            self._wait(
+                lambda: not widget._deleting and not widget._scan_in_flight
+            )
+        )
+        self.assertEqual(
+            widget.action_note.text(),
+            "Delete failed: Ollama model not found: ghost:latest",
+        )
+
+        # Unknown payloads produce an error note in the active language.
+        widget._deleting = True
+        widget._delete_request_id += 1
+        request_id = widget._delete_request_id
+        widget._on_delete_done(request_id, object())
+        self.assertTrue(
+            self._wait(
+                lambda: not widget._deleting and not widget._scan_in_flight
+            )
+        )
+        self.assertEqual(
+            widget.action_note.text(),
+            "Delete complete, but an unknown result was returned",
+        )
+        i18n.set_language("zh")
+        widget.apply_language()
+        self.app.processEvents()
+        self.assertEqual(widget.action_note.text(), "删除完成，但返回了未知结果")
+
+        # Delete controls are disabled while deleting or scanning.
+        self._select_model(widget, "complete")
+        widget._deleting = True
+        widget._update_delete_buttons()
+        self.assertFalse(widget.delete_model_btn.isEnabled())
+        self.assertFalse(widget.refresh_btn.isEnabled())
+        widget._deleting = False
+        widget._scan_in_flight = True
+        widget._update_delete_buttons()
+        self.assertFalse(widget.delete_model_btn.isEnabled())
+        self.assertFalse(widget.refresh_btn.isEnabled())
+        widget._scan_in_flight = False
+        widget._update_delete_buttons()
+        self.assertTrue(widget.delete_model_btn.isEnabled())
+
+        # Context menu delete action follows the busy state.
+        created_menus: list[QMenu] = []
+
+        class CapturingMenu(QMenu):
+            def exec(self, *args, **kwargs):
+                created_menus.append(self)
+                return None
+
+        self._select_model(widget, "complete")
+        widget._deleting = True
+        with mock.patch.object(ui_module, "QMenu", CapturingMenu):
+            widget._show_model_context_menu(QPoint(0, -1))
+        delete_action = next(
+            action for action in created_menus[-1].actions()
+            if action.text() == "删除模型…"
+        )
+        self.assertFalse(delete_action.isEnabled())
+        widget._deleting = False
 
     def test_language_switch_and_dynamic_warnings(self) -> None:
         widget = self._widget()
@@ -847,6 +1087,7 @@ class OllamaCacheUITests(unittest.TestCase):
             [
                 "Copy model ID", "Copy model manifest path",
                 "Open manifest folder", "Open model directory",
+                "Delete model…",
             ],
         )
         widget.sub_tabs.setCurrentIndex(1)
