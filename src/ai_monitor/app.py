@@ -30,6 +30,7 @@ from . import i18n, platform_support, theme
 from .config_center_ui import ConfigCenterWidget
 from .environment_center_ui import EnvironmentCenterWidget
 from .hf_cache_ui import HFCacheMonitorWidget
+from .ollama_cache_ui import OllamaCacheMonitorWidget
 from .port_monitor_ui import (
     INTERVAL_OPTIONS as PORT_INTERVAL_OPTIONS,
     PortMonitorWidget,
@@ -245,6 +246,7 @@ class MainWindow(QMainWindow):
         self._build_overview_tab()
         self._build_process_tab()
         self._build_hf_cache_tab()
+        self._build_ollama_cache_tab()
         self._build_port_tab()
         self._build_session_tab()
         self._build_launch_tab()
@@ -827,6 +829,10 @@ class MainWindow(QMainWindow):
         self.hf_cache = HFCacheMonitorWidget()
         self.tabs.addTab(self.hf_cache, "HuggingFace 缓存")
 
+    def _build_ollama_cache_tab(self):
+        self.ollama_cache = OllamaCacheMonitorWidget()
+        self.tabs.addTab(self.ollama_cache, "Ollama 缓存")
+
     def _build_settings_tab(self):
         tab = QWidget()
         self.settings_tab = tab
@@ -1176,7 +1182,8 @@ class MainWindow(QMainWindow):
     def _on_language_changed(self, _language: str) -> None:
         self._sync_settings_language_combo()
         for attr in (
-            "config_center", "environment_center", "hf_cache", "port_monitor",
+            "config_center", "environment_center", "hf_cache",
+            "ollama_cache", "port_monitor",
         ):
             widget = getattr(self, attr, None)
             apply_language = getattr(widget, "apply_language", None)
@@ -1286,6 +1293,7 @@ class MainWindow(QMainWindow):
             ("配置中心", config_feature),
             ("环境配置中心", "集中查看当前进程环境变量、代理、包镜像源与开发工具配置；扫描 Shell / PowerShell、pip、uv、npm、Git、Conda、Docker 等常见配置文件，标注生效状态、来源、重复与冲突，敏感信息默认脱敏，并支持打开配置文件 / 所在目录。"),
             ("HuggingFace 缓存", "查看本地 HuggingFace Hub 缓存仓库、修订、文件与占用空间，以及 datasets 库在 ~/.cache/huggingface/datasets 生成的 Arrow 缓存项、分片、文件与占用空间；支持搜索、按仓库 / 缓存项 / 文件删除缓存及清理未完成下载；可在线搜索模型与数据集并下载 / 更新到本地缓存，显示进度并支持取消，不会自动提权。"),
+            ("Ollama 缓存", "只读查看本机 Ollama 模型缓存（默认 ~/.ollama/models，支持 OLLAMA_MODELS 环境变量），按模型展示标签、来源、占用空间、清单与各层分片状态，并列出 Blob 文件、孤立分片、未完成下载与缺失分片；支持搜索、状态筛选、复制路径与打开目录，不会修改、下载或删除模型文件。"),
             ("后台服务", services_feature),
         ]
         grid = QGridLayout()
@@ -1387,11 +1395,13 @@ class MainWindow(QMainWindow):
         layout.addWidget(profile_card)
 
         safety_text = (
-            "默认只读取本机信息，不会修改 Windows 服务；仅在点击 HuggingFace "
+            "默认只读取本机信息，不会修改 Windows 服务；Ollama 缓存页仅只读展示，"
+            "不会修改、下载或删除模型文件；仅在点击 HuggingFace "
             "搜索 / 下载时访问网络。只有在你明确确认后，才会删除 HuggingFace "
             f"本地缓存（含 Hub 与 datasets 库缓存），或{termination_safety}"
             if is_windows else
-            "默认只读取本机信息，不会修改 launchd 服务；仅在点击 HuggingFace "
+            "默认只读取本机信息，不会修改 launchd 服务；Ollama 缓存页仅只读展示，"
+            "不会修改、下载或删除模型文件；仅在点击 HuggingFace "
             "搜索 / 下载时访问网络。只有在你明确确认后，才会删除 HuggingFace "
             "本地缓存（含 Hub 与 datasets 库缓存），或向所选进程发送 SIGTERM / SIGKILL 信号。"
         )
@@ -1698,6 +1708,8 @@ class MainWindow(QMainWindow):
                 self.environment_center.refresh_scan(manual=False)
             elif current is getattr(self, "hf_cache", None):
                 self.hf_cache.refresh_cache(manual=False)
+            elif current is getattr(self, "ollama_cache", None):
+                self.ollama_cache.refresh_cache(manual=False)
         finally:
             profiler.record_stage(
                 "ui.refresh", (time.perf_counter() - started) * 1000.0
@@ -2608,7 +2620,10 @@ class MainWindow(QMainWindow):
             timer.start(interval)
 
     def _sync_child_activity(self) -> None:
-        for attr in ("port_monitor", "config_center", "environment_center", "hf_cache"):
+        for attr in (
+            "port_monitor", "config_center", "environment_center", "hf_cache",
+            "ollama_cache",
+        ):
             widget = getattr(self, attr, None)
             sync = getattr(widget, "sync_activity", None)
             if callable(sync):
@@ -2723,12 +2738,13 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_profile_flush_timer"):
             self._profile_flush_timer.stop()
         self._persist_self_profile()
-        hf_cache = getattr(self, "hf_cache", None)
-        if hf_cache is not None:
-            try:
-                hf_cache.shutdown()
-            except Exception:
-                pass
+        for attr in ("hf_cache", "ollama_cache"):
+            cache_widget = getattr(self, attr, None)
+            if cache_widget is not None:
+                try:
+                    cache_widget.shutdown()
+                except Exception:
+                    pass
         menubar = getattr(self, "menubar", None)
         if menubar is not None:
             menubar.hide()

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 import ai_monitor.app as app_module
 import ai_monitor.i18n as i18n
+import ai_monitor.menubar as menubar_module
 import ai_monitor.port_monitor_ui as port_ui
 import ai_monitor.theme as theme
 import ai_monitor.tracker as tracker_module
@@ -45,7 +46,12 @@ class MainWindowPowerTests(unittest.TestCase):
         self.enterContext(
             mock.patch.dict(
                 os.environ,
-                {"AI_MONITOR_SETTINGS_INI": str(self.root / "settings.ini")},
+                {
+                    "AI_MONITOR_SETTINGS_INI": str(self.root / "settings.ini"),
+                    "HF_HUB_CACHE": str(self.root / "hf-cache"),
+                    "HF_DATASETS_CACHE": str(self.root / "hf-datasets"),
+                    "OLLAMA_MODELS": str(self.root / "ollama-models"),
+                },
             )
         )
         self.enterContext(
@@ -190,12 +196,17 @@ class MainWindowPowerTests(unittest.TestCase):
         window = self.window
         texts = [window.tabs.tabText(i) for i in range(window.tabs.count())]
         self.assertEqual(
-            texts[:4],
-            ["AI 总览", "进程监控", "HuggingFace 缓存", "端口监控"],
+            texts[:5],
+            [
+                "AI 总览", "进程监控", "HuggingFace 缓存", "Ollama 缓存",
+                "端口监控",
+            ],
         )
         self.assertLess(texts.index("HuggingFace 缓存"), texts.index("端口监控"))
+        self.assertLess(texts.index("Ollama 缓存"), texts.index("端口监控"))
         self.assertIs(window.tabs.widget(2), window.hf_cache)
-        self.assertIs(window.tabs.widget(3), window.port_monitor)
+        self.assertIs(window.tabs.widget(3), window.ollama_cache)
+        self.assertIs(window.tabs.widget(4), window.port_monitor)
         self.assertIs(window.tabs.currentWidget(), window.overview_tab)
 
     def test_timers_pause_when_hidden_or_minimized_and_resume(self) -> None:
@@ -264,17 +275,25 @@ class MainWindowPowerTests(unittest.TestCase):
             (window.config_center, "refresh_scan"),
             (window.environment_center, "refresh_scan"),
             (window.hf_cache, "refresh_cache"),
+            (window.ollama_cache, "refresh_cache"),
         )
         for widget, method_name in cases:
             window.tabs.setCurrentWidget(widget)
             self.app.processEvents()
             self._wait_idle()
+            # Let any background cache work triggered by the tab switch drain.
+            deadline = time.monotonic() + 3.0
+            while (
+                time.monotonic() < deadline
+                and getattr(widget, "_scan_in_flight", False)
+            ):
+                self.app.processEvents()
+                time.sleep(0.005)
             with mock.patch.object(widget, method_name) as refresh:
                 window._refresh_visible(periodic=True)
                 refresh.assert_not_called()
                 window._refresh_visible()
                 refresh.assert_called_once_with(manual=False)
-            # Let any background port/HF work triggered by the tab switch drain.
             self.app.processEvents()
 
     def test_ports_only_collected_when_process_tab_visible(self) -> None:
@@ -390,9 +409,9 @@ class MainWindowPowerTests(unittest.TestCase):
         self.assertEqual(
             texts,
             [
-                "AI 总览", "进程监控", "HuggingFace 缓存", "端口监控",
-                "Agent 会话", "后台服务", "配置中心", "环境配置", "设置",
-                "说明",
+                "AI 总览", "进程监控", "HuggingFace 缓存", "Ollama 缓存",
+                "端口监控", "Agent 会话", "后台服务", "配置中心", "环境配置",
+                "设置", "说明",
             ],
         )
         self.assertIs(window.tabs.widget(texts.index("设置")), window.settings_tab)
@@ -616,13 +635,13 @@ class MainWindowPowerTests(unittest.TestCase):
         )
         self.assertEqual(combo.currentData(), "zh")
         self.assertEqual(window.tabs.tabText(0), "AI 总览")
-        self.assertEqual(window.tabs.tabText(8), "设置")
+        self.assertEqual(window.tabs.tabText(9), "设置")
 
         combo.setCurrentIndex(combo.findData("en"))
         self.app.processEvents()
         self.assertEqual(i18n.current_language(), "en")
         self.assertEqual(window.tabs.tabText(0), "AI Overview")
-        self.assertEqual(window.tabs.tabText(8), "Settings")
+        self.assertEqual(window.tabs.tabText(9), "Settings")
         self.assertEqual(combo.currentText(), "English")
         self.assertEqual(
             combo.itemText(combo.findData("zh")), "Simplified Chinese"
@@ -634,7 +653,7 @@ class MainWindowPowerTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(i18n.current_language(), "zh")
         self.assertEqual(window.tabs.tabText(0), "AI 总览")
-        self.assertEqual(window.tabs.tabText(8), "设置")
+        self.assertEqual(window.tabs.tabText(9), "设置")
         self.assertEqual(combo.currentText(), "简体中文")
         self.assertEqual(self._stored_setting("ui/language"), "zh")
 
@@ -937,6 +956,186 @@ class MainWindowPowerTests(unittest.TestCase):
             "任务标签：text-generation",
         )
         self.assertEqual(hf.action_note.text(), "删除失败：自定义错误")
+
+    def test_language_switch_restores_ollama_dynamic_texts_and_errors(self) -> None:
+        self.addCleanup(i18n.set_language, "zh", retranslate=False)
+        import json
+        from ai_monitor.ollama_cache_monitor import scan_ollama_cache
+
+        window = self.window
+        ollama = window.ollama_cache
+        root = self.root / "ollama-models"
+        blobs = root / "blobs"
+        blobs.mkdir(parents=True)
+
+        def write_blob(character: str, size: int, *, partial: bool = False) -> None:
+            suffix = "-partial" if partial else ""
+            (blobs / f"sha256-{character * 64}{suffix}").write_bytes(b"x" * size)
+
+        def write_manifest(relative: str, payload) -> None:
+            path = root / "manifests" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(payload, str):
+                path.write_text(payload, encoding="utf-8")
+            else:
+                path.write_text(json.dumps(payload), encoding="utf-8")
+
+        write_blob("a", 10)
+        write_blob("b", 20)
+        write_manifest(
+            "registry.ollama.ai/library/complete/latest",
+            {
+                "config": {
+                    "mediaType": "application/vnd.ollama.image.config",
+                    "digest": f"sha256:{'a' * 64}",
+                    "size": 10,
+                },
+                "layers": [{
+                    "mediaType": "application/vnd.ollama.image.model",
+                    "digest": f"sha256:{'b' * 64}",
+                    "size": 20,
+                }],
+            },
+        )
+        write_blob("d", 31)
+        write_manifest(
+            "registry.ollama.ai/library/bad-size/q4",
+            {
+                "layers": [{
+                    "mediaType": "application/vnd.ollama.image.model",
+                    "digest": f"sha256:{'d' * 64}",
+                    "size": 40,
+                }],
+            },
+        )
+        write_blob("f", 7, partial=True)
+        write_manifest(
+            "registry.ollama.ai/library/partial-model/7b",
+            {
+                "config": {
+                    "mediaType": "application/vnd.ollama.image.config",
+                    "digest": f"sha256:{'f' * 64}",
+                    "size": 60,
+                },
+                "layers": [{
+                    "mediaType": "application/vnd.ollama.image.model",
+                    "digest": f"sha256:{'e' * 64}",
+                    "size": 50,
+                }],
+            },
+        )
+        write_manifest(
+            "registry.ollama.ai/library/corrupt/latest", "{broken"
+        )
+        write_blob("g", 5)
+
+        snapshot = scan_ollama_cache(root)
+        ollama.apply_cache_snapshot(snapshot)
+        self.app.processEvents()
+        self.assertEqual(ollama.card_models.title.text(), "模型")
+        self.assertEqual(ollama.sub_tabs.tabText(0), "模型缓存")
+        self.assertEqual(ollama.table.horizontalHeaderItem(1).text(), "标签")
+        self.assertIn("共 3 个模型", ollama.list_note.text())
+        self.assertIn("提示：", ollama.scan_note.text())
+        self.assertIn("无法解析模型清单", ollama.scan_note.text())
+
+        def select_model(model_id: str) -> None:
+            row = next(
+                row for row in range(ollama.table.rowCount())
+                if ollama.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+                == model_id
+            )
+            ollama.table.selectRow(row)
+            self.app.processEvents()
+
+        select_model("registry.ollama.ai/library/complete:latest")
+        self.assertEqual(ollama.detail_title.text(), "complete:latest")
+        self.assertIn("来源：registry.ollama.ai/library", ollama.detail_subtitle.text())
+        self.assertEqual(ollama.layers_table.item(0, 0).text(), "配置")
+        self.assertEqual(ollama.meta_labels["状态"].text(), "完整")
+        select_model("registry.ollama.ai/library/partial-model:7b")
+        self.assertEqual(ollama.meta_labels["状态"].text(), "缺少分片")
+        self.assertEqual(ollama.layers_table.item(0, 3).text(), "未完成")
+        self.assertEqual(ollama.layers_table.item(1, 3).text(), "缺失")
+
+        combo = window.settings_language_combo
+        combo.setCurrentIndex(combo.findData("en"))
+        self.app.processEvents()
+        self.assertEqual(ollama.card_models.title.text(), "Model")
+        self.assertEqual(ollama.sub_tabs.tabText(0), "Model cache")
+        self.assertEqual(ollama.table.horizontalHeaderItem(1).text(), "Tag")
+        self.assertIn("models", ollama.list_note.text())
+        self.assertIn("Unable to parse model manifest", ollama.scan_note.text())
+        self.assertIn("Note: ", ollama.scan_note.text())
+        self.assertEqual(ollama.meta_labels["状态"].text(), "Missing layers")
+        self.assertEqual(ollama.layers_table.item(0, 3).text(), "Incomplete")
+        self.assertEqual(ollama.layers_table.item(1, 3).text(), "Missing")
+        select_model("registry.ollama.ai/library/complete:latest")
+        self.assertIn("Source: registry.ollama.ai/library", ollama.detail_subtitle.text())
+        self.assertEqual(ollama.layers_table.item(0, 0).text(), "Config")
+        self.assertEqual(ollama.meta_labels["状态"].text(), "Complete")
+        self.assertEqual(self._collect_cjk_texts(ollama), {})
+
+        # An error note must survive live language switches.
+        ollama._show_scan_error("boom")
+        self.assertEqual(ollama.scan_note.text(), "Scan failed: boom")
+
+        combo.setCurrentIndex(combo.findData("zh"))
+        self.app.processEvents()
+        self.assertEqual(ollama.card_models.title.text(), "模型")
+        self.assertEqual(ollama.sub_tabs.tabText(0), "模型缓存")
+        self.assertEqual(ollama.scan_note.text(), "扫描失败：boom")
+        self.assertEqual(ollama.meta_labels["状态"].text(), "完整")
+        self.assertEqual(ollama.layers_table.item(0, 0).text(), "配置")
+
+        # A later successful scan clears the error and restores warnings.
+        ollama.apply_cache_snapshot(snapshot)
+        self.app.processEvents()
+        self.assertIn("提示：", ollama.scan_note.text())
+        self.assertIn("无法解析模型清单", ollama.scan_note.text())
+
+    def test_menubar_left_click_shows_main_and_right_click_opens_menu(self) -> None:
+        from PySide6.QtWidgets import QSystemTrayIcon
+
+        window = self.window
+        controller = window.menubar
+        self.assertIsNone(controller._tray.contextMenu())
+        reasons = QSystemTrayIcon.ActivationReason
+
+        with mock.patch.object(controller, "show_main") as show_main, \
+                mock.patch.object(controller._menu, "popup") as popup:
+            controller._on_tray_activated(reasons.Trigger)
+            show_main.assert_called_once_with()
+            popup.assert_not_called()
+
+            show_main.reset_mock()
+            controller._on_tray_activated(reasons.DoubleClick)
+            show_main.assert_called_once_with()
+            popup.assert_not_called()
+
+            show_main.reset_mock()
+            with mock.patch.object(
+                menubar_module.QCursor, "pos",
+                return_value=QPoint(120, 36),
+            ) as cursor_pos:
+                controller._on_tray_activated(reasons.Context)
+            cursor_pos.assert_called_once_with()
+            show_main.assert_not_called()
+            popup.assert_called_once_with(QPoint(120, 36))
+
+        # A real left click restores a hidden window and the Dock icon.
+        window.hide()
+        self.app.processEvents()
+        with mock.patch.object(
+            menubar_module, "set_dock_icon_visible"
+        ) as dock_visible, mock.patch.object(
+            menubar_module, "_macos_activate_app"
+        ) as activate_app:
+            controller._on_tray_activated(reasons.Trigger)
+            self.app.processEvents()
+        self.assertTrue(window.isVisible())
+        dock_visible.assert_called_with(True)
+        activate_app.assert_called_once_with()
 
     def test_language_switch_restores_config_dialogs_and_chrome(self) -> None:
         self.addCleanup(i18n.set_language, "zh", retranslate=False)

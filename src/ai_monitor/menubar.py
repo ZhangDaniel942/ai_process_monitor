@@ -1,8 +1,9 @@
 """Platform system tray integration, modeled after cc-switch's tray.
 
 On macOS this is the menu bar status item with a template icon; on Windows it
-is the notification-area system tray icon rendered in full color.  The tray
-menu mirrors the main features of the app:
+is the notification-area system tray icon rendered in full color.  Left-clicking
+the icon opens the main window directly; right-clicking pops up the tray menu.
+The tray menu mirrors the main features of the app:
 
 * live summary line (status + AI process / tool group / memory / CPU totals)
 * "打开主界面" / "立即刷新"
@@ -28,7 +29,8 @@ import sys
 
 from PySide6.QtCore import QObject, QRectF, QSettings, Qt
 from PySide6.QtGui import (
-    QColor, QGuiApplication, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap,
+    QColor, QCursor, QGuiApplication, QIcon, QImage, QPainter, QPainterPath,
+    QPen, QPixmap,
 )
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
@@ -237,7 +239,10 @@ class MenuBarController(QObject):
 
         self._menu = QMenu()
         self._build_menu()
-        self._tray.setContextMenu(self._menu)
+        # Do not install a QSystemTrayIcon context menu: on macOS it swallows
+        # left clicks and shows the menu instead of letting the app restore the
+        # main window.  Handle activation reasons explicitly instead.
+        self._tray.activated.connect(self._on_tray_activated)
 
         self._available = bool(QSystemTrayIcon.isSystemTrayAvailable())
         if self._available:
@@ -454,6 +459,16 @@ class MenuBarController(QObject):
         self._syncing = False
 
     # ---------------------------------------------------------------- events
+    def _on_tray_activated(self, reason) -> None:
+        """Left click restores the main window; right click opens the menu."""
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.show_main()
+        elif reason == QSystemTrayIcon.ActivationReason.Context:
+            self._menu.popup(QCursor.pos())
+
     def _on_refresh_triggered(self) -> None:
         self.window.refresh()
 
