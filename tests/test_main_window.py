@@ -26,6 +26,7 @@ import ai_monitor.i18n as i18n
 import ai_monitor.menubar as menubar_module
 import ai_monitor.port_monitor_ui as port_ui
 import ai_monitor.theme as theme
+import ai_monitor.tool_guide_ui as tool_guide_ui
 import ai_monitor.tracker as tracker_module
 from ai_monitor.collector import ProcessRow
 from ai_monitor.port_monitor import empty_snapshot
@@ -78,6 +79,9 @@ class MainWindowPowerTests(unittest.TestCase):
             mock.patch.object(
                 port_ui, "collect_ports", return_value=empty_snapshot("测试")
             )
+        )
+        self.enterContext(
+            mock.patch.object(tool_guide_ui, "detect_tool_guides", return_value=[])
         )
         self.window = app_module.MainWindow()
         self.addCleanup(self._close_window, self.window)
@@ -276,6 +280,7 @@ class MainWindowPowerTests(unittest.TestCase):
             (window.environment_center, "refresh_scan"),
             (window.hf_cache, "refresh_cache"),
             (window.ollama_cache, "refresh_cache"),
+            (window.tool_guide, "refresh_guides"),
         )
         for widget, method_name in cases:
             window.tabs.setCurrentWidget(widget)
@@ -411,8 +416,11 @@ class MainWindowPowerTests(unittest.TestCase):
             [
                 "AI 总览", "进程监控", "HuggingFace 缓存", "Ollama 缓存",
                 "端口监控", "Agent 会话", "后台服务", "配置中心", "环境配置",
-                "设置", "说明",
+                "使用指南", "设置", "说明",
             ],
+        )
+        self.assertIs(
+            window.tabs.widget(texts.index("使用指南")), window.tool_guide
         )
         self.assertIs(window.tabs.widget(texts.index("设置")), window.settings_tab)
         for attr in (
@@ -635,13 +643,15 @@ class MainWindowPowerTests(unittest.TestCase):
         )
         self.assertEqual(combo.currentData(), "zh")
         self.assertEqual(window.tabs.tabText(0), "AI 总览")
-        self.assertEqual(window.tabs.tabText(9), "设置")
+        self.assertEqual(window.tabs.tabText(9), "使用指南")
+        self.assertEqual(window.tabs.tabText(10), "设置")
 
         combo.setCurrentIndex(combo.findData("en"))
         self.app.processEvents()
         self.assertEqual(i18n.current_language(), "en")
         self.assertEqual(window.tabs.tabText(0), "AI Overview")
-        self.assertEqual(window.tabs.tabText(9), "Settings")
+        self.assertEqual(window.tabs.tabText(9), "Usage Guide")
+        self.assertEqual(window.tabs.tabText(10), "Settings")
         self.assertEqual(combo.currentText(), "English")
         self.assertEqual(
             combo.itemText(combo.findData("zh")), "Simplified Chinese"
@@ -653,9 +663,35 @@ class MainWindowPowerTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(i18n.current_language(), "zh")
         self.assertEqual(window.tabs.tabText(0), "AI 总览")
-        self.assertEqual(window.tabs.tabText(9), "设置")
+        self.assertEqual(window.tabs.tabText(9), "使用指南")
+        self.assertEqual(window.tabs.tabText(10), "设置")
         self.assertEqual(combo.currentText(), "简体中文")
         self.assertEqual(self._stored_setting("ui/language"), "zh")
+
+    def test_tool_guide_tab_language_switches_empty_state(self) -> None:
+        self.addCleanup(i18n.set_language, "zh", retranslate=False)
+        window = self.window
+        guide = window.tool_guide
+        self.assertEqual(guide.tool_combo.currentText(), "未检测到已安装的 AI 工具")
+        self.assertEqual(guide.status_label.text(), "未检测到已安装的 AI 工具")
+        self.assertFalse(guide.tool_combo.isEnabled())
+
+        i18n.set_language("en")
+        self.app.processEvents()
+        self.assertEqual(guide.title_label.text(), "Usage Guide")
+        self.assertEqual(guide.refresh_btn.text(), "Rescan")
+        self.assertEqual(
+            guide.tool_combo.currentText(), "No installed AI tools detected"
+        )
+        self.assertEqual(guide.status_label.text(), "No installed AI tools detected")
+        self.assertFalse(guide.tool_combo.isEnabled())
+        self.assertEqual(self._collect_cjk_texts(guide), {})
+
+        i18n.set_language("zh")
+        self.app.processEvents()
+        self.assertEqual(guide.title_label.text(), "使用指南")
+        self.assertEqual(guide.refresh_btn.text(), "重新检测")
+        self.assertEqual(guide.tool_combo.currentText(), "未检测到已安装的 AI 工具")
 
     def test_windows_about_safety_text_translates_to_english(self) -> None:
         self.addCleanup(i18n.set_language, "zh", retranslate=False)

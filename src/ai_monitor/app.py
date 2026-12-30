@@ -31,6 +31,7 @@ from .config_center_ui import ConfigCenterWidget
 from .environment_center_ui import EnvironmentCenterWidget
 from .hf_cache_ui import HFCacheMonitorWidget
 from .ollama_cache_ui import OllamaCacheMonitorWidget
+from .tool_guide_ui import ToolGuideWidget
 from .port_monitor_ui import (
     INTERVAL_OPTIONS as PORT_INTERVAL_OPTIONS,
     PortMonitorWidget,
@@ -252,6 +253,7 @@ class MainWindow(QMainWindow):
         self._build_launch_tab()
         self._build_config_tab()
         self._build_environment_tab()
+        self._build_tool_guide_tab()
         self._build_settings_tab()
         self._build_about_tab()
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -833,6 +835,10 @@ class MainWindow(QMainWindow):
         self.ollama_cache = OllamaCacheMonitorWidget()
         self.tabs.addTab(self.ollama_cache, "Ollama 缓存")
 
+    def _build_tool_guide_tab(self):
+        self.tool_guide = ToolGuideWidget()
+        self.tabs.addTab(self.tool_guide, "使用指南")
+
     def _build_settings_tab(self):
         tab = QWidget()
         self.settings_tab = tab
@@ -1183,7 +1189,7 @@ class MainWindow(QMainWindow):
         self._sync_settings_language_combo()
         for attr in (
             "config_center", "environment_center", "hf_cache",
-            "ollama_cache", "port_monitor",
+            "ollama_cache", "tool_guide", "port_monitor",
         ):
             widget = getattr(self, attr, None)
             apply_language = getattr(widget, "apply_language", None)
@@ -1294,6 +1300,7 @@ class MainWindow(QMainWindow):
             ("环境配置中心", "集中查看当前进程环境变量、代理、包镜像源与开发工具配置；扫描 Shell / PowerShell、pip、uv、npm、Git、Conda、Docker 等常见配置文件，标注生效状态、来源、重复与冲突，敏感信息默认脱敏，并支持打开配置文件 / 所在目录。"),
             ("HuggingFace 缓存", "查看本地 HuggingFace Hub 缓存仓库、修订、文件与占用空间，以及 datasets 库在 ~/.cache/huggingface/datasets 生成的 Arrow 缓存项、分片、文件与占用空间；支持搜索、按仓库 / 缓存项 / 文件删除缓存及清理未完成下载；可在线搜索模型与数据集并下载 / 更新到本地缓存，显示进度并支持取消，不会自动提权。"),
             ("Ollama 缓存", "查看本机 Ollama 模型缓存（默认 ~/.ollama/models，支持 OLLAMA_MODELS 环境变量），按模型展示标签、来源、占用空间、清单与各层分片状态，并列出 Blob 文件、孤立分片、未完成下载与缺失分片；支持搜索、状态筛选、复制路径、打开目录，以及经明确确认后删除所选模型清单及其独占 Blob（保留共享 Blob）。"),
+            ("使用指南", "检测本机已安装的 AI 工具（当前支持 Ollama），提供下拉框切换查看工具安装位置、模型目录、模型下载命令与常用操作命令；支持复制路径与命令、打开目录；不会自动执行命令或修改模型。"),
             ("后台服务", services_feature),
         ]
         grid = QGridLayout()
@@ -1396,12 +1403,14 @@ class MainWindow(QMainWindow):
 
         safety_text = (
             "默认只读取本机信息，不会修改 Windows 服务；仅在点击 HuggingFace "
-            "搜索 / 下载时访问网络。只有在你明确确认后，才会删除 Ollama 模型清单"
+            "搜索 / 下载时访问网络。使用指南中的命令仅供复制参考，不会自动执行。"
+            "只有在你明确确认后，才会删除 Ollama 模型清单"
             "及其独占 Blob（保留共享 Blob）、删除 HuggingFace 本地缓存（含 Hub 与 "
             f"datasets 库缓存），或{termination_safety}"
             if is_windows else
             "默认只读取本机信息，不会修改 launchd 服务；仅在点击 HuggingFace "
-            "搜索 / 下载时访问网络。只有在你明确确认后，才会删除 Ollama 模型清单"
+            "搜索 / 下载时访问网络。使用指南中的命令仅供复制参考，不会自动执行。"
+            "只有在你明确确认后，才会删除 Ollama 模型清单"
             "及其独占 Blob（保留共享 Blob）、删除 HuggingFace 本地缓存（含 Hub 与 "
             "datasets 库缓存），或向所选进程发送 SIGTERM / SIGKILL 信号。"
         )
@@ -1710,6 +1719,8 @@ class MainWindow(QMainWindow):
                 self.hf_cache.refresh_cache(manual=False)
             elif current is getattr(self, "ollama_cache", None):
                 self.ollama_cache.refresh_cache(manual=False)
+            elif current is getattr(self, "tool_guide", None):
+                self.tool_guide.refresh_guides(manual=False)
         finally:
             profiler.record_stage(
                 "ui.refresh", (time.perf_counter() - started) * 1000.0
