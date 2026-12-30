@@ -22,10 +22,10 @@ from .tool_guide import (
 from .widgets import StyledComboBox
 
 GUIDE_INTRO = (
-    "检测本机已安装的 AI 工具，查看安装位置、模型下载命令与常用操作命令。"
+    "检测本机已安装的 AI 命令行工具与桌面应用，查看安装位置、配置目录与常用操作命令。"
 )
 COMMAND_SAFETY_NOTE = (
-    "命令仅供复制参考，本应用不会自动执行，也不会启动服务或修改模型。"
+    "命令仅供复制参考，本应用不会自动执行，也不会启动服务或修改配置、模型。"
 )
 
 
@@ -47,7 +47,7 @@ def _separator_style() -> str:
 
 
 class ToolGuideWidget(QWidget):
-    """Read-only guide over detected AI tools (currently Ollama)."""
+    """Read-only guide over detected AI CLI tools and desktop applications."""
 
     def __init__(
         self,
@@ -72,6 +72,9 @@ class ToolGuideWidget(QWidget):
         self.empty_title_label: QLabel | None = None
         self.empty_text_label: QLabel | None = None
         self.location_rows: list[dict[str, object]] = []
+        self.command_section_rows: list[dict[str, object]] = []
+        self.command_rows: list[dict[str, object]] = []
+        # Backward-compatible views used by existing callers/tests.
         self.download_command_rows: list[dict[str, object]] = []
         self.other_command_rows: list[dict[str, object]] = []
 
@@ -257,6 +260,8 @@ class ToolGuideWidget(QWidget):
         self.empty_title_label = None
         self.empty_text_label = None
         self.location_rows = []
+        self.command_section_rows = []
+        self.command_rows = []
         self.download_command_rows = []
         self.other_command_rows = []
 
@@ -312,7 +317,7 @@ class ToolGuideWidget(QWidget):
         self.detail_layout.addWidget(card)
 
     @staticmethod
-    def _page_section(title: str, widgets: list[QWidget]) -> QWidget:
+    def _page_section(title: str, widgets: list[QWidget]) -> tuple[QWidget, QLabel]:
         section = QWidget()
         section.setStyleSheet("background: transparent;")
         layout = QVBoxLayout(section)
@@ -323,33 +328,41 @@ class ToolGuideWidget(QWidget):
         layout.addWidget(caption)
         for widget in widgets:
             layout.addWidget(widget)
-        return section
+        return section, caption
 
     def _render_guide(self, guide: ToolGuide) -> None:
         self.detail_layout.addWidget(self._build_hero_card(guide))
 
-        location_card = self._build_location_card(guide.locations)
-        self.detail_layout.addWidget(
-            self._page_section("安装位置", [location_card])
-        )
+        if guide.locations:
+            location_card = self._build_location_card(guide.locations)
+            location_section, _caption = self._page_section(
+                "安装位置", [location_card]
+            )
+            self.detail_layout.addWidget(location_section)
 
-        download_cards: list[QWidget] = []
-        for command in guide.download_commands:
-            card, row = self._build_command_card(command)
-            download_cards.append(card)
-            self.download_command_rows.append(row)
-        self.detail_layout.addWidget(
-            self._page_section("模型下载命令", download_cards)
-        )
-
-        other_cards: list[QWidget] = []
-        for command in guide.other_commands:
-            card, row = self._build_command_card(command)
-            other_cards.append(card)
-            self.other_command_rows.append(row)
-        self.detail_layout.addWidget(
-            self._page_section("其他常用命令", other_cards)
-        )
+        for command_section in guide.command_sections:
+            if not command_section.commands:
+                continue
+            cards: list[QWidget] = []
+            rows: list[dict[str, object]] = []
+            for command in command_section.commands:
+                card, row = self._build_command_card(command)
+                cards.append(card)
+                rows.append(row)
+            section_widget, caption = self._page_section(
+                command_section.title, cards
+            )
+            self.detail_layout.addWidget(section_widget)
+            self.command_section_rows.append({
+                "title": command_section.title,
+                "title_label": caption,
+                "rows": rows,
+            })
+            self.command_rows.extend(rows)
+            if command_section.title == "模型下载命令":
+                self.download_command_rows.extend(rows)
+            elif command_section.title == "其他常用命令":
+                self.other_command_rows.extend(rows)
 
         self.detail_layout.addWidget(self._build_notes_card(guide))
 
@@ -479,14 +492,18 @@ class ToolGuideWidget(QWidget):
     def _open_tooltip(location: GuideLocation) -> str:
         if not location.openable:
             return "目录不存在或无法打开"
+        phrase = platform_support.open_folder_phrase()
         if location.key == "executable":
-            return (
-                f"{platform_support.open_folder_phrase()}"
-                "打开可执行文件所在目录"
-            )
+            return f"{phrase}打开可执行文件所在目录"
         if location.key == "app":
-            return f"{platform_support.open_folder_phrase()}打开此文件夹"
-        return f"{platform_support.open_folder_phrase()}打开 Ollama 模型目录"
+            return f"{phrase}打开此文件夹"
+        if location.key == "models":
+            return f"{phrase}打开模型目录"
+        if location.key == "config":
+            if location.kind == "file":
+                return f"{phrase}打开配置文件所在目录"
+            return f"{phrase}打开配置目录"
+        return f"{phrase}打开此文件夹"
 
     def _build_command_card(
         self, command: GuideCommand

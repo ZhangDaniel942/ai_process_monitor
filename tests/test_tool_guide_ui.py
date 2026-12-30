@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 import ai_monitor.i18n as i18n
 import ai_monitor.theme as theme
 import ai_monitor.tool_guide_ui as ui_module
-from ai_monitor.tool_guide import detect_tool_guides
+from ai_monitor.tool_guide import _TOOL_SPECS, detect_tool_guides
 from ai_monitor.tool_guide_ui import ToolGuideWidget
 from ai_monitor.theme import apply_theme
 
@@ -214,8 +214,11 @@ class ToolGuideUITests(unittest.TestCase):
         self.assertEqual(
             widget.empty_title_label.text(), "未检测到已安装的 AI 工具"
         )
-        self.assertIn("当前支持检测：Ollama", widget.empty_text_label.text())
-        self.assertIn("重新检测", widget.empty_text_label.text())
+        empty_text = widget.empty_text_label.text()
+        self.assertIn("当前支持检测：Aider", empty_text)
+        self.assertIn("Ollama", empty_text)
+        self.assertIn("Windsurf", empty_text)
+        self.assertIn("重新检测", empty_text)
         self.assertEqual(widget.location_rows, [])
 
         i18n.set_language("en")
@@ -231,9 +234,11 @@ class ToolGuideUITests(unittest.TestCase):
             widget.empty_title_label.text(), "No installed AI tools detected"
         )
         self.assertIn(
-            "Currently supports detecting: Ollama.",
+            "Currently supports detecting: Aider",
             widget.empty_text_label.text(),
         )
+        self.assertIn("Ollama", widget.empty_text_label.text())
+        self.assertIn("Windsurf.", widget.empty_text_label.text())
         self.assertIn(
             'Click "Rescan" after installation.', widget.empty_text_label.text()
         )
@@ -245,7 +250,8 @@ class ToolGuideUITests(unittest.TestCase):
         self.assertEqual(widget.title_label.text(), "使用指南")
         self.assertEqual(widget.refresh_btn.text(), "重新检测")
         self.assertEqual(widget.tool_combo.currentText(), "未检测到已安装的 AI 工具")
-        self.assertIn("当前支持检测：Ollama", widget.empty_text_label.text())
+        self.assertIn("当前支持检测：Aider", widget.empty_text_label.text())
+        self.assertIn("Windsurf", widget.empty_text_label.text())
 
     def test_detection_error_is_shown_and_recovers_on_rescan(self) -> None:
         attempts = [RuntimeError("boom"), [self.guide]]
@@ -360,6 +366,213 @@ class ToolGuideUITests(unittest.TestCase):
         self.assertEqual(
             widget.location_rows[0]["label"].text(), "可执行文件"
         )
+
+    def test_multi_tool_desktop_cli_sections_and_language_round_trip(self) -> None:
+        claude_exe = self.home / ".local" / "bin" / "claude"
+        claude_exe.parent.mkdir(parents=True)
+        claude_exe.write_bytes(b"fake claude")
+        claude_config = self.home / ".claude"
+        claude_config.mkdir()
+        aider_exe = self.home / ".local" / "bin" / "aider"
+        aider_exe.write_bytes(b"fake aider")
+        aider_config = self.home / ".aider.conf.yml"
+        aider_config.write_text("model: test\n", encoding="utf-8")
+        chatgpt_app = self.home / "Applications" / "ChatGPT.app"
+        chatgpt_app.mkdir(parents=True)
+        chatgpt_config = (
+            self.home / "Library" / "Application Support" / "com.openai.chat"
+        )
+        chatgpt_config.mkdir(parents=True)
+
+        guides = detect_tool_guides(
+            home=self.home,
+            env={},
+            which=lambda _command: None,
+            system="macos",
+            candidate_paths_by_tool={
+                "aider": (aider_exe,),
+                "claude-code": (claude_exe,),
+            },
+            app_paths_by_tool={"chatgpt": (chatgpt_app,)},
+        )
+        widget = self._widget(lambda: guides)
+
+        self.assertEqual(
+            [widget.tool_combo.itemText(i) for i in range(widget.tool_combo.count())],
+            ["Aider", "ChatGPT", "Claude Code"],
+        )
+        self.assertEqual(widget.status_label.text(), "已检测到 3 个已安装工具")
+
+        # Aider: a CLI tool with an optional config file.
+        self.assertEqual(
+            [row["label"].text() for row in widget.location_rows],
+            ["可执行文件", "配置文件"],
+        )
+        self.assertEqual(
+            widget.location_rows[1]["open_button"].toolTip(),
+            "在 Finder 中打开配置文件所在目录",
+        )
+
+        # ChatGPT: desktop app only, so no command sections are rendered.
+        widget.tool_combo.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertEqual(widget.tool_title_label.text(), "ChatGPT")
+        self.assertEqual(
+            [row["label"].text() for row in widget.location_rows],
+            ["应用位置", "配置目录"],
+        )
+        self.assertEqual(widget.command_section_rows, [])
+        self.assertEqual(widget.command_rows, [])
+        section_labels = [
+            label.text() for label in widget.findChildren(QLabel)
+            if label.objectName() == "sectionLabel"
+        ]
+        self.assertEqual(section_labels, ["安装位置"])
+
+        # Claude Code: install/update and common command sections.
+        widget.tool_combo.setCurrentIndex(2)
+        self.app.processEvents()
+        self.assertEqual(widget.tool_title_label.text(), "Claude Code")
+        self.assertEqual(
+            [row["title"] for row in widget.command_section_rows],
+            ["安装与更新命令", "其他常用命令"],
+        )
+        self.assertEqual(widget.download_command_rows, [])
+        self.assertEqual(len(widget.other_command_rows), 6)
+        self.assertEqual(len(widget.command_rows), 8)
+        self.assertEqual(
+            widget.command_rows[0]["command_label"].text(),
+            "curl -fsSL https://claude.ai/install.sh | bash",
+        )
+        self.assertEqual(
+            widget.location_rows[1]["open_button"].toolTip(),
+            "在 Finder 中打开配置目录",
+        )
+
+        widget.command_rows[0]["copy_button"].click()
+        self.app.processEvents()
+        self.assertEqual(
+            QApplication.clipboard().text(),
+            "curl -fsSL https://claude.ai/install.sh | bash",
+        )
+        self.assertEqual(
+            widget.action_note.text(),
+            "已复制命令：curl -fsSL https://claude.ai/install.sh | bash",
+        )
+
+        i18n.set_language("en")
+        widget.apply_language()
+        self.app.processEvents()
+        self.assertEqual(widget._current_id, "claude-code")
+        self.assertEqual(widget.tool_title_label.text(), "Claude Code")
+        self.assertEqual(widget.status_label.text(), "Detected 3 installed tool(s)")
+        self.assertEqual(
+            [
+                label.text() for label in widget.findChildren(QLabel)
+                if label.objectName() == "sectionLabel"
+            ],
+            [
+                "Install locations",
+                "Install and update commands",
+                "Other common commands",
+            ],
+        )
+        self.assertEqual(
+            widget.location_rows[1]["open_button"].toolTip(),
+            "Open config directory in Finder",
+        )
+        self.assertEqual(
+            widget.command_rows[0]["copy_button"].toolTip(),
+            "Copy this command to the clipboard (it will not be executed)",
+        )
+        self.assertEqual(
+            widget.action_note.text(),
+            "Command copied: curl -fsSL https://claude.ai/install.sh | bash",
+        )
+        ignored = {id(row["path_label"]) for row in widget.location_rows}
+        self.assertEqual(self._collect_cjk(widget, ignore=ignored), {})
+
+        widget.tool_combo.setCurrentIndex(0)
+        self.app.processEvents()
+        self.assertEqual(
+            [row["label"].text() for row in widget.location_rows],
+            ["Executable", "Config file"],
+        )
+        self.assertEqual(
+            widget.location_rows[1]["open_button"].toolTip(),
+            "Open config file folder in Finder",
+        )
+        ignored = {id(row["path_label"]) for row in widget.location_rows}
+        self.assertEqual(self._collect_cjk(widget, ignore=ignored), {})
+
+        widget.tool_combo.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertEqual(widget.command_section_rows, [])
+        self.assertEqual(
+            [
+                label.text() for label in widget.findChildren(QLabel)
+                if label.objectName() == "sectionLabel"
+            ],
+            ["Install locations"],
+        )
+        ignored = {id(row["path_label"]) for row in widget.location_rows}
+        self.assertEqual(self._collect_cjk(widget, ignore=ignored), {})
+
+        i18n.set_language("zh")
+        widget.apply_language()
+        self.app.processEvents()
+        self.assertEqual(widget._current_id, "chatgpt")
+        self.assertEqual(widget.tool_title_label.text(), "ChatGPT")
+        self.assertEqual(widget.status_label.text(), "已检测到 3 个已安装工具")
+
+    def test_all_detected_tools_render_without_cjk_in_english(self) -> None:
+        all_home = self.root / "all-home"
+        all_home.mkdir()
+        cli_paths: dict[str, tuple[Path, ...]] = {}
+        app_paths: dict[str, tuple[Path, ...]] = {}
+        for spec in _TOOL_SPECS:
+            if spec.aliases:
+                executable = all_home / ".local" / "bin" / spec.aliases[0]
+                executable.parent.mkdir(parents=True, exist_ok=True)
+                executable.write_bytes(b"fake")
+                cli_paths[spec.tool_id] = (executable,)
+            if spec.mac_app:
+                app_dir = all_home / "Applications" / f"{spec.mac_app}.app"
+                app_dir.mkdir(parents=True, exist_ok=True)
+                app_paths[spec.tool_id] = (app_dir,)
+        guides = detect_tool_guides(
+            home=all_home,
+            env={},
+            which=lambda _command: None,
+            system="macos",
+            candidate_paths_by_tool=cli_paths,
+            app_paths_by_tool=app_paths,
+        )
+        self.assertEqual(len(guides), 20)
+
+        widget = self._widget(lambda: guides)
+        i18n.set_language("en")
+        widget.apply_language()
+        self.app.processEvents()
+        self.assertEqual(widget.status_label.text(), "Detected 20 installed tool(s)")
+        self.assertEqual(widget.title_label.text(), "Usage Guide")
+        self.assertEqual(widget.tool_combo.count(), 20)
+
+        for index in range(widget.tool_combo.count()):
+            widget.tool_combo.setCurrentIndex(index)
+            self.app.processEvents()
+            tool_id = widget.tool_combo.itemData(index)
+            self.assertEqual(widget._current_id, tool_id)
+            self.assertEqual(
+                widget.tool_title_label.text(),
+                widget.tool_combo.itemText(index),
+            )
+            ignored = {id(row["path_label"]) for row in widget.location_rows}
+            self.assertEqual(
+                self._collect_cjk(widget, ignore=ignored),
+                {},
+                f"untranslated text for {tool_id}",
+            )
 
     def test_theme_switch_updates_inline_styles_and_preserves_selection(self) -> None:
         other = replace(

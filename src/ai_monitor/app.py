@@ -1300,7 +1300,7 @@ class MainWindow(QMainWindow):
             ("环境配置中心", "集中查看当前进程环境变量、代理、包镜像源与开发工具配置；扫描 Shell / PowerShell、pip、uv、npm、Git、Conda、Docker 等常见配置文件，标注生效状态、来源、重复与冲突，敏感信息默认脱敏，并支持打开配置文件 / 所在目录。"),
             ("HuggingFace 缓存", "查看本地 HuggingFace Hub 缓存仓库、修订、文件与占用空间，以及 datasets 库在 ~/.cache/huggingface/datasets 生成的 Arrow 缓存项、分片、文件与占用空间；支持搜索、按仓库 / 缓存项 / 文件删除缓存及清理未完成下载；可在线搜索模型与数据集并下载 / 更新到本地缓存，显示进度并支持取消，不会自动提权。"),
             ("Ollama 缓存", "查看本机 Ollama 模型缓存（默认 ~/.ollama/models，支持 OLLAMA_MODELS 环境变量），按模型展示标签、来源、占用空间、清单与各层分片状态，并列出 Blob 文件、孤立分片、未完成下载与缺失分片；支持搜索、状态筛选、复制路径、打开目录，以及经明确确认后删除所选模型清单及其独占 Blob（保留共享 Blob）。"),
-            ("使用指南", "检测本机已安装的 AI 工具（当前支持 Ollama），提供下拉框切换查看工具安装位置、模型目录、模型下载命令与常用操作命令；支持复制路径与命令、打开目录；不会自动执行命令或修改模型。"),
+            ("使用指南", "检测本机已安装的 AI 命令行工具与桌面应用（覆盖 Claude Code、Codex、Gemini CLI、OpenCode、OpenClaw、Ollama、LM Studio、Cursor、Windsurf、Aider 等 20 种工具），通过下拉框切换查看安装位置、配置 / 模型目录、模型下载或安装更新命令与其他常用命令；支持重新检测、复制路径与命令、打开目录；全程只读，不会自动执行命令或修改配置和模型。"),
             ("后台服务", services_feature),
         ]
         grid = QGridLayout()
